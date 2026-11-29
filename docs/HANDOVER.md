@@ -1,7 +1,7 @@
 # RVC Studio 项目简介与交接文档
 
 最后更新：2026-11-30
-当前主线版本：v3.0.3（界面标识；自 `v3.0.1` 起统一按 `+0.0.1` 逐版递增：`v3.0.2` → `v3.0.3` …）
+当前主线版本：v3.0.4（界面标识；自 `v3.0.1` 起统一按 `+0.0.1` 逐版递增：`v3.0.2` → `v3.0.3` → `v3.0.4` …）
 
 ---
 
@@ -188,6 +188,13 @@ e8ebb77  feat(engine): 回调/推理延迟统计、溢出计数与异常日志
 - **Windows 原生全局热键**：通过 `RegisterHotKey` + `QAbstractNativeEventFilter` 监听 `WM_HOTKEY`（默认 `Ctrl+Shift+M` 静音、`Ctrl+Shift+V` 变声/原声，支持 `HotkeyButton` 录制重绑、冲突提示与持久化，无键盘钩子）
 - **系统托盘驻留 & 自动开麦**：`QSystemTrayIcon` + 动态右键菜单（启停/静音/原声/收藏模型热切/Mini/主题/彻底退出），支持关闭最小化到托盘与启动自动开麦
 - **Mini 置顶小条手感打磨**：记忆上次位置（`mini_pos`）、18 px 屏幕边缘磁吸、状态胶囊单击静音、右键菜单支持切换常用模型与 4 档透明度（`mini_opacity`）
+
+### 4.8 v3.0.4 新增
+
+- **定制悬浮托盘面板（`TrayPopover`）与无黑角右键菜单**：替换系统原生托盘 `QMenu`，支持 14 px 透明圆角阴影、`refresh_theme()` 就地刷新与 380 ms 径向波纹主题切换动效；`_style_popup_menu()` 统一消除 Mini 小条与模型列表右键菜单的 Windows 方角黑边
+- **矢量自绘标题栏控件**：新增 `ThemeToggleButton`（精确双圆弧新月 / 8 芒太阳）与 `MiniModeButton`（画中画小条图标并移至最小化/关闭键旁），释放侧栏模型列表高度
+- **首次关闭记忆确认弹窗（`CloseConfirmDialog`）**：持久化 3 态 `close_action`（`ask` / `tray` / `quit`），未记忆时弹窗确认并支持在「音频设备」分段条中随时更改
+- **监听设备选取与试听链路修复**：`VoiceEngine.resolve_monitor_candidates()` 优先 WASAPI 48 kHz + 级联回退、`play_audition()` 新增人声峰值检查与 80 ms 尾音补齐、新增 `play_test_tone()` 测试音；修复 `EngineWorker` 覆盖 `engine._log_cb` 导致启动后日志信号报 `Signal source has been deleted` 的缺陷；UI 升级为 `监听设备` 下拉框 + `测试声音` 按钮 + 主控台右键 `试听` 快切菜单
 
 ---
 

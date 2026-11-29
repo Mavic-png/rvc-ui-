@@ -519,90 +519,173 @@ class VoiceEngine:
     @staticmethod
     def _is_virtual_cable(name):
         low = (name or "").lower()
-        return any(k in low for k in ("voicemeeter", "vb-audio", "cable input", "virtual", "vaio"))
+        return any(
+            k in low
+            for k in ("voicemeeter", "vb-audio", "cable", "virtual", "vaio", "虚拟", "steam streaming")
+        )
 
-    def resolve_monitor_device(self, preferred_name=""):
-        """解析本地真实耳机/扬声器索引，自动避开 Voicemeeter / CABLE 虚拟麦输入。"""
+    @classmethod
+    def resolve_monitor_candidates(cls, preferred_name="", preferred_hostapi="", exclude_name=""):
+        """返回按优先级排序的监听输出候选列表 [(idx, name, sr, hostapi_name), ...]。"""
         devs = sd.query_devices()
         apis = sd.query_hostapis()
         host_map = {}
         for api in apis:
+            aname = api.get("name", "")
             for di in api.get("devices", []):
-                host_map[di] = api.get("name", "")
+                host_map[di] = aname
+
+        cands = []
+        seen_idx = set()
+
+        def _add(i):
+            if not isinstance(i, int) or i < 0 or i >= len(devs) or i in seen_idx:
+                return
+            d = devs[i]
+            if d.get("max_output_channels", 0) <= 0:
+                return
+            seen_idx.add(i)
+            cands.append((
+                i, d["name"],
+                int(d.get("default_samplerate", 48000) or 48000),
+                host_map.get(i, ""),
+            ))
+
+        api_order = []
+        for h in (preferred_hostapi, "WASAPI", "DirectSound", "MME", ""):
+            if h not in api_order:
+                api_order.append(h)
+
         pref = (preferred_name or "").strip()
-        if pref and pref != "自动选择耳机":
-            for api_hint in ("WASAPI", "DirectSound", "MME", ""):
-                for i, d in enumerate(devs):
-                    if d["max_output_channels"] <= 0:
-                        continue
-                    if api_hint and api_hint.upper() not in host_map.get(i, "").upper():
-                        continue
-                    if d["name"] == pref or d["name"].startswith(pref) or pref.startswith(d["name"]):
-                        return i, d["name"], int(d.get("default_samplerate", 48000) or 48000)
-        # 优先尝试系统默认输出（前提不是虚拟麦）
+        if pref and pref not in ("自动选择耳机", "__auto__"):
+            for exact in (True, False):
+                for api_hint in api_order:
+                    for i, d in enumerate(devs):
+                        if d["max_output_channels"] <= 0:
+                            continue
+                        if api_hint and api_hint.upper() not in host_map.get(i, "").upper():
+                            continue
+                        dn = d["name"]
+                        matched = (dn == pref) if exact else (dn.startswith(pref) or pref.startswith(dn))
+                        if matched:
+                            _add(i)
+            if cands:
+                return cands
+
+        excl = (exclude_name or "").strip()
+        def _is_ok_auto(d):
+            if d["max_output_channels"] <= 0 or cls._is_virtual_cable(d["name"]):
+                return False
+            if excl and (d["name"] == excl or d["name"].startswith(excl) or excl.startswith(d["name"])):
+                return False
+            return True
+
+        # 自动模式：优先 WASAPI 系统默认输出，其次升级系统默认设备到 WASAPI，再回退其它真实耳机/扬声器
+        for api in apis:
+            if "WASAPI" in api.get("name", "").upper():
+                di = api.get("default_output_device", -1)
+                if isinstance(di, int) and 0 <= di < len(devs) and _is_ok_auto(devs[di]):
+                    _add(di)
         try:
             def_idx = sd.default.device[1]
-            if isinstance(def_idx, int) and 0 <= def_idx < len(devs):
-                d = devs[def_idx]
-                if d["max_output_channels"] > 0 and not self._is_virtual_cable(d["name"]):
-                    return def_idx, d["name"], int(d.get("default_samplerate", 48000) or 48000)
+            if isinstance(def_idx, int) and 0 <= def_idx < len(devs) and _is_ok_auto(devs[def_idx]):
+                def_name = devs[def_idx]["name"]
+                for i, d in enumerate(devs):
+                    if "WASAPI" in host_map.get(i, "").upper() and d["max_output_channels"] > 0:
+                        if d["name"] == def_name or d["name"].startswith(def_name):
+                            _add(i)
+                _add(def_idx)
         except Exception:
             pass
-        # 否则优先在 WASAPI / MME 下挑真实耳机或扬声器
-        for api_hint in ("WASAPI", "MME", ""):
-            for kw in ("耳机", "headphone", "speaker", "扬声器", ""):
+        for api_hint in ("WASAPI", "DirectSound", "MME", ""):
+            for kw in ("耳机", "headphone", "扬声器", "speaker", "光纤", ""):
                 for i, d in enumerate(devs):
-                    if d["max_output_channels"] <= 0 or self._is_virtual_cable(d["name"]):
+                    if not _is_ok_auto(d):
                         continue
                     if api_hint and api_hint.upper() not in host_map.get(i, "").upper():
                         continue
                     if kw and kw not in d["name"].lower():
                         continue
-                    return i, d["name"], int(d.get("default_samplerate", 48000) or 48000)
-        return None, "", 48000
+                    _add(i)
+        return cands
 
-    def play_audition(self, audio, sr, preferred_name="", on_done=None):
-        """在独立线程中通过真实耳机回放试听音频（不经过虚拟麦、不写磁盘）。"""
+    @classmethod
+    def resolve_monitor_device(cls, preferred_name="", preferred_hostapi="", exclude_name=""):
+        """解析首选监听设备，返回 (idx, name, sr, hostapi_name)；无可用设备时 idx 为 None。"""
+        cands = cls.resolve_monitor_candidates(preferred_name, preferred_hostapi, exclude_name)
+        return cands[0] if cands else (None, "", 48000, "")
+
+    def play_audition(
+        self, audio, sr, preferred_name="", preferred_hostapi="",
+        exclude_name="", on_done=None,
+    ):
+        """在独立线程中通过监听设备回放试听音频（WASAPI 优先 + 自动回退 + 静音检测）。"""
         self.stop_audition_playback()
         arr = np.asarray(audio, dtype=np.float32).reshape(-1)
         if arr.size < 200:
             if on_done:
                 on_done("录音太短，没有采集到声音")
             return False
-        dev_idx, dev_name, dev_sr = self.resolve_monitor_device(preferred_name)
-        if dev_idx is None:
+        peak = float(np.max(np.abs(arr)))
+        dur = arr.size / float(max(1, int(sr)))
+        if peak < 1e-4:
             if on_done:
-                on_done("未找到可用的真实耳机/扬声器设备")
+                on_done("未检测到有效人声（可能未开口或被响应阈值过滤），请说话后再点回放")
             return False
-        play_sr = int(sr)
-        if dev_sr > 0 and dev_sr != play_sr:
-            n_new = max(1, int(round(arr.size * float(dev_sr) / float(play_sr))))
-            arr = np.interp(
-                np.linspace(0.0, arr.size - 1, n_new, dtype=np.float32),
-                np.arange(arr.size, dtype=np.float32),
-                arr,
-            ).astype(np.float32)
-            play_sr = dev_sr
+        cands = self.resolve_monitor_candidates(preferred_name, preferred_hostapi, exclude_name)
+        if not cands:
+            if on_done:
+                on_done("未找到可用的监听输出设备，请在「音频设备 → 监听设备」中选择")
+            return False
+        arr = np.clip(arr, -0.98, 0.98)
         self._audition_stop.clear()
+        peak_db = 20.0 * float(np.log10(max(peak, 1e-6)))
+        primary = cands[0]
+
+        def _resample(sig, src_sr, dst_sr):
+            if dst_sr <= 0 or dst_sr == src_sr:
+                return sig, src_sr
+            n_new = max(1, int(round(sig.size * float(dst_sr) / float(src_sr))))
+            out = np.interp(
+                np.linspace(0.0, sig.size - 1, n_new, dtype=np.float32),
+                np.arange(sig.size, dtype=np.float32),
+                sig,
+            ).astype(np.float32)
+            return out, dst_sr
 
         def _runner():
             err = ""
-            try:
-                pos = 0
-                step = max(256, play_sr // 50)
-                nch = min(2, int(sd.query_devices(dev_idx)["max_output_channels"]))
-                with sd.OutputStream(
-                    device=dev_idx, samplerate=play_sr, channels=nch,
-                    dtype="float32", blocksize=step,
-                ) as out_st:
-                    while pos < arr.size and not self._audition_stop.is_set():
-                        seg = arr[pos : pos + step]
-                        if seg.size < step:
-                            seg = np.pad(seg, (0, step - seg.size))
-                        out_st.write(seg[:, None] if nch == 1 else np.repeat(seg[:, None], nch, axis=1))
-                        pos += step
-            except Exception as exc:  # noqa: BLE001
-                err = str(exc)
+            played = False
+            last_exc = ""
+            for dev_idx, dev_name, dev_sr, api_name in cands[:4]:
+                if self._audition_stop.is_set():
+                    played = True
+                    break
+                try:
+                    sig, play_sr = _resample(arr, int(sr), int(dev_sr))
+                    # 尾部补 80ms 静音，防止 PortAudio 关流时截断最后一个音节
+                    sig = np.pad(sig, (0, max(256, int(play_sr * 0.08))))
+                    step = max(256, play_sr // 50)
+                    nch = min(2, int(sd.query_devices(dev_idx)["max_output_channels"]))
+                    with sd.OutputStream(
+                        device=dev_idx, samplerate=play_sr, channels=nch,
+                        dtype="float32", blocksize=step,
+                    ) as out_st:
+                        pos = 0
+                        while pos < sig.size and not self._audition_stop.is_set():
+                            seg = sig[pos : pos + step]
+                            if seg.size < step:
+                                seg = np.pad(seg, (0, step - seg.size))
+                            out_st.write(
+                                seg[:, None] if nch == 1 else np.repeat(seg[:, None], nch, axis=1)
+                            )
+                            pos += step
+                    played = True
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    last_exc = "%s [%s]: %s" % (dev_name, api_name, exc)
+            if not played:
+                err = last_exc or "监听设备打开失败"
             if on_done:
                 try:
                     on_done(err)
@@ -613,8 +696,29 @@ class VoiceEngine:
             target=_runner, name="rvc-audition-play", daemon=True
         )
         self._audition_thread.start()
-        self._log("试听回放中（设备：%s）", dev_name)
+        self._log(
+            "试听回放中（%.1fs · 峰值 %.1f dB · 监听：%s [%s]）",
+            dur, peak_db, primary[1], primary[3],
+        )
         return True
+
+    def play_test_tone(self, preferred_name="", preferred_hostapi="", exclude_name="", on_done=None):
+        """向监听设备播放一段轻柔双音提示（0.35s，-18 dBFS），一键确认耳机/音响能出声。"""
+        sr = 48000
+        n1, n2 = int(sr * 0.16), int(sr * 0.20)
+        t1 = np.arange(n1, dtype=np.float32) / sr
+        t2 = np.arange(n2, dtype=np.float32) / sr
+        env1 = np.sin(np.pi * np.linspace(0.0, 1.0, n1, dtype=np.float32)) ** 0.7
+        env2 = np.sin(np.pi * np.linspace(0.0, 1.0, n2, dtype=np.float32)) ** 0.7
+        tone = np.concatenate([
+            0.13 * env1 * np.sin(2.0 * np.pi * 523.25 * t1),
+            0.13 * env2 * np.sin(2.0 * np.pi * 659.25 * t2),
+        ]).astype(np.float32)
+        return self.play_audition(
+            tone, sr, preferred_name=preferred_name,
+            preferred_hostapi=preferred_hostapi, exclude_name=exclude_name,
+            on_done=on_done,
+        )
 
     def set_scope(self, enabled):
         self.show_scope = bool(enabled)

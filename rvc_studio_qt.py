@@ -21,18 +21,19 @@ import time
 from logging.handlers import RotatingFileHandler
 
 from PySide6.QtCore import (
-    QAbstractNativeEventFilter, QEasingCurve, QPointF, QRectF, Qt, QThread, QTimer,
-    QVariantAnimation, Signal,
+    QAbstractNativeEventFilter, QEasingCurve, QPointF, QPropertyAnimation, QRectF, Qt,
+    QThread, QTimer, QVariantAnimation, Signal,
 )
 from PySide6.QtGui import (
-    QColor, QFont, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPalette, QPen,
-    QPixmap, QPolygonF, QRadialGradient,
+    QColor, QCursor, QFont, QIcon, QImage, QKeySequence, QPainter, QPainterPath,
+    QPalette, QPen, QPixmap, QPolygonF, QRadialGradient,
 )
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QGraphicsDropShadowEffect,
@@ -312,13 +313,92 @@ QComboBox QAbstractItemView {{
 }}
 QMenu {{
     background: {t["CARD"]};
+    border: 1px solid {t["SHELL_BD"]};
+    border-radius: 11px;
+    padding: 5px;
+    color: {t["INK"]};
+    font-size: 12px;
+}}
+QMenu::item {{
+    padding: 6px 16px 6px 12px;
+    border-radius: 7px;
+    margin: 1px 0;
+}}
+QMenu::item:selected {{ background: {t["HOVER"]}; color: {t["INK"]}; }}
+QMenu::separator {{
+    height: 1px;
+    background: {t["LINE"]};
+    margin: 4px 6px;
+}}
+QFrame#trayShell {{
+    background: {t["CARD"]};
+    border: 1px solid {t["SHELL_BD"]};
+    border-radius: 14px;
+}}
+QLabel#trayTitle {{ color: {t["INK"]}; font-size: 13px; font-weight: 700; }}
+QLabel#traySub {{ color: {t["HELPER"]}; font-size: 11px; }}
+QLabel#traySub[state="active"] {{ color: {t["GREEN"]}; font-weight: 600; }}
+QLabel#traySub[state="muted"] {{ color: {t["CLS_FG"]}; font-weight: 600; }}
+QLabel#traySub[state="raw"] {{ color: {t["AMBER"]}; font-weight: 600; }}
+QLabel#traySection {{ color: {t["HELPER"]}; font-size: 10px; font-weight: 600; padding-left: 4px; }}
+QPushButton#trayQuick {{
+    background: {t["SUBTILE"]};
+    color: {t["SECOND"]};
     border: 1px solid {t["LINE"]};
     border-radius: 8px;
-    padding: 4px;
-    color: {t["INK"]};
+    padding: 6px 8px;
+    font-size: 11px;
+    font-weight: 600;
 }}
-QMenu::item {{ padding: 5px 14px; border-radius: 5px; }}
-QMenu::item:selected {{ background: {t["HOVER"]}; }}
+QPushButton#trayQuick:hover {{ border-color: {t["BORDER_HI"]}; color: {t["INK"]}; background: {t["HOVER"]}; }}
+QPushButton#trayQuick[state="muted"] {{
+    background: {t["CLS_BG"]};
+    color: {t["CLS_FG"]};
+    border: 1px solid {t["CLS_FG"]};
+}}
+QPushButton#trayQuick[state="raw"] {{
+    background: {t["SUBTILE"]};
+    color: {t["AMBER"]};
+    border: 1px solid {t["AMBER"]};
+}}
+QPushButton#trayItem {{
+    background: transparent;
+    color: {t["SECOND"]};
+    border: 1px solid transparent;
+    border-radius: 8px;
+    padding: 6px 9px;
+    text-align: left;
+    font-size: 12px;
+    font-weight: 500;
+}}
+QPushButton#trayItem:hover {{ background: {t["HOVER"]}; color: {t["INK"]}; }}
+QPushButton#trayItem[active="true"] {{
+    background: {t["SEL_BG"]};
+    color: {t["SEL_FG"]};
+    border: 1px solid {t["SEL_BD"]};
+    font-weight: 600;
+}}
+QPushButton#trayDanger {{
+    background: transparent;
+    color: {t["HELPER"]};
+    border: none;
+    border-radius: 8px;
+    padding: 6px 9px;
+    text-align: left;
+    font-size: 12px;
+    font-weight: 500;
+}}
+QPushButton#trayDanger:hover {{ background: {t["CLS_BG"]}; color: {t["CLS_FG"]}; }}
+QFrame#closeOpt {{
+    background: {t["SUBTILE"]};
+    border: 1px solid {t["LINE"]};
+    border-radius: 10px;
+}}
+QFrame#closeOpt:hover {{ border-color: {t["BORDER_HI"]}; background: {t["HOVER"]}; }}
+QFrame#closeOpt[selected="true"] {{
+    background: {t["CARD"]};
+    border: 1.5px solid {t["INK"]};
+}}
 QLineEdit#modelSearch {{
     background: {t["CARD"]};
     border: 1px solid {t["LINE"]};
@@ -623,6 +703,126 @@ def make_arrow_icon(path, color="#78756E"):
     p.end()
     img.save(path)
     return path
+
+
+class ThemeToggleButton(QPushButton):
+    """矢量自绘昼夜切换按钮：以精确双圆弧弯月 / 极简太阳替代系统难看的 Unicode 字符。"""
+
+    def __init__(self, dark=False, parent=None):
+        super().__init__("", parent)
+        self._dark = bool(dark)
+        self._hover = False
+        self.setObjectName("winCtrl")
+        self.setCursor(Qt.PointingHandCursor)
+
+    def set_dark(self, dark):
+        self._dark = bool(dark)
+        self.update()
+
+    def enterEvent(self, event):
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        side = min(self.width(), self.height()) * 0.62
+        side = max(13.0, min(15.5, side))
+        scale = side / 24.0
+        ox = (self.width() - side) / 2.0
+        oy = (self.height() - side) / 2.0
+        p.translate(ox, oy)
+        p.scale(scale, scale)
+
+        if self._dark:
+            col = QColor("#F2CA7E") if self._hover else QColor(T["SECOND"])
+            pen = QPen(col, 2.05, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+            p.setPen(pen)
+            fill = QColor(col)
+            fill.setAlpha(36 if self._hover else 22)
+            p.setBrush(fill)
+            p.drawEllipse(QPointF(12.0, 12.0), 4.1, 4.1)
+            for i in range(8):
+                ang = math.radians(i * 45.0)
+                ca, sa = math.cos(ang), math.sin(ang)
+                p.drawLine(
+                    QPointF(12.0 + ca * 7.2, 12.0 + sa * 7.2),
+                    QPointF(12.0 + ca * 9.3, 12.0 + sa * 9.3),
+                )
+        else:
+            col = QColor(T["INK"]) if self._hover else QColor(T["SECOND"])
+            cx1, cy1, r1 = 11.7, 12.3, 8.2
+            cx2, cy2, r2 = 15.6, 8.4, 6.9
+            dx, dy = cx2 - cx1, cy2 - cy1
+            d = math.hypot(dx, dy)
+            base1 = math.degrees(math.atan2(-dy, dx))
+            a1 = math.degrees(math.acos((r1 * r1 + d * d - r2 * r2) / (2.0 * r1 * d)))
+            a2 = math.degrees(math.acos((r2 * r2 + d * d - r1 * r1) / (2.0 * r2 * d)))
+            base2 = base1 + 180.0
+            path = QPainterPath()
+            r1_rect = QRectF(cx1 - r1, cy1 - r1, 2.0 * r1, 2.0 * r1)
+            r2_rect = QRectF(cx2 - r2, cy2 - r2, 2.0 * r2, 2.0 * r2)
+            path.arcMoveTo(r1_rect, base1 + a1)
+            path.arcTo(r1_rect, base1 + a1, 360.0 - 2.0 * a1)
+            path.arcTo(r2_rect, base2 + a2, -2.0 * a2)
+            path.closeSubpath()
+            fill = QColor(col)
+            fill.setAlpha(42 if self._hover else 26)
+            p.setBrush(fill)
+            p.setPen(QPen(col, 2.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.drawPath(path)
+        p.end()
+
+
+class MiniModeButton(QPushButton):
+    """矢量自绘画中画 / Mini 置顶小条按钮，放在标题栏最小化与关闭按键旁，一键切换小条。"""
+
+    def __init__(self, parent=None):
+        super().__init__("", parent)
+        self._hover = False
+        self.setObjectName("winCtrl")
+        self.setCursor(Qt.PointingHandCursor)
+
+    def enterEvent(self, event):
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        side = min(self.width(), self.height()) * 0.64
+        side = max(13.5, min(15.5, side))
+        scale = side / 24.0
+        ox = (self.width() - side) / 2.0
+        oy = (self.height() - side) / 2.0
+        p.translate(ox, oy)
+        p.scale(scale, scale)
+
+        col = QColor(T["INK"]) if self._hover else QColor(T["SECOND"])
+        pen = QPen(col, 1.95, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(QRectF(2.8, 4.3, 18.4, 15.4), 2.8, 2.8)
+        pill = QColor(col)
+        pill.setAlpha(245 if self._hover else 205)
+        p.setPen(Qt.NoPen)
+        p.setBrush(pill)
+        p.drawRoundedRect(QRectF(11.3, 11.7, 7.2, 5.2), 1.5, 1.5)
+        p.end()
 
 
 class ThemeTransitionOverlay(QWidget):
@@ -1176,16 +1376,16 @@ class MiniFloatingBar(QWidget):
         self.move(x, y)
 
     def contextMenuEvent(self, event):
-        menu = QMenu(self)
-        act_mute = menu.addAction("🔊 解除静音" if self.studio.muted else "🔇 一键静音")
+        menu = _style_popup_menu(QMenu(self))
+        act_mute = menu.addAction("●  解除静音" if self.studio.muted else "⊘  一键静音")
         act_mute.triggered.connect(self.studio._toggle_mute)
         is_raw = self.studio.rb_monitor.isChecked()
-        act_raw = menu.addAction("切回变声" if is_raw else "切到原声直通")
+        act_raw = menu.addAction("●  切回变声" if is_raw else "○  原声直通")
         act_raw.triggered.connect(self.studio._toggle_raw_voice)
         pinned = [m for m in self.studio.pinned_models if m in self.studio._all_models]
         if pinned:
             menu.addSeparator()
-            sub = menu.addMenu("★ 切换常用模型")
+            sub = _style_popup_menu(menu.addMenu("★  常用模型"))
             cur_m = self.studio.pth_combo.currentText()
             for m in pinned:
                 a = sub.addAction(self.studio._model_display_name(m))
@@ -1193,7 +1393,7 @@ class MiniFloatingBar(QWidget):
                 a.setChecked(m == cur_m)
                 a.triggered.connect(lambda _c=False, name=m: self.studio.pth_combo.setCurrentText(name))
         menu.addSeparator()
-        op_menu = menu.addMenu("窗口透明度")
+        op_menu = _style_popup_menu(menu.addMenu("◐  窗口透明"))
         cur_op = int(round(self.windowOpacity() * 100))
         for pct in (100, 90, 78, 65):
             a = op_menu.addAction("%d%%" % pct)
@@ -1201,7 +1401,7 @@ class MiniFloatingBar(QWidget):
             a.setChecked(abs(cur_op - pct) <= 4)
             a.triggered.connect(lambda _c=False, p=pct: self.studio._set_mini_opacity(p / 100.0))
         menu.addSeparator()
-        act_exp = menu.addAction("↗ 展开主窗口")
+        act_exp = menu.addAction("↗  展开主窗口")
         act_exp.triggered.connect(self.studio._exit_mini_mode)
         menu.exec(event.globalPos())
 
@@ -1220,6 +1420,388 @@ class MiniFloatingBar(QWidget):
             self._drag_pos = None
             self._snap_to_screen()
             self.studio._remember_mini_pos(self.x(), self.y())
+        super().mouseReleaseEvent(event)
+
+
+def _style_popup_menu(menu):
+    """消除 Windows 原生 QMenu 圆角黑边伪影，保持与暖纸/炭黑卡片一致的干净倒角。"""
+    menu.setWindowFlags(
+        menu.windowFlags() | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint
+    )
+    menu.setAttribute(Qt.WA_TranslucentBackground, True)
+    return menu
+
+
+class TrayPopover(QWidget):
+    """同款暖纸/炭黑圆角悬浮托盘面板：无原生菜单黑角与花哨 emoji，卡片化一键直达。"""
+
+    def __init__(self, studio, app_icon):
+        super().__init__(
+            None,
+            Qt.Popup | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint,
+        )
+        self.studio = studio
+        self._app_icon = app_icon
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setObjectName("winRoot")
+        self.setFixedWidth(252)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(8, 8, 8, 8)
+        outer.setSpacing(0)
+
+        shell = QFrame()
+        shell.setObjectName("trayShell")
+        shadow = QGraphicsDropShadowEffect(shell)
+        shadow.setBlurRadius(20)
+        shadow.setOffset(0, 4)
+        shadow.setColor(QColor(0, 0, 0, 110))
+        shell.setGraphicsEffect(shadow)
+        self._shell_box = shell
+        self._shadow = shadow
+        self._theme_overlay = None
+        self._btn_theme = None
+        self._body = QVBoxLayout(shell)
+        self._body.setContentsMargins(12, 12, 12, 10)
+        self._body.setSpacing(8)
+        outer.addWidget(shell)
+
+        self._fade = QPropertyAnimation(self, b"windowOpacity", self)
+        self._fade.setDuration(130)
+        self._fade.setEasingCurve(QEasingCurve.OutCubic)
+
+    def hideEvent(self, event):
+        if self._theme_overlay is not None:
+            self._theme_overlay.abort()
+            self._theme_overlay = None
+        super().hideEvent(event)
+
+    def refresh_theme(self):
+        dark = self.studio.theme == "dark"
+        self._shadow.setColor(
+            QColor(0, 0, 0, 130) if dark else QColor(24, 24, 27, 44)
+        )
+        if self._btn_theme is not None:
+            self._btn_theme.set_dark(dark)
+            self._btn_theme.setToolTip("切换到暖纸浅色" if dark else "切换到炭黑夜间")
+        for w in self.findChildren(QWidget):
+            w.update()
+        self.update()
+
+    def _clear_layout(self, layout):
+        while layout.count():
+            item = layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+            sub = item.layout()
+            if sub is not None:
+                self._clear_layout(sub)
+                sub.deleteLater()
+
+    def _clear_body(self):
+        self._clear_layout(self._body)
+
+    def _add_divider(self):
+        d = QFrame()
+        d.setObjectName("divider")
+        d.setFixedHeight(1)
+        self._body.addWidget(d)
+
+    def _run_and_hide(self, fn):
+        self.hide()
+        fn()
+
+    def rebuild(self):
+        self._clear_body()
+        st = self.studio
+        self._shadow.setColor(
+            QColor(0, 0, 0, 130) if st.theme == "dark" else QColor(24, 24, 27, 44)
+        )
+
+        # 1) 顶部品牌 + 实时状态 + 一键昼夜切换
+        head = QHBoxLayout()
+        head.setSpacing(9)
+        ico = QLabel()
+        ico.setPixmap(self._app_icon.pixmap(26, 26))
+        ico.setFixedSize(26, 26)
+        meta = QVBoxLayout()
+        meta.setSpacing(1)
+        title = QLabel("RVC Studio")
+        title.setObjectName("trayTitle")
+        sub = QLabel()
+        sub.setObjectName("traySub")
+        cur_disp = st._model_display_name(st.pth_combo.currentText())
+        short_disp = cur_disp if len(cur_disp) <= 13 else (cur_disp[:12] + "…")
+        if st.muted:
+            sub.setText("● 已静音")
+            set_widget_prop(sub, "state", "muted")
+        elif st.running and st.rb_monitor.isChecked():
+            sub.setText("● 原声直通")
+            set_widget_prop(sub, "state", "raw")
+        elif st.running:
+            sub.setText("● 运行中 · %s" % short_disp)
+            set_widget_prop(sub, "state", "active")
+        else:
+            sub.setText("○ 待机 · %s" % short_disp)
+            set_widget_prop(sub, "state", "idle")
+        meta.addWidget(title)
+        meta.addWidget(sub)
+        btn_th = ThemeToggleButton(dark=(st.theme == "dark"))
+        btn_th.setFixedSize(28, 26)
+        btn_th.setToolTip("切换到暖纸浅色" if st.theme == "dark" else "切换到炭黑夜间")
+        btn_th.clicked.connect(st._toggle_theme)
+        self._btn_theme = btn_th
+        head.addWidget(ico)
+        head.addLayout(meta, 1)
+        head.addWidget(btn_th)
+        self._body.addLayout(head)
+
+        # 2) 主启停按钮 + 静音/原声双快捷胶囊
+        btn_run = QPushButton("■  停止变声" if st.running else "▶  开始变声")
+        btn_run.setObjectName("primaryRunning" if st.running else "primary")
+        btn_run.setStyleSheet("padding: 7px 12px; border-radius: 9px; font-size: 12px;")
+        btn_run.setEnabled(st.engine is not None)
+        btn_run.setCursor(Qt.PointingHandCursor)
+        btn_run.clicked.connect(lambda: self._run_and_hide(st._toggle_running))
+        self._body.addWidget(btn_run)
+
+        qrow = QHBoxLayout()
+        qrow.setSpacing(6)
+        b_mute = QPushButton("● 已静音" if st.muted else "静音")
+        b_mute.setObjectName("trayQuick")
+        b_mute.setCursor(Qt.PointingHandCursor)
+        set_widget_prop(b_mute, "state", "muted" if st.muted else "idle")
+        b_mute.clicked.connect(lambda: (st._toggle_mute(), self.rebuild()))
+        is_raw = st.rb_monitor.isChecked()
+        b_raw = QPushButton("● 原声中" if is_raw else "原声直通")
+        b_raw.setObjectName("trayQuick")
+        b_raw.setCursor(Qt.PointingHandCursor)
+        set_widget_prop(b_raw, "state", "raw" if is_raw else "idle")
+        b_raw.clicked.connect(lambda: (st._toggle_raw_voice(), self.rebuild()))
+        qrow.addWidget(b_mute, 1)
+        qrow.addWidget(b_raw, 1)
+        self._body.addLayout(qrow)
+
+        # 3) 常用置顶模型一键直切（不用二级悬浮菜单）
+        pinned = [m for m in st.pinned_models if m in st._all_models][:5]
+        if pinned:
+            self._add_divider()
+            sec = QLabel("常用模型")
+            sec.setObjectName("traySection")
+            self._body.addWidget(sec)
+            cur_m = st.pth_combo.currentText()
+            mlay = QVBoxLayout()
+            mlay.setSpacing(2)
+            for m in pinned:
+                bm = QPushButton("★  %s" % st._model_display_name(m))
+                bm.setObjectName("trayItem")
+                bm.setCursor(Qt.PointingHandCursor)
+                set_widget_prop(bm, "active", "true" if m == cur_m else "false")
+                bm.clicked.connect(
+                    lambda _c=False, name=m: self._run_and_hide(
+                        lambda: st.pth_combo.setCurrentText(name)
+                    )
+                )
+                mlay.addWidget(bm)
+            self._body.addLayout(mlay)
+
+        # 4) 窗口操作 + 彻底退出（统一对齐无 emoji）
+        self._add_divider()
+        actions = QVBoxLayout()
+        actions.setSpacing(2)
+        if not st.mini_bar.isVisible():
+            b_mini = QPushButton("↙  Mini 置顶小条")
+            b_mini.setObjectName("trayItem")
+            b_mini.setCursor(Qt.PointingHandCursor)
+            b_mini.clicked.connect(lambda: self._run_and_hide(st._enter_mini_mode))
+            actions.addWidget(b_mini)
+        b_main = QPushButton("↗  打开主窗口")
+        b_main.setObjectName("trayItem")
+        b_main.setCursor(Qt.PointingHandCursor)
+        b_main.clicked.connect(lambda: self._run_and_hide(st._exit_mini_mode))
+        actions.addWidget(b_main)
+        self._body.addLayout(actions)
+
+        self._add_divider()
+        b_quit = QPushButton("×  彻底退出")
+        b_quit.setObjectName("trayDanger")
+        b_quit.setCursor(Qt.PointingHandCursor)
+        b_quit.clicked.connect(lambda: self._run_and_hide(st._quit_app))
+        self._body.addWidget(b_quit)
+        if self.isVisible():
+            for child in self._shell_box.children():
+                if isinstance(child, QWidget) and child is not self._theme_overlay:
+                    child.show()
+        self._body.activate()
+        self.adjustSize()
+
+    def popup_at(self, pos):
+        self.rebuild()
+        screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
+        geo = screen.availableGeometry() if screen else QRectF(0, 0, 1920, 1080).toRect()
+        w, h = self.sizeHint().width(), self.sizeHint().height()
+        x = pos.x() - w // 2
+        y = pos.y() - h - 8
+        if y < geo.top() + 8:
+            y = pos.y() + 8
+        x = max(geo.left() + 8, min(geo.right() - w - 8, x))
+        y = max(geo.top() + 8, min(geo.bottom() - h - 8, y))
+        self.move(int(x), int(y))
+        self._fade.stop()
+        self.setWindowOpacity(0.0)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self._fade.setStartValue(0.0)
+        self._fade.setEndValue(1.0)
+        self._fade.start()
+
+
+class CloseConfirmDialog(QDialog):
+    """首次点击关闭按钮时弹出的圆角卡片确认框：支持选最小化托盘/直接退出并记忆选择。"""
+
+    def __init__(self, parent, running=False, dark=False):
+        super().__init__(parent)
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setModal(True)
+        self.setObjectName("winRoot")
+        self.setFixedWidth(382)
+        self._drag_pos = None
+        self._choice = "tray"
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(12, 12, 12, 12)
+        shell = QFrame()
+        shell.setObjectName("trayShell")
+        shadow = QGraphicsDropShadowEffect(shell)
+        shadow.setBlurRadius(24)
+        shadow.setOffset(0, 5)
+        shadow.setColor(QColor(0, 0, 0, 135) if dark else QColor(24, 24, 27, 46))
+        shell.setGraphicsEffect(shadow)
+        lay = QVBoxLayout(shell)
+        lay.setContentsMargins(18, 15, 18, 16)
+        lay.setSpacing(12)
+        outer.addWidget(shell)
+
+        head = QHBoxLayout()
+        title = QLabel("关闭 RVC Studio")
+        title.setStyleSheet("font-size: 14px; font-weight: 700;")
+        b_cls = QPushButton("×")
+        b_cls.setObjectName("winClose")
+        b_cls.setFixedSize(26, 24)
+        b_cls.setCursor(Qt.PointingHandCursor)
+        b_cls.clicked.connect(self.reject)
+        head.addWidget(title)
+        head.addStretch(1)
+        head.addWidget(b_cls)
+        lay.addLayout(head)
+
+        sub = QLabel(
+            "当前正在变声中，请选择关闭主窗口时的操作："
+            if running else "请选择点击关闭按钮时的操作："
+        )
+        sub.setObjectName("sectionHint")
+        lay.addWidget(sub)
+
+        self._opts = {}
+        self._radios = {}
+        grp = QButtonGroup(self)
+        for key, label, desc in (
+            ("tray", "最小化到系统托盘", "隐藏主窗口到右下角托盘，保持后台变声不中断"),
+            ("quit", "直接退出程序", "停止音频引擎并彻底退出 RVC Studio"),
+        ):
+            box = QFrame()
+            box.setObjectName("closeOpt")
+            box.setCursor(Qt.PointingHandCursor)
+            bl = QVBoxLayout(box)
+            bl.setContentsMargins(12, 9, 12, 9)
+            bl.setSpacing(2)
+            rb = QRadioButton(label)
+            rb.setStyleSheet("font-size: 12.5px; font-weight: 600;")
+            rb.setCursor(Qt.PointingHandCursor)
+            grp.addButton(rb)
+            dl = QLabel(desc)
+            dl.setObjectName("hint")
+            dl.setContentsMargins(22, 0, 0, 0)
+            bl.addWidget(rb)
+            bl.addWidget(dl)
+            box.mousePressEvent = lambda _e, b=rb: b.setChecked(True)
+            rb.toggled.connect(lambda checked, k=key: checked and self._select(k))
+            self._opts[key] = box
+            self._radios[key] = rb
+            lay.addWidget(box)
+
+        self.chk_remember = QCheckBox("记住我的选择（可在「音频设备」中修改）")
+        self.chk_remember.setChecked(True)
+        lay.addWidget(self.chk_remember)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        btns.addStretch(1)
+        b_cancel = QPushButton("取消")
+        b_cancel.setObjectName("ghost")
+        b_cancel.setCursor(Qt.PointingHandCursor)
+        b_cancel.clicked.connect(self.reject)
+        self.btn_ok = QPushButton("最小化到托盘")
+        self.btn_ok.setObjectName("primary")
+        self.btn_ok.setStyleSheet("padding: 7px 16px; border-radius: 9px; font-size: 12px;")
+        self.btn_ok.setCursor(Qt.PointingHandCursor)
+        self.btn_ok.setDefault(True)
+        self.btn_ok.clicked.connect(self.accept)
+        btns.addWidget(b_cancel)
+        btns.addWidget(self.btn_ok)
+        lay.addLayout(btns)
+
+        self._radios["tray"].setChecked(True)
+        self._select("tray")
+        self.adjustSize()
+
+    def _select(self, key):
+        self._choice = key
+        for k, box in self._opts.items():
+            set_widget_prop(box, "selected", "true" if k == key else "false")
+        is_quit = key == "quit"
+        self.btn_ok.setText("确认退出" if is_quit else "最小化到托盘")
+        self.btn_ok.setObjectName("primaryRunning" if is_quit else "primary")
+        self.btn_ok.style().unpolish(self.btn_ok)
+        self.btn_ok.style().polish(self.btn_ok)
+
+    def choice(self):
+        return self._choice
+
+    def remember(self):
+        return self.chk_remember.isChecked()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        par = self.parentWidget()
+        if par is not None and par.isVisible():
+            g = par.frameGeometry()
+            self.move(
+                g.center().x() - self.width() // 2,
+                g.center().y() - self.height() // 2,
+            )
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and event.position().y() <= 48:
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_pos is not None and event.buttons() & Qt.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._drag_pos = None
         super().mouseReleaseEvent(event)
 
 
@@ -1395,7 +1977,6 @@ class EngineWorker(QThread):
 
     def run(self):
         try:
-            self.engine.on_log(self.log.emit)
             if not self.engine.set_values(self.values):
                 self.failed.emit("参数校验失败")
                 return
@@ -1406,12 +1987,13 @@ class EngineWorker(QThread):
 
 
 class Studio(QMainWindow):
+    engine_log = Signal(str)
     engine_error = Signal(str, bool)
     audition_finished = Signal(str)
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("RVC Studio v3.0.3")
+        self.setWindowTitle("RVC Studio v3.0.4")
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.resize(1004, 694)
@@ -1420,6 +2002,7 @@ class Studio(QMainWindow):
         self.running = False
         self.muted = False
         self._force_quit = False
+        self._close_action = "ask"
         self._tray_notified = False
         self._audition_state = "idle"
         self._mini_pos = None
@@ -1520,6 +2103,7 @@ class Studio(QMainWindow):
         self._setup_tray(app_icon)
         self._setup_global_hotkeys()
 
+        self.engine_log.connect(self.append_log)
         self.engine_error.connect(self._handle_engine_error)
         self.audition_finished.connect(self._on_audition_finished)
         self.btn_start.setEnabled(False)
@@ -1531,7 +2115,7 @@ class Studio(QMainWindow):
 
     def _on_engine_ready(self, engine):
         self.engine = engine
-        engine.on_log(self.append_log)
+        engine.on_log(self.engine_log.emit)
         engine.on_error(self._on_engine_error)
         engine.set_muted(self.muted)
         self.btn_start.setEnabled(True)
@@ -1581,12 +2165,17 @@ class Studio(QMainWindow):
         self.lbl_page_title.setObjectName("pageTitle")
         lay.addWidget(self.lbl_page_title)
         lay.addStretch(1)
-        self.btn_theme = QPushButton("☾")
-        self.btn_theme.setObjectName("winCtrl")
+        self.btn_theme = ThemeToggleButton(dark=False)
         self.btn_theme.setFixedSize(28, 24)
-        self.btn_theme.setCursor(Qt.PointingHandCursor)
         self.btn_theme.setToolTip("切换黑夜 / 暖纸模式")
         self.btn_theme.clicked.connect(self._toggle_theme)
+        sep = QFrame()
+        sep.setObjectName("divider")
+        sep.setFixedSize(1, 12)
+        self.btn_mini = MiniModeButton()
+        self.btn_mini.setFixedSize(28, 24)
+        self.btn_mini.setToolTip("切到 Mini 置顶小条")
+        self.btn_mini.clicked.connect(self._enter_mini_mode)
         b_min = QPushButton("−")
         b_min.setObjectName("winCtrl")
         b_min.setFixedSize(28, 24)
@@ -1600,6 +2189,10 @@ class Studio(QMainWindow):
         b_cls.setToolTip("关闭")
         b_cls.clicked.connect(self.close)
         lay.addWidget(self.btn_theme)
+        lay.addSpacing(2)
+        lay.addWidget(sep)
+        lay.addSpacing(2)
+        lay.addWidget(self.btn_mini)
         lay.addWidget(b_min)
         lay.addWidget(b_cls)
         return bar
@@ -1616,6 +2209,9 @@ class Studio(QMainWindow):
         name = "dark" if name == "dark" else "light"
         old_pm = None
         mini_old_pm = None
+        tray_old_pm = None
+        tray_origin = None
+        pop = getattr(self, "_tray_popover", None)
         if animate and name != self.theme:
             if hasattr(self, "_shell_frame") and self.isVisible() and self._shell_frame.width() > 0:
                 old_pm = self._shell_frame.grab()
@@ -1631,6 +2227,20 @@ class Studio(QMainWindow):
                 if self.mini_bar._theme_overlay is not None:
                     self.mini_bar._theme_overlay.abort()
                     self.mini_bar._theme_overlay = None
+            if (
+                pop is not None and pop.isVisible()
+                and hasattr(pop, "_shell_box") and pop._shell_box.width() > 0
+            ):
+                if pop._btn_theme is not None:
+                    tray_origin = pop._btn_theme.mapTo(
+                        pop._shell_box, pop._btn_theme.rect().center()
+                    )
+                else:
+                    tray_origin = QPointF(pop._shell_box.width() - 24.0, 24.0)
+                tray_old_pm = pop._shell_box.grab()
+                if pop._theme_overlay is not None:
+                    pop._theme_overlay.abort()
+                    pop._theme_overlay = None
 
         self.theme = name
         T.clear()
@@ -1654,7 +2264,7 @@ class Studio(QMainWindow):
                 QColor(0, 0, 0, 125) if name == "dark" else QColor(24, 24, 27, 42)
             )
         if hasattr(self, "btn_theme"):
-            self.btn_theme.setText("☀" if name == "dark" else "☾")
+            self.btn_theme.set_dark(name == "dark")
             self.btn_theme.setToolTip("切换到暖纸浅色模式" if name == "dark" else "切换到炭黑夜间模式")
         self._update_pin_button(self.pth_combo.currentText() if hasattr(self, "pth_combo") else "")
         for w in self.findChildren(QWidget):
@@ -1663,6 +2273,8 @@ class Studio(QMainWindow):
             for w in self.mini_bar.findChildren(QWidget):
                 w.update()
             self.mini_bar.update()
+        if pop is not None and pop.isVisible():
+            pop.refresh_theme()
 
         if old_pm is not None:
             origin = self.btn_theme.mapTo(self._shell_frame, self.btn_theme.rect().center())
@@ -1683,6 +2295,15 @@ class Studio(QMainWindow):
             mov.destroyed.connect(lambda _o=None, h=self.mini_bar, o=mov: self._clear_overlay_ref(h, o))
             self.mini_bar._theme_overlay = mov
             mov.start()
+        if tray_old_pm is not None and pop is not None and pop.isVisible():
+            tb = pop._shell_box
+            tov = ThemeTransitionOverlay(
+                tb, tray_old_pm, tray_origin,
+                to_dark=(name == "dark"), corner_radius=14.0, duration=380,
+            )
+            tov.destroyed.connect(lambda _o=None, h=pop, o=tov: self._clear_overlay_ref(h, o))
+            pop._theme_overlay = tov
+            tov.start()
 
     def resizeEvent(self, event):
         if getattr(self, "_theme_overlay", None) is not None:
@@ -1726,7 +2347,7 @@ class Studio(QMainWindow):
         brand.setSpacing(1)
         t = QLabel("RVC Studio")
         t.setObjectName("brandTitle")
-        s = QLabel("Voice Workbench · v3.0.3")
+        s = QLabel("Voice Workbench · v3.0.4")
         s.setObjectName("sectionHint")
         brand.addWidget(t)
         brand.addWidget(s)
@@ -1804,12 +2425,6 @@ class Studio(QMainWindow):
         self.chk_ckpt.toggled.connect(lambda _v: self._fill_models())
         lay.addWidget(self.chk_ckpt)
 
-        self.btn_mini = QPushButton("↙  Mini 置顶小条")
-        self.btn_mini.setObjectName("ghost")
-        self.btn_mini.setCursor(Qt.PointingHandCursor)
-        self.btn_mini.clicked.connect(self._enter_mini_mode)
-        lay.addWidget(self.btn_mini)
-
         self.lbl_side_stat = QLabel("待机 · 延迟 0 ms · 溢出 0")
         self.lbl_side_stat.setObjectName("sideStat")
         lay.addWidget(self.lbl_side_stat)
@@ -1878,7 +2493,7 @@ class Studio(QMainWindow):
         fname = item.data(Qt.UserRole)
         if not fname:
             return
-        menu = QMenu(self)
+        menu = _style_popup_menu(QMenu(self))
         pinned = fname in self.pinned_models
         act_pin = menu.addAction("☆  取消置顶常用" if pinned else "★  置顶到常用")
         act_ren = menu.addAction("✎  设置显示昵称…")
@@ -2179,10 +2794,20 @@ class Studio(QMainWindow):
         for cb in (self.in_combo, self.out_combo, self.monitor_combo):
             cb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
             cb.setMinimumContentsLength(16)
-        self.monitor_combo.setToolTip("仅用于主控台「试听」回放，不经过虚拟麦、不发给队友")
+        self.monitor_combo.setToolTip("主控台「试听」回放所用的耳机/音响（不经过虚拟麦、不发给队友）")
+        self.monitor_combo.currentIndexChanged.connect(lambda _i: self._on_monitor_changed())
+        self.btn_test_mon = QPushButton("测试声音")
+        self.btn_test_mon.setObjectName("ghost")
+        self.btn_test_mon.setCursor(Qt.PointingHandCursor)
+        self.btn_test_mon.setToolTip("向当前监听设备播放一声轻柔提示音，确认耳机能出声")
+        self.btn_test_mon.clicked.connect(self._test_monitor_device)
+        mon_row = QHBoxLayout()
+        mon_row.setSpacing(10)
+        mon_row.addLayout(field_row("监听设备", self.monitor_combo), 1)
+        mon_row.addWidget(self.btn_test_mon)
         card_lay.addLayout(field_row("输入设备", self.in_combo))
         card_lay.addLayout(field_row("输出设备", self.out_combo))
-        card_lay.addLayout(field_row("试听耳机", self.monitor_combo))
+        card_lay.addLayout(mon_row)
 
         row = QHBoxLayout()
         row.setSpacing(14)
@@ -2218,12 +2843,23 @@ class Studio(QMainWindow):
         hk_lay.addLayout(hk_row)
 
         tray_row = QHBoxLayout()
-        tray_row.setSpacing(20)
-        self.chk_tray_close = QCheckBox("点关闭按钮最小化到系统托盘（不中断变声）")
-        self.chk_tray_close.setChecked(True)
+        tray_row.setSpacing(14)
+        self.rb_close_ask = QPushButton("每次询问")
+        self.rb_close_tray = QPushButton("最小化到托盘")
+        self.rb_close_quit = QPushButton("直接退出")
+        close_grp = QButtonGroup(self)
+        close_grp.setExclusive(True)
+        for b in (self.rb_close_ask, self.rb_close_tray, self.rb_close_quit):
+            close_grp.addButton(b)
+        close_seg = make_seg_bar([self.rb_close_ask, self.rb_close_tray, self.rb_close_quit])
+        self.rb_close_ask.setChecked(True)
+        self.rb_close_ask.clicked.connect(lambda: self._set_close_action("ask"))
+        self.rb_close_tray.clicked.connect(lambda: self._set_close_action("tray"))
+        self.rb_close_quit.clicked.connect(lambda: self._set_close_action("quit"))
         self.chk_auto_start = QCheckBox("启动后自动开始变声")
         self.chk_auto_start.setChecked(False)
-        tray_row.addWidget(self.chk_tray_close)
+        tray_row.addLayout(field_row("关闭按钮", close_seg, label_w=64))
+        tray_row.addSpacing(8)
         tray_row.addWidget(self.chk_auto_start)
         tray_row.addStretch(1)
         hk_lay.addLayout(tray_row)
@@ -2294,24 +2930,44 @@ class Studio(QMainWindow):
             pick(self.in_combo, ins, "Microphone")
         pick(self.out_combo, outs, "Voicemeeter Input")
         if hasattr(self, "monitor_combo"):
-            cur_mon = self.monitor_combo.currentText()
-            real_outs = ["自动选择耳机"]
+            cur_mon = self._get_monitor_device()
+            cur_out = self.out_combo.currentText()
+            auto_hint = ""
+            try:
+                di = api.get("default_output_device", -1)
+                if not isinstance(di, int) or di < 0 or di >= len(devs):
+                    di = sd.default.device[1]
+                if isinstance(di, int) and 0 <= di < len(devs):
+                    dn = devs[di]["name"]
+                    if not any(k in dn.lower() for k in ("voicemeeter", "vb-audio", "cable", "virtual", "vaio", "虚拟")):
+                        auto_hint = dn
+            except Exception:
+                pass
+            real_items, virt_items = [], []
             seen = set()
             for n in outs:
-                low = n.lower()
-                if any(k in low for k in ("voicemeeter", "vb-audio", "cable input", "virtual", "vaio")):
+                if n in seen or n == cur_out:
                     continue
-                if n not in seen:
-                    seen.add(n)
-                    real_outs.append(n)
+                seen.add(n)
+                low = n.lower()
+                is_v = any(k in low for k in ("voicemeeter", "vb-audio", "cable", "virtual", "vaio", "虚拟", "steam streaming"))
+                if is_v:
+                    virt_items.append(n)
+                else:
+                    real_items.append(n)
+            if not auto_hint and real_items:
+                auto_hint = real_items[0]
             self.monitor_combo.blockSignals(True)
             self.monitor_combo.clear()
-            self.monitor_combo.addItems(real_outs)
-            if cur_mon in real_outs:
-                self.monitor_combo.setCurrentText(cur_mon)
-            else:
-                self.monitor_combo.setCurrentIndex(0)
+            auto_label = ("自动（默认：%s）" % auto_hint) if auto_hint else "自动（跟随系统默认）"
+            self.monitor_combo.addItem(auto_label, "")
+            for n in real_items:
+                self.monitor_combo.addItem(n, n)
+            for n in virt_items:
+                self.monitor_combo.addItem("%s  · 虚拟" % n, n)
+            self._set_monitor_device(cur_mon)
             self.monitor_combo.blockSignals(False)
+            self._update_audition_tooltip()
         try:
             sr = int(sd.query_devices(kind="input").get("default_samplerate", 0))
         except Exception:
@@ -2539,7 +3195,9 @@ class Studio(QMainWindow):
         self.btn_audition = QPushButton("试听")
         self.btn_audition.setObjectName("auditionBtn")
         self.btn_audition.setCursor(Qt.PointingHandCursor)
-        self.btn_audition.setToolTip("内存试听（不写文件）：点一下说几秒，再点直接通过耳机回放（静音时也可悄声自检）")
+        self.btn_audition.setToolTip("左键试听回放（静音也可自检）· 右键快速切换监听设备")
+        self.btn_audition.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.btn_audition.customContextMenuRequested.connect(self._show_audition_menu)
         self.btn_audition.clicked.connect(self._toggle_audition)
         self.chk_scope = QCheckBox("详细波形")
         self.chk_scope.setStyleSheet("font-size: 11px;")
@@ -2845,16 +3503,97 @@ class Studio(QMainWindow):
         else:
             self.rb_monitor.setChecked(True)
 
+    def _get_monitor_device(self):
+        if not hasattr(self, "monitor_combo") or self.monitor_combo.count() == 0:
+            return ""
+        data = self.monitor_combo.currentData()
+        if data is not None:
+            return str(data)
+        txt = self.monitor_combo.currentText().strip()
+        return "" if txt in ("自动选择耳机", "") or txt.startswith("自动（") else txt
+
+    def _set_monitor_device(self, name):
+        if not hasattr(self, "monitor_combo") or self.monitor_combo.count() == 0:
+            return
+        target = (name or "").strip()
+        if target in ("", "自动选择耳机", "__auto__"):
+            self.monitor_combo.setCurrentIndex(0)
+            return
+        for i in range(self.monitor_combo.count()):
+            if str(self.monitor_combo.itemData(i) or "") == target:
+                self.monitor_combo.setCurrentIndex(i)
+                return
+        for i in range(1, self.monitor_combo.count()):
+            val = str(self.monitor_combo.itemData(i) or "")
+            if val and (val.startswith(target) or target.startswith(val)):
+                self.monitor_combo.setCurrentIndex(i)
+                return
+        self.monitor_combo.setCurrentIndex(0)
+
+    def _update_audition_tooltip(self):
+        if not hasattr(self, "btn_audition") or not hasattr(self, "monitor_combo"):
+            return
+        disp = self.monitor_combo.currentText() or "自动"
+        self.btn_audition.setToolTip(
+            "试听回放（当前监听：%s）\n左键开始/回放（静音也能悄声自检）· 右键可快速切换监听设备" % disp
+        )
+
+    def _on_monitor_changed(self):
+        self._update_audition_tooltip()
+        self._save_settings()
+
+    def _test_monitor_device(self):
+        mon = self._get_monitor_device()
+        host = self.host_combo.currentText() if hasattr(self, "host_combo") else ""
+        excl = self.out_combo.currentText() if hasattr(self, "out_combo") else ""
+        if self.engine is not None and hasattr(self.engine, "play_test_tone"):
+            ok = self.engine.play_test_tone(
+                preferred_name=mon, preferred_hostapi=host, exclude_name=excl,
+                on_done=lambda err="": err and self.engine_log.emit("监听测试失败：%s" % err),
+            )
+            if ok:
+                self.btn_test_mon.setText("已播测试音")
+                QTimer.singleShot(
+                    900, lambda: hasattr(self, "btn_test_mon") and self.btn_test_mon.setText("测试声音")
+                )
+            return
+        self.append_log("引擎加载中，请稍候 2 秒再试测试音")
+
+    def _show_audition_menu(self, pos):
+        if not hasattr(self, "monitor_combo") or self.monitor_combo.count() == 0:
+            return
+        menu = _style_popup_menu(QMenu(self))
+        cur = self._get_monitor_device()
+        for i in range(self.monitor_combo.count()):
+            lbl = self.monitor_combo.itemText(i)
+            val = str(self.monitor_combo.itemData(i) or "")
+            act = menu.addAction(lbl)
+            act.setCheckable(True)
+            act.setChecked(val == cur)
+            act.triggered.connect(lambda _c=False, v=val: (self._set_monitor_device(v), self._on_monitor_changed()))
+        menu.addSeparator()
+        a_test = menu.addAction("▶  播放监听测试音")
+        a_test.triggered.connect(self._test_monitor_device)
+        menu.exec(self.btn_audition.mapToGlobal(pos))
+
     def _reset_audition_ui(self):
         self._audition_state = "idle"
         if hasattr(self, "btn_audition"):
             self.btn_audition.setText("试听")
             set_widget_prop(self.btn_audition, "state", "idle")
 
+    def _flash_audition_hint(self, text, ms=1600):
+        if not hasattr(self, "btn_audition"):
+            return
+        self.btn_audition.setText(text)
+        QTimer.singleShot(ms, lambda: self._audition_state == "idle" and self._reset_audition_ui())
+
     def _on_audition_finished(self, err):
         self._reset_audition_ui()
         if err:
-            self.append_log("试听结束：%s" % err)
+            self.append_log("试听提示：%s" % err)
+            if "未检测到有效人声" in err:
+                self._flash_audition_hint("未录到声音")
 
     def _toggle_audition(self):
         if self.engine is None:
@@ -2865,12 +3604,14 @@ class Studio(QMainWindow):
             return
         if self._audition_state == "rec":
             audio, sr = self.engine.stop_audition()
-            mon = self.monitor_combo.currentText() if hasattr(self, "monitor_combo") else ""
+            mon = self._get_monitor_device()
+            host = self.host_combo.currentText() if hasattr(self, "host_combo") else ""
+            excl = self.out_combo.currentText() if hasattr(self, "out_combo") else ""
             self._audition_state = "play"
             self.btn_audition.setText("▶ 回放中")
             set_widget_prop(self.btn_audition, "state", "play")
             ok = self.engine.play_audition(
-                audio, sr, preferred_name=mon,
+                audio, sr, preferred_name=mon, preferred_hostapi=host, exclude_name=excl,
                 on_done=lambda err="": self.audition_finished.emit(err or ""),
             )
             if not ok:
@@ -2878,12 +3619,13 @@ class Studio(QMainWindow):
             return
         if not self.running:
             self.append_log("请先点击「开始变声」后再使用试听")
+            self._flash_audition_hint("先开始变声")
             return
         self.engine.start_audition(max_seconds=10.0)
         self._audition_state = "rec"
         self.btn_audition.setText("● 点此回放")
         set_widget_prop(self.btn_audition, "state", "rec")
-        self.append_log("开始试听采样（说几秒后再点按钮即可耳机回放，静音态也可悄声自检）")
+        self.append_log("开始试听采样（说几秒后再点按钮即可通过监听设备回放，静音态也可悄声自检）")
 
     def _toggle_running(self):
         if self.running:
@@ -2933,55 +3675,21 @@ class Studio(QMainWindow):
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
         tray = QSystemTrayIcon(app_icon, self)
-        tray.setToolTip("RVC Studio v3.0.3")
-        menu = QMenu(self)
-        menu.aboutToShow.connect(self._rebuild_tray_menu)
-        tray.setContextMenu(menu)
+        tray.setToolTip("RVC Studio v3.0.4")
+        self._tray_popover = TrayPopover(self, app_icon)
         tray.activated.connect(self._on_tray_activated)
         tray.show()
-        self._tray_menu = menu
         self.tray = tray
 
-    def _rebuild_tray_menu(self):
-        menu = getattr(self, "_tray_menu", None)
-        if menu is None:
-            return
-        menu.clear()
-        a_run = menu.addAction("■ 停止变声" if self.running else "▶ 开始变声")
-        a_run.setEnabled(self.engine is not None)
-        a_run.triggered.connect(self._toggle_running)
-        a_mute = menu.addAction("🔊 解除静音" if self.muted else "🔇 一键静音")
-        a_mute.triggered.connect(self._toggle_mute)
-        is_raw = self.rb_monitor.isChecked()
-        a_raw = menu.addAction("切回变声输出" if is_raw else "切到原声直通")
-        a_raw.triggered.connect(self._toggle_raw_voice)
-        pinned = [m for m in self.pinned_models if m in self._all_models]
-        if pinned:
-            menu.addSeparator()
-            sub = menu.addMenu("★ 切换常用模型")
-            cur_m = self.pth_combo.currentText()
-            for m in pinned:
-                am = sub.addAction(self._model_display_name(m))
-                am.setCheckable(True)
-                am.setChecked(m == cur_m)
-                am.triggered.connect(lambda _c=False, name=m: self.pth_combo.setCurrentText(name))
-        menu.addSeparator()
-        if self.mini_bar.isVisible():
-            a_win = menu.addAction("↗ 展开主窗口")
-            a_win.triggered.connect(self._exit_mini_mode)
-        else:
-            a_mini = menu.addAction("↙ Mini 置顶小条")
-            a_mini.triggered.connect(self._enter_mini_mode)
-            a_show = menu.addAction("显示主窗口")
-            a_show.triggered.connect(self._exit_mini_mode)
-        a_th = menu.addAction("切换暖纸浅色" if self.theme == "dark" else "切换炭黑夜间")
-        a_th.triggered.connect(self._toggle_theme)
-        menu.addSeparator()
-        a_quit = menu.addAction("彻底退出")
-        a_quit.triggered.connect(self._quit_app)
-
     def _on_tray_activated(self, reason):
-        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+        if reason == QSystemTrayIcon.Context:
+            pop = getattr(self, "_tray_popover", None)
+            if pop is not None:
+                pop.popup_at(QCursor.pos())
+        elif reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            pop = getattr(self, "_tray_popover", None)
+            if pop is not None and pop.isVisible():
+                pop.hide()
             if self.mini_bar.isVisible():
                 self.mini_bar.raise_()
                 self.mini_bar.activateWindow()
@@ -3160,7 +3868,10 @@ class Studio(QMainWindow):
         set_combo(self.in_combo, data.get("input"), True)
         set_combo(self.out_combo, data.get("output"), True)
         if hasattr(self, "monitor_combo"):
-            set_combo(self.monitor_combo, data.get("monitor_device"), False)
+            self.monitor_combo.blockSignals(True)
+            self._set_monitor_device(data.get("monitor_device"))
+            self.monitor_combo.blockSignals(False)
+            self._update_audition_tooltip()
         self.rb_sr_model.setChecked(data.get("sr_type") == "sr_model")
         self.rb_sr_dev.setChecked(data.get("sr_type") != "sr_model")
         f0 = data.get("f0method", "rmvpe")
@@ -3173,8 +3884,8 @@ class Studio(QMainWindow):
         self.chk_wasapi.setChecked(bool(data.get("wasapi_exclusive", False)))
         if hasattr(self, "chk_auto_gain"):
             self.chk_auto_gain.setChecked(bool(data.get("auto_gain", True)))
-        if hasattr(self, "chk_tray_close"):
-            self.chk_tray_close.setChecked(bool(data.get("tray_on_close", True)))
+        act = str(data.get("close_action") or "ask")
+        self._set_close_action(act if act in ("ask", "tray", "quit") else "ask", save=False)
         if hasattr(self, "chk_auto_start"):
             self.chk_auto_start.setChecked(bool(data.get("auto_start", False)))
         if "hotkey_mute" in data:
@@ -3207,7 +3918,7 @@ class Studio(QMainWindow):
             "host": self.host_combo.currentText(),
             "input": self.in_combo.currentText(),
             "output": self.out_combo.currentText(),
-            "monitor_device": self.monitor_combo.currentText() if hasattr(self, "monitor_combo") else "自动选择耳机",
+            "monitor_device": self._get_monitor_device(),
             "sr_type": "sr_model" if self.rb_sr_model.isChecked() else "sr_device",
             "f0method": "pm" if self.rb_pm.isChecked() else ("fcpe" if self.rb_fcpe.isChecked() else "rmvpe"),
             "show_scope": self.chk_scope.isChecked(),
@@ -3215,7 +3926,7 @@ class Studio(QMainWindow):
             "output_nr": self.chk_out_nr.isChecked(),
             "wasapi_exclusive": self.chk_wasapi.isChecked(),
             "auto_gain": self.chk_auto_gain.isChecked() if hasattr(self, "chk_auto_gain") else True,
-            "tray_on_close": self.chk_tray_close.isChecked() if hasattr(self, "chk_tray_close") else True,
+            "close_action": self._close_action,
             "auto_start": self.chk_auto_start.isChecked() if hasattr(self, "chk_auto_start") else False,
             "hotkey_mute": self._hotkey_specs.get("mute", ""),
             "hotkey_raw": self._hotkey_specs.get("raw", ""),
@@ -3429,30 +4140,60 @@ class Studio(QMainWindow):
             self.lbl_side_stat.setText("运行 · %d ms · 溢出 %d" % (st["delay_ms"], ov + uf))
             self._sync_mini_meta()
 
-    def closeEvent(self, event):
-        if (
-            not self._force_quit
-            and self.tray is not None
-            and hasattr(self, "chk_tray_close")
-            and self.chk_tray_close.isChecked()
-        ):
+    def _set_close_action(self, action, save=True):
+        self._close_action = action if action in ("ask", "tray", "quit") else "ask"
+        mapping = {
+            "ask": getattr(self, "rb_close_ask", None),
+            "tray": getattr(self, "rb_close_tray", None),
+            "quit": getattr(self, "rb_close_quit", None),
+        }
+        for k, btn in mapping.items():
+            if btn is not None:
+                btn.blockSignals(True)
+                btn.setChecked(k == self._close_action)
+                btn.blockSignals(False)
+        if save:
             self._save_settings()
-            self.hide()
-            event.ignore()
-            if not self._tray_notified:
-                self._tray_notified = True
-                try:
-                    self.tray.showMessage(
-                        "RVC Studio",
-                        "已最小化到系统托盘（右键托盘图标可静音、切模型或彻底退出）",
-                        QSystemTrayIcon.Information,
-                        2500,
-                    )
-                except Exception:
-                    pass
-            return
+
+    def _hide_to_tray(self):
+        self._save_settings()
+        self.hide()
+        if not self._tray_notified and self.tray is not None:
+            self._tray_notified = True
+            try:
+                self.tray.showMessage(
+                    "RVC Studio",
+                    "已最小化到系统托盘（右键托盘图标可静音、切模型或彻底退出）",
+                    QSystemTrayIcon.Information,
+                    2500,
+                )
+            except Exception:
+                pass
+
+    def closeEvent(self, event):
+        if not self._force_quit and self.tray is not None:
+            act = self._close_action
+            if act == "ask":
+                dlg = CloseConfirmDialog(
+                    self, running=self.running, dark=(self.theme == "dark")
+                )
+                if dlg.exec() != QDialog.Accepted:
+                    event.ignore()
+                    return
+                act = dlg.choice()
+                if dlg.remember():
+                    self._set_close_action(act, save=True)
+            if act == "tray":
+                self._hide_to_tray()
+                event.ignore()
+                return
         self._unregister_hotkeys()
         self._save_settings()
+        if getattr(self, "_tray_popover", None) is not None:
+            try:
+                self._tray_popover.close()
+            except Exception:
+                pass
         if self.tray is not None:
             try:
                 self.tray.hide()
