@@ -21,11 +21,12 @@ import time
 from logging.handlers import RotatingFileHandler
 
 from PySide6.QtCore import (
-    QEasingCurve, QPointF, QRectF, Qt, QThread, QTimer, QVariantAnimation, Signal,
+    QAbstractNativeEventFilter, QEasingCurve, QPointF, QRectF, Qt, QThread, QTimer,
+    QVariantAnimation, Signal,
 )
 from PySide6.QtGui import (
-    QColor, QFont, QIcon, QImage, QPainter, QPainterPath, QPalette, QPen, QPixmap,
-    QPolygonF, QRadialGradient,
+    QColor, QFont, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPalette, QPen,
+    QPixmap, QPolygonF, QRadialGradient,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -52,6 +53,7 @@ from PySide6.QtWidgets import (
     QSizeGrip,
     QSlider,
     QStackedWidget,
+    QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
@@ -250,6 +252,16 @@ QLabel#statusPill[state="standby"] {{
     border: 1px solid {t["LINE"]};
     color: {t["HELPER"]};
 }}
+QLabel#statusPill[state="muted"] {{
+    background: {t["CLS_BG"]};
+    border: 1px solid {t["CLS_FG"]};
+    color: {t["CLS_FG"]};
+}}
+QLabel#statusPill[state="raw"] {{
+    background: {t["SUBTILE"]};
+    border: 1px solid {t["AMBER"]};
+    color: {t["AMBER"]};
+}}
 QLabel#miniPtt {{
     background: {t["SUBTILE"]};
     border: 1px solid {t["LINE"]};
@@ -266,6 +278,16 @@ QLabel#miniPtt[state="active"] {{
 }}
 QLabel#miniPtt[state="standby"] {{
     color: {t["HELPER"]};
+}}
+QLabel#miniPtt[state="muted"] {{
+    background: {t["CLS_BG"]};
+    border: 1px solid {t["CLS_FG"]};
+    color: {t["CLS_FG"]};
+}}
+QLabel#miniPtt[state="raw"] {{
+    background: {t["SUBTILE"]};
+    border: 1px solid {t["AMBER"]};
+    color: {t["AMBER"]};
 }}
 QLabel#hint {{ color: {t["HELPER"]}; font-size: 11px; }}
 QLineEdit, QComboBox {{
@@ -393,6 +415,57 @@ QPushButton#ghost {{
     font-size: 12px;
 }}
 QPushButton#ghost:hover {{ border-color: {t["BORDER_HI"]}; background: {t["HOVER"]}; }}
+QPushButton#muteBtn {{
+    background: {t["CARD"]};
+    color: {t["SECOND"]};
+    border: 1px solid {t["LINE"]};
+    border-radius: 8px;
+    padding: 5px 10px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+QPushButton#muteBtn:hover {{ border-color: {t["BORDER_HI"]}; color: {t["INK"]}; background: {t["HOVER"]}; }}
+QPushButton#muteBtn[muted="true"] {{
+    background: {t["CLS_BG"]};
+    color: {t["CLS_FG"]};
+    border: 1px solid {t["CLS_FG"]};
+}}
+QPushButton#auditionBtn {{
+    background: {t["CARD"]};
+    color: {t["SECOND"]};
+    border: 1px solid {t["LINE"]};
+    border-radius: 8px;
+    padding: 5px 10px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+QPushButton#auditionBtn:hover {{ border-color: {t["BORDER_HI"]}; color: {t["INK"]}; background: {t["HOVER"]}; }}
+QPushButton#auditionBtn[state="rec"] {{
+    background: {t["GREEN_BG"]};
+    color: {t["GREEN"]};
+    border: 1px solid {t["GREEN_BD"]};
+}}
+QPushButton#auditionBtn[state="play"] {{
+    background: {t["SUBTILE"]};
+    color: {t["INK"]};
+    border: 1px solid {t["BORDER_HI"]};
+}}
+QPushButton#hotkeyBtn {{
+    background: {t["SUBTILE"]};
+    color: {t["INK"]};
+    border: 1px solid {t["LINE"]};
+    border-radius: 8px;
+    padding: 5px 12px;
+    font-family: "Consolas", "Microsoft YaHei UI";
+    font-size: 11px;
+    font-weight: 600;
+    min-width: 118px;
+}}
+QPushButton#hotkeyBtn:hover {{ border-color: {t["BORDER_HI"]}; background: {t["HOVER"]}; }}
+QPushButton#hotkeyBtn[recording="true"] {{
+    border: 1px solid {t["GREEN"]};
+    color: {t["GREEN"]};
+}}
 QPushButton#miniStep {{
     background: {t["SIDEBAR"]};
     color: {t["INK"]};
@@ -832,12 +905,12 @@ class SmoothWavePill(QWidget):
         p.drawPath(path)
 
 
-def field_row(label, widget):
+def field_row(label, widget, label_w=78):
     row = QHBoxLayout()
     row.setSpacing(12)
     lab = QLabel(label)
     lab.setObjectName("fieldLabel")
-    lab.setFixedWidth(78)
+    lab.setFixedWidth(label_w)
     row.addWidget(lab)
     row.addWidget(widget, 1)
     return row
@@ -989,6 +1062,9 @@ class MiniFloatingBar(QWidget):
         top.setSpacing(5)
         self.lbl_ptt = QLabel("○ 待机")
         self.lbl_ptt.setObjectName("miniPtt")
+        self.lbl_ptt.setCursor(Qt.PointingHandCursor)
+        self.lbl_ptt.setToolTip("单击一键静音 / 解除静音 · 右键更多快捷选项")
+        self.lbl_ptt.mousePressEvent = self._on_ptt_clicked
         set_widget_prop(self.lbl_ptt, "state", "standby")
         b_dec = QPushButton("−")
         b_dec.setObjectName("miniStep")
@@ -1040,13 +1116,26 @@ class MiniFloatingBar(QWidget):
         lay.addLayout(meters)
         outer.addWidget(box)
 
-    def update_audio(self, in_rms, out_rms, running):
+    def _on_ptt_clicked(self, event):
+        if event.button() == Qt.LeftButton:
+            self.studio._toggle_mute()
+            event.accept()
+            return
+        event.ignore()
+
+    def update_audio(self, in_rms, out_rms, running, muted=False, raw_mode=False):
         self.bar_in.set_rms(in_rms if running else 0.0)
-        self.bar_out.set_rms(out_rms if running else 0.0)
-        self.wave_pill.feed_rms(out_rms, running=running)
-        if not running:
+        self.bar_out.set_rms(0.0 if muted else (out_rms if running else 0.0))
+        self.wave_pill.feed_rms(0.0 if muted else out_rms, running=running and not muted)
+        if muted:
+            self.lbl_ptt.setText("⊘ 已静音")
+            set_widget_prop(self.lbl_ptt, "state", "muted")
+        elif not running:
             self.lbl_ptt.setText("○ 待机")
             set_widget_prop(self.lbl_ptt, "state", "standby")
+        elif raw_mode:
+            self.lbl_ptt.setText("● 原声" if self.wave_pill.active else "○ 原声")
+            set_widget_prop(self.lbl_ptt, "state", "raw")
         elif self.wave_pill.active:
             self.lbl_ptt.setText("● 输出中")
             set_widget_prop(self.lbl_ptt, "state", "active")
@@ -1060,7 +1149,61 @@ class MiniFloatingBar(QWidget):
         self.btn_toggle.setObjectName("primaryRunning" if running else "primary")
         self.btn_toggle.style().unpolish(self.btn_toggle)
         self.btn_toggle.style().polish(self.btn_toggle)
-        self.setToolTip("%s · 延迟 %d ms" % (model_name or "RVC Studio", int(delay_ms)))
+        self.setToolTip("%s · 延迟 %d ms · 右键切模型/调透明" % (model_name or "RVC Studio", int(delay_ms)))
+
+    def set_bar_opacity(self, opacity):
+        val = max(0.55, min(1.0, float(opacity)))
+        self.setWindowOpacity(val)
+
+    def _snap_to_screen(self):
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return
+        geo = screen.availableGeometry()
+        x, y = self.x(), self.y()
+        w, h = self.width(), self.height()
+        margin, snap = 4, 18
+        if abs(x - geo.left()) <= snap:
+            x = geo.left() + margin
+        elif abs((x + w) - geo.right()) <= snap:
+            x = geo.right() - w - margin
+        if abs(y - geo.top()) <= snap:
+            y = geo.top() + margin
+        elif abs((y + h) - geo.bottom()) <= snap:
+            y = geo.bottom() - h - margin
+        x = max(geo.left() - 20, min(geo.right() - w + 20, x))
+        y = max(geo.top(), min(geo.bottom() - h + 10, y))
+        self.move(x, y)
+
+    def contextMenuEvent(self, event):
+        menu = QMenu(self)
+        act_mute = menu.addAction("🔊 解除静音" if self.studio.muted else "🔇 一键静音")
+        act_mute.triggered.connect(self.studio._toggle_mute)
+        is_raw = self.studio.rb_monitor.isChecked()
+        act_raw = menu.addAction("切回变声" if is_raw else "切到原声直通")
+        act_raw.triggered.connect(self.studio._toggle_raw_voice)
+        pinned = [m for m in self.studio.pinned_models if m in self.studio._all_models]
+        if pinned:
+            menu.addSeparator()
+            sub = menu.addMenu("★ 切换常用模型")
+            cur_m = self.studio.pth_combo.currentText()
+            for m in pinned:
+                a = sub.addAction(self.studio._model_display_name(m))
+                a.setCheckable(True)
+                a.setChecked(m == cur_m)
+                a.triggered.connect(lambda _c=False, name=m: self.studio.pth_combo.setCurrentText(name))
+        menu.addSeparator()
+        op_menu = menu.addMenu("窗口透明度")
+        cur_op = int(round(self.windowOpacity() * 100))
+        for pct in (100, 90, 78, 65):
+            a = op_menu.addAction("%d%%" % pct)
+            a.setCheckable(True)
+            a.setChecked(abs(cur_op - pct) <= 4)
+            a.triggered.connect(lambda _c=False, p=pct: self.studio._set_mini_opacity(p / 100.0))
+        menu.addSeparator()
+        act_exp = menu.addAction("↗ 展开主窗口")
+        act_exp.triggered.connect(self.studio._exit_mini_mode)
+        menu.exec(event.globalPos())
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -1073,8 +1216,141 @@ class MiniFloatingBar(QWidget):
             event.accept()
 
     def mouseReleaseEvent(self, event):
-        self._drag_pos = None
+        if self._drag_pos is not None:
+            self._drag_pos = None
+            self._snap_to_screen()
+            self.studio._remember_mini_pos(self.x(), self.y())
         super().mouseReleaseEvent(event)
+
+
+def _parse_win_hotkey(spec):
+    """解析 'Alt+M' / 'Ctrl+Shift+F8' 为 Windows (modifiers, vk)，无效返回 None。"""
+    text = (spec or "").strip()
+    if not text:
+        return None
+    parts = [p.strip().upper() for p in text.split("+") if p.strip()]
+    if not parts:
+        return None
+    mods = 0x4000  # MOD_NOREPEAT：长按不连发抖动
+    key_tok = parts[-1]
+    for p in parts[:-1]:
+        if p == "ALT":
+            mods |= 0x0001
+        elif p in ("CTRL", "CONTROL"):
+            mods |= 0x0002
+        elif p == "SHIFT":
+            mods |= 0x0004
+        elif p in ("WIN", "META"):
+            mods |= 0x0008
+    if len(key_tok) == 1 and ("A" <= key_tok <= "Z" or "0" <= key_tok <= "9"):
+        return mods, ord(key_tok)
+    if key_tok.startswith("F") and key_tok[1:].isdigit():
+        fn = int(key_tok[1:])
+        if 1 <= fn <= 12:
+            return mods, 0x70 + (fn - 1)
+    special = {
+        "SPACE": 0x20, "TAB": 0x09, "INSERT": 0x2D, "DELETE": 0x2E,
+        "HOME": 0x24, "END": 0x23, "PGUP": 0x21, "PGDOWN": 0x22,
+        "`": 0xC0, "-": 0xBD, "=": 0xBB, "[": 0xDB, "]": 0xDD,
+    }
+    if key_tok in special:
+        return mods, special[key_tok]
+    return None
+
+
+class _WinHotkeyFilter(QAbstractNativeEventFilter):
+    """拦截 Win32 WM_HOTKEY（纯 RegisterHotKey，无键盘钩子，不触发反作弊）。"""
+
+    def __init__(self, on_trigger):
+        super().__init__()
+        self._on_trigger = on_trigger
+
+    def nativeEventFilter(self, event_type, message):
+        if sys.platform == "win32" and event_type in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+            try:
+                import ctypes
+
+                class _MSG(ctypes.Structure):
+                    _fields_ = [
+                        ("hwnd", ctypes.c_void_p),
+                        ("message", ctypes.c_uint),
+                        ("wParam", ctypes.c_size_t),
+                        ("lParam", ctypes.c_ssize_t),
+                        ("time", ctypes.c_uint),
+                        ("pt_x", ctypes.c_long),
+                        ("pt_y", ctypes.c_long),
+                    ]
+
+                msg = _MSG.from_address(int(message))
+                if msg.message == 0x0312:  # WM_HOTKEY
+                    self._on_trigger(int(msg.wParam))
+                    return True, 0
+            except Exception:
+                pass
+        return False, 0
+
+
+class HotkeyButton(QPushButton):
+    """点击录制全局快捷键（Esc 清除绑定），支持常见组合键与 F1–F12。"""
+    changed = Signal(str)
+
+    def __init__(self, initial=""):
+        super().__init__()
+        self.setObjectName("hotkeyBtn")
+        self.setCursor(Qt.PointingHandCursor)
+        self._recording = False
+        self._spec = ""
+        self.set_hotkey(initial)
+        self.clicked.connect(self._begin_record)
+
+    def hotkey(self):
+        return self._spec
+
+    def set_hotkey(self, spec):
+        self._spec = (spec or "").strip()
+        self._recording = False
+        set_widget_prop(self, "recording", "false")
+        self.setText(self._spec if self._spec else "未绑定")
+
+    def _begin_record(self):
+        self._recording = True
+        set_widget_prop(self, "recording", "true")
+        self.setText("请按键… (Esc 清除)")
+        self.setFocus()
+
+    def focusOutEvent(self, event):
+        if self._recording:
+            self.set_hotkey(self._spec)
+        super().focusOutEvent(event)
+
+    def keyPressEvent(self, event):
+        if not self._recording:
+            super().keyPressEvent(event)
+            return
+        key = event.key()
+        if key in (Qt.Key_Control, Qt.Key_Shift, Qt.Key_Alt, Qt.Key_Meta):
+            return
+        if key == Qt.Key_Escape:
+            self.set_hotkey("")
+            self.changed.emit("")
+            return
+        mods = event.modifiers()
+        tokens = []
+        if mods & Qt.ControlModifier:
+            tokens.append("Ctrl")
+        if mods & Qt.AltModifier:
+            tokens.append("Alt")
+        if mods & Qt.ShiftModifier:
+            tokens.append("Shift")
+        kname = QKeySequence(key).toString(QKeySequence.PortableText).upper()
+        if not kname:
+            return
+        spec = "+".join(tokens + [kname])
+        if _parse_win_hotkey(spec) is None:
+            self.setText("不支持该键")
+            return
+        self.set_hotkey(spec)
+        self.changed.emit(spec)
 
 
 class EngineLoader(QThread):
@@ -1131,16 +1407,27 @@ class EngineWorker(QThread):
 
 class Studio(QMainWindow):
     engine_error = Signal(str, bool)
+    audition_finished = Signal(str)
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("RVC Studio v3.0.2")
+        self.setWindowTitle("RVC Studio v3.0.3")
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.resize(1004, 694)
         self.setMinimumSize(900, 610)
         self._drag_pos = None
         self.running = False
+        self.muted = False
+        self._force_quit = False
+        self._tray_notified = False
+        self._audition_state = "idle"
+        self._mini_pos = None
+        self._mini_opacity = 0.96
+        self._hotkey_specs = {"mute": "Ctrl+Shift+M", "raw": "Ctrl+Shift+V"}
+        self._registered_hotkeys = {}
+        self._hotkey_filter = None
+        self.tray = None
         self.engine = None
         self.worker = None
         self._hot_worker = None
@@ -1230,8 +1517,11 @@ class Studio(QMainWindow):
         self.refresh_devices()
         self._load_settings()
         self._sync_mini_meta()
+        self._setup_tray(app_icon)
+        self._setup_global_hotkeys()
 
         self.engine_error.connect(self._handle_engine_error)
+        self.audition_finished.connect(self._on_audition_finished)
         self.btn_start.setEnabled(False)
         self.append_log("正在加载音频引擎…（首次约 5–10 秒）")
         self.engine_loader = EngineLoader(self)
@@ -1243,8 +1533,11 @@ class Studio(QMainWindow):
         self.engine = engine
         engine.on_log(self.append_log)
         engine.on_error(self._on_engine_error)
+        engine.set_muted(self.muted)
         self.btn_start.setEnabled(True)
         self.append_log("引擎就绪")
+        if hasattr(self, "chk_auto_start") and self.chk_auto_start.isChecked():
+            QTimer.singleShot(120, self.start_engine)
 
     def _on_engine_failed(self, message):
         self.append_log("引擎加载失败：%s" % message)
@@ -1433,7 +1726,7 @@ class Studio(QMainWindow):
         brand.setSpacing(1)
         t = QLabel("RVC Studio")
         t.setObjectName("brandTitle")
-        s = QLabel("Voice Workbench · v3.0.2")
+        s = QLabel("Voice Workbench · v3.0.3")
         s.setObjectName("sectionHint")
         brand.addWidget(t)
         brand.addWidget(s)
@@ -1882,11 +2175,14 @@ class Studio(QMainWindow):
 
         self.in_combo = QComboBox()
         self.out_combo = QComboBox()
-        for cb in (self.in_combo, self.out_combo):
+        self.monitor_combo = QComboBox()
+        for cb in (self.in_combo, self.out_combo, self.monitor_combo):
             cb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
             cb.setMinimumContentsLength(16)
+        self.monitor_combo.setToolTip("仅用于主控台「试听」回放，不经过虚拟麦、不发给队友")
         card_lay.addLayout(field_row("输入设备", self.in_combo))
         card_lay.addLayout(field_row("输出设备", self.out_combo))
+        card_lay.addLayout(field_row("试听耳机", self.monitor_combo))
 
         row = QHBoxLayout()
         row.setSpacing(14)
@@ -1909,15 +2205,37 @@ class Studio(QMainWindow):
         card_lay.addLayout(row)
         lay.addWidget(f)
 
-        tip, tlay = card("路由与收音建议")
+        hk_card, hk_lay = card("全局快捷键与系统托盘", "游戏全屏时生效 · 无键盘钩子不触反作弊")
+        hk_row = QHBoxLayout()
+        hk_row.setSpacing(18)
+        self.hk_mute = HotkeyButton(self._hotkey_specs["mute"])
+        self.hk_mute.changed.connect(lambda s: self._on_hotkey_rebound("mute", s))
+        self.hk_raw = HotkeyButton(self._hotkey_specs["raw"])
+        self.hk_raw.changed.connect(lambda s: self._on_hotkey_rebound("raw", s))
+        hk_row.addLayout(field_row("一键静音", self.hk_mute, label_w=64))
+        hk_row.addLayout(field_row("变声/原声", self.hk_raw, label_w=68))
+        hk_row.addStretch(1)
+        hk_lay.addLayout(hk_row)
+
+        tray_row = QHBoxLayout()
+        tray_row.setSpacing(20)
+        self.chk_tray_close = QCheckBox("点关闭按钮最小化到系统托盘（不中断变声）")
+        self.chk_tray_close.setChecked(True)
+        self.chk_auto_start = QCheckBox("启动后自动开始变声")
+        self.chk_auto_start.setChecked(False)
+        tray_row.addWidget(self.chk_tray_close)
+        tray_row.addWidget(self.chk_auto_start)
+        tray_row.addStretch(1)
+        hk_lay.addLayout(tray_row)
+
         tlab = QLabel(
-            "· 推荐接口：WASAPI（非独占）通常比 MME 延迟低 60–100 ms\n"
-            "· 输出目标：Voicemeeter Input / CABLE Input → 游戏麦克风选择对应虚拟麦\n"
-            "· 收音建议：嘴离麦 10–15 cm，配合主控台「输入增益」与「响应阈值」稳住电平"
+            "· 试听小贴士：Voicemeeter 监听含全频直听+骨传导，游戏语音会做 ~8 kHz 编码压缩；"
+            "用主控台「试听」直接耳机回放（静音也能悄声自检），可配合「语音听感」提前模拟队友听到的音色。"
         )
-        tlab.setObjectName("bodyText")
-        tlay.addWidget(tlab)
-        lay.addWidget(tip)
+        tlab.setObjectName("hint")
+        tlab.setWordWrap(True)
+        hk_lay.addWidget(tlab)
+        lay.addWidget(hk_card)
         lay.addStretch(1)
         scroll.setWidget(inner)
         return scroll
@@ -1975,6 +2293,25 @@ class Studio(QMainWindow):
         if self.in_combo.currentText() not in ins:
             pick(self.in_combo, ins, "Microphone")
         pick(self.out_combo, outs, "Voicemeeter Input")
+        if hasattr(self, "monitor_combo"):
+            cur_mon = self.monitor_combo.currentText()
+            real_outs = ["自动选择耳机"]
+            seen = set()
+            for n in outs:
+                low = n.lower()
+                if any(k in low for k in ("voicemeeter", "vb-audio", "cable input", "virtual", "vaio")):
+                    continue
+                if n not in seen:
+                    seen.add(n)
+                    real_outs.append(n)
+            self.monitor_combo.blockSignals(True)
+            self.monitor_combo.clear()
+            self.monitor_combo.addItems(real_outs)
+            if cur_mon in real_outs:
+                self.monitor_combo.setCurrentText(cur_mon)
+            else:
+                self.monitor_combo.setCurrentIndex(0)
+            self.monitor_combo.blockSignals(False)
         try:
             sr = int(sd.query_devices(kind="input").get("default_samplerate", 0))
         except Exception:
@@ -2167,7 +2504,9 @@ class Studio(QMainWindow):
         h_top.addWidget(self.hero_wave_pill)
 
         self.rb_vc = QPushButton("变声")
-        self.rb_monitor = QPushButton("监听")
+        self.rb_monitor = QPushButton("原声")
+        self.rb_vc.setToolTip("输出 RVC 变声效果")
+        self.rb_monitor.setToolTip("直通原声不经模型（可用全局热键秒切）")
         route_bar = make_seg_bar((self.rb_vc, self.rb_monitor))
         self.grp_route = QButtonGroup(self)
         self.grp_route.setExclusive(True)
@@ -2180,25 +2519,37 @@ class Studio(QMainWindow):
         hl.addLayout(h_top)
 
         h_idx = QHBoxLayout()
-        h_idx.setSpacing(8)
+        h_idx.setSpacing(7)
         idx_lab = QLabel("索引")
         idx_lab.setObjectName("sectionHint")
         self.index_combo = QComboBox()
         self.index_combo.setEditable(True)
         self.index_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.index_combo.setMinimumContentsLength(14)
+        self.index_combo.setMinimumContentsLength(12)
         self.index_combo.currentTextChanged.connect(self._on_index_changed)
         btn_idx = QPushButton("浏览")
         btn_idx.setObjectName("ghost")
         btn_idx.setStyleSheet("padding: 5px 10px; font-size: 11px;")
         btn_idx.clicked.connect(self._browse_index)
-        self.chk_scope = QCheckBox("展开详细波形")
+        self.btn_mute = QPushButton("静音")
+        self.btn_mute.setObjectName("muteBtn")
+        self.btn_mute.setCursor(Qt.PointingHandCursor)
+        self.btn_mute.setToolTip("一键静音 / 解除静音（支持全局热键）")
+        self.btn_mute.clicked.connect(self._toggle_mute)
+        self.btn_audition = QPushButton("试听")
+        self.btn_audition.setObjectName("auditionBtn")
+        self.btn_audition.setCursor(Qt.PointingHandCursor)
+        self.btn_audition.setToolTip("内存试听（不写文件）：点一下说几秒，再点直接通过耳机回放（静音时也可悄声自检）")
+        self.btn_audition.clicked.connect(self._toggle_audition)
+        self.chk_scope = QCheckBox("详细波形")
         self.chk_scope.setStyleSheet("font-size: 11px;")
         self.chk_scope.toggled.connect(self._on_scope_toggled)
         h_idx.addWidget(idx_lab)
         h_idx.addWidget(self.index_combo, 1)
         h_idx.addWidget(btn_idx)
-        h_idx.addSpacing(8)
+        h_idx.addWidget(self.btn_mute)
+        h_idx.addWidget(self.btn_audition)
+        h_idx.addSpacing(4)
         h_idx.addWidget(self.chk_scope)
         hl.addLayout(h_idx)
 
@@ -2444,23 +2795,95 @@ class Studio(QMainWindow):
             else:
                 in_rms = float(getattr(self.engine, "in_rms_last", 0.0))
             self.bar_in.set_rms(in_rms)
-            self.bar_out.set_rms(out_rms)
-            self.hero_wave_pill.feed_rms(out_rms, running=True)
-            if self.hero_wave_pill.active:
+            self.bar_out.set_rms(0.0 if self.muted else out_rms)
+            self.hero_wave_pill.feed_rms(0.0 if self.muted else out_rms, running=not self.muted)
+            raw_mode = self.rb_monitor.isChecked()
+            if self.muted:
+                self.lbl_hero_ptt.setText("⊘ 已静音")
+                set_widget_prop(self.lbl_hero_ptt, "state", "muted")
+            elif raw_mode:
+                self.lbl_hero_ptt.setText("● 原声输出" if self.hero_wave_pill.active else "○ 原声待机")
+                set_widget_prop(self.lbl_hero_ptt, "state", "raw")
+            elif self.hero_wave_pill.active:
                 self.lbl_hero_ptt.setText("● 正在输出")
                 set_widget_prop(self.lbl_hero_ptt, "state", "active")
             else:
                 self.lbl_hero_ptt.setText("○ 可松麦")
                 set_widget_prop(self.lbl_hero_ptt, "state", "idle")
             if self.mini_bar.isVisible():
-                self.mini_bar.update_audio(in_rms, out_rms, True)
+                self.mini_bar.update_audio(in_rms, out_rms, True, muted=self.muted, raw_mode=raw_mode)
         except Exception:
             return
 
     def _set_function(self, fn):
         if self.engine is not None:
             self.engine.set_function(fn)
-        self.append_log("音频路由：%s" % ("输入监听" if fn == "im" else "输出变声"))
+        self.append_log("音频路由：%s" % ("原声直通" if fn == "im" else "变声输出"))
+
+    def _toggle_mute(self):
+        self.muted = not self.muted
+        if self.engine is not None and hasattr(self.engine, "set_muted"):
+            self.engine.set_muted(self.muted)
+        if hasattr(self, "btn_mute"):
+            self.btn_mute.setText("已静音" if self.muted else "静音")
+            set_widget_prop(self.btn_mute, "muted", "true" if self.muted else "false")
+        if self.muted:
+            self.lbl_hero_ptt.setText("⊘ 已静音")
+            set_widget_prop(self.lbl_hero_ptt, "state", "muted")
+        elif not self.running:
+            self.lbl_hero_ptt.setText("○ 待机")
+            set_widget_prop(self.lbl_hero_ptt, "state", "standby")
+        if hasattr(self, "mini_bar") and self.mini_bar.isVisible():
+            self.mini_bar.update_audio(
+                0.0, 0.0, self.running, muted=self.muted, raw_mode=self.rb_monitor.isChecked()
+            )
+        self.append_log("麦克风：%s" % ("已静音" if self.muted else "已解除静音"))
+
+    def _toggle_raw_voice(self):
+        if self.rb_monitor.isChecked():
+            self.rb_vc.setChecked(True)
+        else:
+            self.rb_monitor.setChecked(True)
+
+    def _reset_audition_ui(self):
+        self._audition_state = "idle"
+        if hasattr(self, "btn_audition"):
+            self.btn_audition.setText("试听")
+            set_widget_prop(self.btn_audition, "state", "idle")
+
+    def _on_audition_finished(self, err):
+        self._reset_audition_ui()
+        if err:
+            self.append_log("试听结束：%s" % err)
+
+    def _toggle_audition(self):
+        if self.engine is None:
+            return
+        if self._audition_state == "play":
+            self.engine.stop_audition_playback()
+            self._reset_audition_ui()
+            return
+        if self._audition_state == "rec":
+            audio, sr = self.engine.stop_audition()
+            mon = self.monitor_combo.currentText() if hasattr(self, "monitor_combo") else ""
+            self._audition_state = "play"
+            self.btn_audition.setText("▶ 回放中")
+            set_widget_prop(self.btn_audition, "state", "play")
+            ok = self.engine.play_audition(
+                audio, sr, preferred_name=mon,
+                on_done=lambda err="": self.audition_finished.emit(err or ""),
+            )
+            if not ok:
+                self._reset_audition_ui()
+            return
+        if not self.running:
+            self.append_log("请先点击「开始变声」后再使用试听")
+            return
+        self.engine.start_audition(max_seconds=10.0)
+        self._audition_state = "rec"
+        self.btn_audition.setText("● 点此回放")
+        set_widget_prop(self.btn_audition, "state", "rec")
+        self.append_log("开始试听采样（说几秒后再点按钮即可耳机回放，静音态也可悄声自检）")
 
     def _toggle_running(self):
         if self.running:
@@ -2473,23 +2896,167 @@ class Studio(QMainWindow):
         if s is not None:
             s.setValue(max(s.minimum(), min(s.maximum(), s.value() + int(delta))))
 
+    def _remember_mini_pos(self, x, y):
+        self._mini_pos = [int(x), int(y)]
+        self._save_settings()
+
+    def _set_mini_opacity(self, opacity):
+        self._mini_opacity = max(0.55, min(1.0, float(opacity)))
+        self.mini_bar.set_bar_opacity(self._mini_opacity)
+        self._save_settings()
+
     def _enter_mini_mode(self):
         self._sync_mini_meta()
         if self.engine is not None:
             self.engine.set_scope(True)
+        self.mini_bar.set_bar_opacity(self._mini_opacity)
+        if self._mini_pos and len(self._mini_pos) == 2:
+            self.mini_bar.move(int(self._mini_pos[0]), int(self._mini_pos[1]))
+            self.mini_bar._snap_to_screen()
         self.hide()
         self.mini_bar.show()
         self.mini_bar.raise_()
         if not self.running:
-            self.mini_bar.update_audio(0.0, 0.0, False)
+            self.mini_bar.update_audio(0.0, 0.0, False, muted=self.muted)
 
     def _exit_mini_mode(self):
         self.mini_bar.hide()
-        if self.engine is not None and not self.chk_scope.isChecked():
+        if self.engine is not None:
             self.engine.set_scope(True)
+        self.showNormal()
         self.show()
         self.raise_()
         self.activateWindow()
+
+    # ---------- 系统托盘 & Windows 原生全局热键 ----------
+    def _setup_tray(self, app_icon):
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        tray = QSystemTrayIcon(app_icon, self)
+        tray.setToolTip("RVC Studio v3.0.3")
+        menu = QMenu(self)
+        menu.aboutToShow.connect(self._rebuild_tray_menu)
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+        self._tray_menu = menu
+        self.tray = tray
+
+    def _rebuild_tray_menu(self):
+        menu = getattr(self, "_tray_menu", None)
+        if menu is None:
+            return
+        menu.clear()
+        a_run = menu.addAction("■ 停止变声" if self.running else "▶ 开始变声")
+        a_run.setEnabled(self.engine is not None)
+        a_run.triggered.connect(self._toggle_running)
+        a_mute = menu.addAction("🔊 解除静音" if self.muted else "🔇 一键静音")
+        a_mute.triggered.connect(self._toggle_mute)
+        is_raw = self.rb_monitor.isChecked()
+        a_raw = menu.addAction("切回变声输出" if is_raw else "切到原声直通")
+        a_raw.triggered.connect(self._toggle_raw_voice)
+        pinned = [m for m in self.pinned_models if m in self._all_models]
+        if pinned:
+            menu.addSeparator()
+            sub = menu.addMenu("★ 切换常用模型")
+            cur_m = self.pth_combo.currentText()
+            for m in pinned:
+                am = sub.addAction(self._model_display_name(m))
+                am.setCheckable(True)
+                am.setChecked(m == cur_m)
+                am.triggered.connect(lambda _c=False, name=m: self.pth_combo.setCurrentText(name))
+        menu.addSeparator()
+        if self.mini_bar.isVisible():
+            a_win = menu.addAction("↗ 展开主窗口")
+            a_win.triggered.connect(self._exit_mini_mode)
+        else:
+            a_mini = menu.addAction("↙ Mini 置顶小条")
+            a_mini.triggered.connect(self._enter_mini_mode)
+            a_show = menu.addAction("显示主窗口")
+            a_show.triggered.connect(self._exit_mini_mode)
+        a_th = menu.addAction("切换暖纸浅色" if self.theme == "dark" else "切换炭黑夜间")
+        a_th.triggered.connect(self._toggle_theme)
+        menu.addSeparator()
+        a_quit = menu.addAction("彻底退出")
+        a_quit.triggered.connect(self._quit_app)
+
+    def _on_tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            if self.mini_bar.isVisible():
+                self.mini_bar.raise_()
+                self.mini_bar.activateWindow()
+            elif self.isVisible() and not self.isMinimized():
+                self.hide()
+            else:
+                self._exit_mini_mode()
+
+    def _quit_app(self):
+        self._force_quit = True
+        self.close()
+
+    def _setup_global_hotkeys(self):
+        if sys.platform != "win32":
+            return
+        app = QApplication.instance()
+        if app is not None and self._hotkey_filter is None:
+            self._hotkey_filter = _WinHotkeyFilter(self._on_win_hotkey)
+            app.installNativeEventFilter(self._hotkey_filter)
+        self._register_hotkeys()
+
+    def _unregister_hotkeys(self):
+        if sys.platform != "win32" or not self._registered_hotkeys:
+            return
+        try:
+            import ctypes
+
+            hwnd = int(self.winId())
+            for hk_id in list(self._registered_hotkeys.keys()):
+                ctypes.windll.user32.UnregisterHotKey(hwnd, hk_id)
+        except Exception:
+            pass
+        self._registered_hotkeys.clear()
+
+    def _register_hotkeys(self):
+        if sys.platform != "win32":
+            return
+        self._unregister_hotkeys()
+        try:
+            import ctypes
+
+            hwnd = int(self.winId())
+            for hk_id, action in ((9001, "mute"), (9002, "raw")):
+                spec = self._hotkey_specs.get(action, "")
+                btn = getattr(self, "hk_" + action, None)
+                parsed = _parse_win_hotkey(spec)
+                if parsed is None:
+                    continue
+                mods, vk = parsed
+                if ctypes.windll.user32.RegisterHotKey(hwnd, hk_id, mods, vk):
+                    self._registered_hotkeys[hk_id] = action
+                    if btn is not None:
+                        btn.setText(spec)
+                        btn.setToolTip("点击重新录制全局热键（Esc 清除）")
+                else:
+                    if btn is not None:
+                        btn.setText("%s (占用)" % spec)
+                        btn.setToolTip("该快捷键已被其他程序占用，点击可更换为其他按键")
+                    self.append_log("全局热键 %s 注册失败（可能被其他程序占用，可在音频设备页重绑）" % spec)
+        except Exception:
+            pass
+
+    def _on_hotkey_rebound(self, action, spec):
+        self._hotkey_specs[action] = spec
+        self._register_hotkeys()
+        self._save_settings()
+        if spec:
+            self.append_log("已绑定全局热键（%s）：%s" % ("一键静音" if action == "mute" else "变声/原声", spec))
+
+    def _on_win_hotkey(self, hk_id):
+        action = self._registered_hotkeys.get(hk_id)
+        if action == "mute":
+            self._toggle_mute()
+        elif action == "raw":
+            self._toggle_raw_voice()
 
     def _sync_mini_meta(self):
         if not hasattr(self, "mini_bar"):
@@ -2592,6 +3159,8 @@ class Studio(QMainWindow):
         self._fill_devices()
         set_combo(self.in_combo, data.get("input"), True)
         set_combo(self.out_combo, data.get("output"), True)
+        if hasattr(self, "monitor_combo"):
+            set_combo(self.monitor_combo, data.get("monitor_device"), False)
         self.rb_sr_model.setChecked(data.get("sr_type") == "sr_model")
         self.rb_sr_dev.setChecked(data.get("sr_type") != "sr_model")
         f0 = data.get("f0method", "rmvpe")
@@ -2604,6 +3173,25 @@ class Studio(QMainWindow):
         self.chk_wasapi.setChecked(bool(data.get("wasapi_exclusive", False)))
         if hasattr(self, "chk_auto_gain"):
             self.chk_auto_gain.setChecked(bool(data.get("auto_gain", True)))
+        if hasattr(self, "chk_tray_close"):
+            self.chk_tray_close.setChecked(bool(data.get("tray_on_close", True)))
+        if hasattr(self, "chk_auto_start"):
+            self.chk_auto_start.setChecked(bool(data.get("auto_start", False)))
+        if "hotkey_mute" in data:
+            self._hotkey_specs["mute"] = str(data.get("hotkey_mute") or "")
+        if "hotkey_raw" in data:
+            self._hotkey_specs["raw"] = str(data.get("hotkey_raw") or "")
+        if hasattr(self, "hk_mute"):
+            self.hk_mute.set_hotkey(self._hotkey_specs["mute"])
+        if hasattr(self, "hk_raw"):
+            self.hk_raw.set_hotkey(self._hotkey_specs["raw"])
+        mp = data.get("mini_pos")
+        if isinstance(mp, list) and len(mp) == 2:
+            self._mini_pos = [int(mp[0]), int(mp[1])]
+        try:
+            self._mini_opacity = max(0.55, min(1.0, float(data.get("mini_opacity", 0.96))))
+        except Exception:
+            self._mini_opacity = 0.96
         for key, value in (data.get("sliders") or {}).items():
             if key in self.sliders:
                 try:
@@ -2619,6 +3207,7 @@ class Studio(QMainWindow):
             "host": self.host_combo.currentText(),
             "input": self.in_combo.currentText(),
             "output": self.out_combo.currentText(),
+            "monitor_device": self.monitor_combo.currentText() if hasattr(self, "monitor_combo") else "自动选择耳机",
             "sr_type": "sr_model" if self.rb_sr_model.isChecked() else "sr_device",
             "f0method": "pm" if self.rb_pm.isChecked() else ("fcpe" if self.rb_fcpe.isChecked() else "rmvpe"),
             "show_scope": self.chk_scope.isChecked(),
@@ -2626,6 +3215,12 @@ class Studio(QMainWindow):
             "output_nr": self.chk_out_nr.isChecked(),
             "wasapi_exclusive": self.chk_wasapi.isChecked(),
             "auto_gain": self.chk_auto_gain.isChecked() if hasattr(self, "chk_auto_gain") else True,
+            "tray_on_close": self.chk_tray_close.isChecked() if hasattr(self, "chk_tray_close") else True,
+            "auto_start": self.chk_auto_start.isChecked() if hasattr(self, "chk_auto_start") else False,
+            "hotkey_mute": self._hotkey_specs.get("mute", ""),
+            "hotkey_raw": self._hotkey_specs.get("raw", ""),
+            "mini_pos": self._mini_pos,
+            "mini_opacity": round(float(self._mini_opacity), 2),
             "sliders": {k: s.value() for k, s in self.sliders.items()},
             "model_presets": self.model_presets,
             "pinned_models": self.pinned_models,
@@ -2698,6 +3293,8 @@ class Studio(QMainWindow):
         eng.deesser_amount = values["deess"]
         eng.set_scope(True)
         eng.set_function("im" if self.rb_monitor.isChecked() else "vc")
+        if hasattr(eng, "set_muted"):
+            eng.set_muted(self.muted)
         eng.set_eq_high(self.sliders["eq_high"].value())
         eng.set_voice_sim(self.sliders["voice_sim"].value() / 100.0)
         if hasattr(eng, "set_auto_gain") and hasattr(self, "chk_auto_gain"):
@@ -2751,6 +3348,7 @@ class Studio(QMainWindow):
         self._hot_model_timer.stop()
         self._hot_pending = None
         self._pending_formant = None
+        self._reset_audition_ui()
         self.wave_out.clear()
         self.wave_in.clear()
         self.running = False
@@ -2832,7 +3430,34 @@ class Studio(QMainWindow):
             self._sync_mini_meta()
 
     def closeEvent(self, event):
+        if (
+            not self._force_quit
+            and self.tray is not None
+            and hasattr(self, "chk_tray_close")
+            and self.chk_tray_close.isChecked()
+        ):
+            self._save_settings()
+            self.hide()
+            event.ignore()
+            if not self._tray_notified:
+                self._tray_notified = True
+                try:
+                    self.tray.showMessage(
+                        "RVC Studio",
+                        "已最小化到系统托盘（右键托盘图标可静音、切模型或彻底退出）",
+                        QSystemTrayIcon.Information,
+                        2500,
+                    )
+                except Exception:
+                    pass
+            return
+        self._unregister_hotkeys()
         self._save_settings()
+        if self.tray is not None:
+            try:
+                self.tray.hide()
+            except Exception:
+                pass
         if hasattr(self, "mini_bar") and self.mini_bar is not None:
             try:
                 self.mini_bar.close()
@@ -2851,6 +3476,9 @@ class Studio(QMainWindow):
             except Exception:
                 pass
         super().closeEvent(event)
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
 
 ERROR_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -2891,6 +3519,7 @@ def main():
         pass
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
+    app.setQuitOnLastWindowClosed(False)
     app.setWindowIcon(make_app_icon())
 
     from PySide6.QtCore import QLockFile

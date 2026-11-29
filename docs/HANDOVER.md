@@ -1,7 +1,7 @@
 # RVC Studio 项目简介与交接文档
 
 最后更新：2026-11-30
-当前主线版本：v3.0.2（界面标识；自 `v3.0.1` 起统一按 `+0.0.1` 逐版递增：`v3.0.2` → `v3.0.3` …）
+当前主线版本：v3.0.3（界面标识；自 `v3.0.1` 起统一按 `+0.0.1` 逐版递增：`v3.0.2` → `v3.0.3` …）
 
 ---
 
@@ -181,6 +181,13 @@ e8ebb77  feat(engine): 回调/推理延迟统计、溢出计数与异常日志
 - **P0/P1 音质与效率升级**：输出后门限（240 ms Hold + 45 ms 淡出）+ 长静音声码器旁路、SOLA 静音防误对齐、输入轻度自动稳声（AGC）+ F0 孤立八度劈叉抑制、5.5–9.5 kHz 频段自适应 `DeEsser`、1D 单声道后处理链、移除 `_WsolaShifter` 与 `librosa` 冗余依赖
 - **实时热切与 Bug 修复**：支持运行中热切模型/F0 算法/索引；修复切换 Host API（如 MME→WASAPI）未同步引擎设备表的历史 `ValueError`；`formant` 150 ms 防抖避免打爆 CUDA Graph 缓存；修复无索引拉 `index_rate` 报错与关闭详细波形误伤 Mini 条的问题
 - **界面精简**：移除冗余「音质诊断」旧弹窗与回调 `AudioDiagnostics.feed` 开销，改为「性能与日志」页并新增 `极速 | 均衡 | 高稳` 一键延迟档位与实时负载占比
+
+### 4.7 v3.0.3 新增
+
+- **10 ms 瞬时静音与内存耳机试听**：`VoiceEngine.set_muted()` 在 10 ms 回调内平滑淡入淡出断麦；`start_audition()` / `stop_audition()` 在静音前采样内存流并通过 `resolve_monitor_device()` 自动避开虚拟麦直出真实耳机回放（零磁盘写入、静音可悄声自检）
+- **Windows 原生全局热键**：通过 `RegisterHotKey` + `QAbstractNativeEventFilter` 监听 `WM_HOTKEY`（默认 `Ctrl+Shift+M` 静音、`Ctrl+Shift+V` 变声/原声，支持 `HotkeyButton` 录制重绑、冲突提示与持久化，无键盘钩子）
+- **系统托盘驻留 & 自动开麦**：`QSystemTrayIcon` + 动态右键菜单（启停/静音/原声/收藏模型热切/Mini/主题/彻底退出），支持关闭最小化到托盘与启动自动开麦
+- **Mini 置顶小条手感打磨**：记忆上次位置（`mini_pos`）、18 px 屏幕边缘磁吸、状态胶囊单击静音、右键菜单支持切换常用模型与 4 档透明度（`mini_opacity`）
 
 ---
 

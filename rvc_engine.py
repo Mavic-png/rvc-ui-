@@ -247,6 +247,7 @@ class VoiceEngine:
         self._eq_lock = threading.Lock()
         self._hot_lock = threading.Lock()
         self._scope_lock = threading.Lock()
+        self._audition_lock = threading.Lock()
         self._scope_in_q = deque(maxlen=12)
         self._scope_out_q = deque(maxlen=12)
         self._in_event = threading.Event()
@@ -257,6 +258,14 @@ class VoiceEngine:
         self._out_cushion = 1920
         self._out_last_sample = 0.0
         self._underrun_active = False
+        self.muted = False
+        self._mute_gain = 1.0
+        self._audition_rec = False
+        self._audition_chunks = []
+        self._audition_samples = 0
+        self._audition_max_samples = 0
+        self._audition_stop = threading.Event()
+        self._audition_thread = None
         self._faulted = False
         self.cuda_faulted = False
         self.last_error = None
@@ -474,6 +483,138 @@ class VoiceEngine:
 
     def set_function(self, fn):
         self.function = fn if fn in ("vc", "im") else "vc"
+
+    def set_muted(self, muted):
+        """10 ms 平滑淡入淡出瞬时静音（不影响后台静音试听采集）。"""
+        self.muted = bool(muted)
+
+    def start_audition(self, max_seconds=10.0):
+        """开始内存环录试听（不写磁盘，静音状态下也可悄声自检变声效果）。"""
+        self.stop_audition_playback()
+        sr = max(1, int(getattr(self.cfg, "samplerate", 48000) or 48000))
+        with self._audition_lock:
+            self._audition_chunks = []
+            self._audition_samples = 0
+            self._audition_max_samples = int(max(1.0, float(max_seconds)) * sr)
+            self._audition_rec = True
+
+    def stop_audition(self):
+        sr = max(1, int(getattr(self.cfg, "samplerate", 48000) or 48000))
+        with self._audition_lock:
+            self._audition_rec = False
+            chunks = self._audition_chunks
+            self._audition_chunks = []
+            self._audition_samples = 0
+        if not chunks:
+            return np.zeros(0, dtype=np.float32), sr
+        return np.concatenate(chunks).astype(np.float32, copy=False), sr
+
+    def stop_audition_playback(self):
+        self._audition_stop.set()
+        t = self._audition_thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=1.0)
+        self._audition_thread = None
+
+    @staticmethod
+    def _is_virtual_cable(name):
+        low = (name or "").lower()
+        return any(k in low for k in ("voicemeeter", "vb-audio", "cable input", "virtual", "vaio"))
+
+    def resolve_monitor_device(self, preferred_name=""):
+        """解析本地真实耳机/扬声器索引，自动避开 Voicemeeter / CABLE 虚拟麦输入。"""
+        devs = sd.query_devices()
+        apis = sd.query_hostapis()
+        host_map = {}
+        for api in apis:
+            for di in api.get("devices", []):
+                host_map[di] = api.get("name", "")
+        pref = (preferred_name or "").strip()
+        if pref and pref != "自动选择耳机":
+            for api_hint in ("WASAPI", "DirectSound", "MME", ""):
+                for i, d in enumerate(devs):
+                    if d["max_output_channels"] <= 0:
+                        continue
+                    if api_hint and api_hint.upper() not in host_map.get(i, "").upper():
+                        continue
+                    if d["name"] == pref or d["name"].startswith(pref) or pref.startswith(d["name"]):
+                        return i, d["name"], int(d.get("default_samplerate", 48000) or 48000)
+        # 优先尝试系统默认输出（前提不是虚拟麦）
+        try:
+            def_idx = sd.default.device[1]
+            if isinstance(def_idx, int) and 0 <= def_idx < len(devs):
+                d = devs[def_idx]
+                if d["max_output_channels"] > 0 and not self._is_virtual_cable(d["name"]):
+                    return def_idx, d["name"], int(d.get("default_samplerate", 48000) or 48000)
+        except Exception:
+            pass
+        # 否则优先在 WASAPI / MME 下挑真实耳机或扬声器
+        for api_hint in ("WASAPI", "MME", ""):
+            for kw in ("耳机", "headphone", "speaker", "扬声器", ""):
+                for i, d in enumerate(devs):
+                    if d["max_output_channels"] <= 0 or self._is_virtual_cable(d["name"]):
+                        continue
+                    if api_hint and api_hint.upper() not in host_map.get(i, "").upper():
+                        continue
+                    if kw and kw not in d["name"].lower():
+                        continue
+                    return i, d["name"], int(d.get("default_samplerate", 48000) or 48000)
+        return None, "", 48000
+
+    def play_audition(self, audio, sr, preferred_name="", on_done=None):
+        """在独立线程中通过真实耳机回放试听音频（不经过虚拟麦、不写磁盘）。"""
+        self.stop_audition_playback()
+        arr = np.asarray(audio, dtype=np.float32).reshape(-1)
+        if arr.size < 200:
+            if on_done:
+                on_done("录音太短，没有采集到声音")
+            return False
+        dev_idx, dev_name, dev_sr = self.resolve_monitor_device(preferred_name)
+        if dev_idx is None:
+            if on_done:
+                on_done("未找到可用的真实耳机/扬声器设备")
+            return False
+        play_sr = int(sr)
+        if dev_sr > 0 and dev_sr != play_sr:
+            n_new = max(1, int(round(arr.size * float(dev_sr) / float(play_sr))))
+            arr = np.interp(
+                np.linspace(0.0, arr.size - 1, n_new, dtype=np.float32),
+                np.arange(arr.size, dtype=np.float32),
+                arr,
+            ).astype(np.float32)
+            play_sr = dev_sr
+        self._audition_stop.clear()
+
+        def _runner():
+            err = ""
+            try:
+                pos = 0
+                step = max(256, play_sr // 50)
+                nch = min(2, int(sd.query_devices(dev_idx)["max_output_channels"]))
+                with sd.OutputStream(
+                    device=dev_idx, samplerate=play_sr, channels=nch,
+                    dtype="float32", blocksize=step,
+                ) as out_st:
+                    while pos < arr.size and not self._audition_stop.is_set():
+                        seg = arr[pos : pos + step]
+                        if seg.size < step:
+                            seg = np.pad(seg, (0, step - seg.size))
+                        out_st.write(seg[:, None] if nch == 1 else np.repeat(seg[:, None], nch, axis=1))
+                        pos += step
+            except Exception as exc:  # noqa: BLE001
+                err = str(exc)
+            if on_done:
+                try:
+                    on_done(err)
+                except Exception:
+                    pass
+
+        self._audition_thread = threading.Thread(
+            target=_runner, name="rvc-audition-play", daemon=True
+        )
+        self._audition_thread.start()
+        self._log("试听回放中（设备：%s）", dev_name)
+        return True
 
     def set_scope(self, enabled):
         self.show_scope = bool(enabled)
@@ -1252,6 +1393,7 @@ class VoiceEngine:
         self._out_ring.write(np.zeros(self.block_frame + cushion, dtype=np.float32))
         self._out_last_sample = 0.0
         self._underrun_active = False
+        self._mute_gain = 0.0 if self.muted else 1.0
         self._in_event.clear()
         with self._scope_lock:
             self._scope_in_q.clear()
@@ -1333,6 +1475,8 @@ class VoiceEngine:
         if self._out_ring is not None:
             self._out_ring.clear()
         self.stat_running = False
+        self.stop_audition()
+        self.stop_audition_playback()
         self.in_rms_last = 0.0
         self.out_rms_last = 0.0
         self.scope_in = None
@@ -1383,6 +1527,24 @@ class VoiceEngine:
                     y_out[:fade_n] *= np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
                 self._underrun_active = False
             self._out_last_sample = float(y_out[-1]) if frames > 0 else 0.0
+
+            # 静音前采样给内存试听：即使静音状态下也能悄声自检变声效果不打扰队友
+            if self._audition_rec:
+                with self._audition_lock:
+                    if self._audition_rec:
+                        self._audition_chunks.append(y_out.copy())
+                        self._audition_samples += y_out.shape[0]
+                        if self._audition_samples >= self._audition_max_samples:
+                            self._audition_rec = False
+
+            # 10 ms 平滑淡入淡出瞬时静音（零咔哒、即时断麦）
+            target_m = 0.0 if self.muted else 1.0
+            prev_m = float(self._mute_gain)
+            if abs(target_m - prev_m) > 1e-4:
+                y_out = y_out * np.linspace(prev_m, target_m, frames, dtype=np.float32)
+                self._mute_gain = target_m
+            elif target_m < 1e-4:
+                y_out = np.zeros_like(y_out)
 
             if outdata.ndim == 1:
                 outdata[:] = y_out
