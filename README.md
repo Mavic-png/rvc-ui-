@@ -1,8 +1,17 @@
-# RVC Studio v2.7 beta
+# RVC Studio v2.8.0
 
 实时变声的桌面客户端，基于 [RVC](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) 的推理引擎，界面用 PySide6 重写。
 
 > 本仓库**只包含界面与实时推理引擎**，不附带 RVC 本体、预训练模型或任何声音模型。
+
+## v2.8.0 更新
+
+- **修复实时后处理“假死”**：修复 `rvc_engine.py` 回调中 `outdata` 局部变量重绑定导致 DC 阻断、高音衰减 EQ、输出音量、语音听感与限幅器未写入声卡缓冲的严重缺陷
+- **输入 80 Hz 高通 + 平滑噪声门**：新增前置 80 Hz 高通滤除低频嗡声/喷麦，噪声门升级为滞回 + 180 ms Hold + 80 ms 平滑 Release，避免硬切零咔哒与吞字尾
+- **逐采样软拐点限幅**：替换原 300 ms 整块阶梯式限幅（`-2 dBFS` 以下透明直通，上限 `-0.5 dBFS`）
+- **纯 GPU RMS 响度混合**：`F.avg_pool1d` 替代回调内 CPU `librosa.feature.rms` 与 GPU↔CPU 拷贝，并增加增益上限保护
+- **模型切换自动匹配索引**：同时扫描 `assets/indices/` 与 `logs/*/added_*.index`，切换 `.pth` 时自动绑定匹配索引（无匹配则关闭），杜绝跨模型索引误用
+- **诊断与状态修正**：修正 40 kHz 模型诊断 WAV 采样率头初始化顺序及延迟统计漏算 `crossfade_time` 的问题
 
 ## v2.7 beta 更新
 
@@ -15,7 +24,7 @@
 
 ## 交接文档
 
-项目现状、目录职责、v2.7 改动、诊断数据、已知问题与下一步计划见：
+项目现状、目录职责、版本改动、诊断数据、已知问题与下一步计划见：
 
 **[docs/HANDOVER.md](docs/HANDOVER.md)**
 

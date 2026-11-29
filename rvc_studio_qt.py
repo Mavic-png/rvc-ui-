@@ -702,7 +702,7 @@ class Studio(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("RVC STUDIO v2.7 beta")
+        self.setWindowTitle("RVC STUDIO v2.8.0")
         self.resize(1280, 960)
         self.running = False
         self.engine = None
@@ -802,7 +802,7 @@ class Studio(QMainWindow):
         titles.setSpacing(2)
         t = QLabel("RVC STUDIO")
         t.setStyleSheet("color: %s; font-size: 26px; font-weight: 700; letter-spacing: 1px;" % INK)
-        s = QLabel("REAL-TIME VOICE CONVERTER   ·   v2.7 beta")
+        s = QLabel("REAL-TIME VOICE CONVERTER   ·   v2.8.0")
         s.setStyleSheet("color: %s; font-size: 10px; letter-spacing: 2px;" % SECOND)
         titles.addWidget(t)
         titles.addWidget(s)
@@ -857,8 +857,7 @@ class Studio(QMainWindow):
         btn1.clicked.connect(self._browse_pth)
         self.index_combo = QComboBox()
         self.index_combo.setEditable(True)
-        self.index_combo.currentTextChanged.connect(
-            lambda _t: self._on_model_changed(self.pth_combo.currentText()))
+        self.index_combo.currentTextChanged.connect(self._on_index_changed)
         btn2 = QPushButton("选择 .index")
         btn2.setObjectName("ghost")
         btn2.clicked.connect(self._browse_index)
@@ -909,10 +908,15 @@ class Studio(QMainWindow):
         self.pth_combo.blockSignals(False)
 
         cur_idx = self.index_combo.currentText()
-        indexes = sorted(
-            os.path.relpath(p, RVC_DIR).replace("\\", "/")
-            for p in glob.glob(os.path.join(LOGS_DIR, "*", "added_*.index"))
+        idx_paths = (
+            glob.glob(os.path.join(RVC_DIR, "assets", "indices", "*.index"))
+            + glob.glob(os.path.join(LOGS_DIR, "*", "added_*.index"))
         )
+        indexes = sorted({
+            os.path.relpath(p, RVC_DIR).replace("\\", "/")
+            for p in idx_paths
+            if "trained_" not in os.path.basename(p).lower()
+        })
         self.index_combo.blockSignals(True)
         self.index_combo.clear()
         self.index_combo.addItem("（不使用索引）")
@@ -922,18 +926,49 @@ class Studio(QMainWindow):
         self.index_combo.blockSignals(False)
         self._on_model_changed(self.pth_combo.currentText())
 
+    def _find_matching_index(self, model_name):
+        stem = os.path.splitext(os.path.basename(model_name or ""))[0].lower()
+        exp = re.sub(r"_e\d+_s\d+$", "", stem)
+        if not exp:
+            return "（不使用索引）"
+        best = None
+        for i in range(1, self.index_combo.count()):
+            item = self.index_combo.itemText(i)
+            low = item.lower()
+            base = os.path.basename(low)
+            matched = (
+                base.startswith(exp + "_added_")
+                or base == exp + ".index"
+                or ("/" + exp + "/added_") in low
+                or ("_" + exp + "_v2.index") in base
+                or ("_" + exp + "_v1.index") in base
+            )
+            if matched:
+                score = (0 if low.startswith("assets/indices/") else 1, low)
+                if best is None or score < best[0]:
+                    best = (score, item)
+        return best[1] if best else "（不使用索引）"
+
+    def _on_index_changed(self, idx_text):
+        if hasattr(self, "stat_index"):
+            self.stat_index.setText("关闭" if idx_text in ("", "（不使用索引）") else "已启用")
+
     def _on_model_changed(self, name):
         old = getattr(self, "_current_model", "")
-        if old and old != name and not self._preset_guard:
+        switched = bool(old and old != name)
+        if switched and not self._preset_guard:
             self._capture_preset(old)
         self._current_model = name or ""
+        if switched and not self._preset_guard and hasattr(self, "index_combo"):
+            matched = self._find_matching_index(name)
+            self.index_combo.blockSignals(True)
+            self.index_combo.setCurrentText(matched)
+            self.index_combo.blockSignals(False)
         if name and not self._preset_guard:
             self._apply_preset(name)
         if hasattr(self, "stat_model"):
             self.stat_model.setText(name or "—")
-        if hasattr(self, "stat_index"):
-            idx = self.index_combo.currentText()
-            self.stat_index.setText("关闭" if idx in ("", "（不使用索引）") else "已启用")
+        self._on_index_changed(self.index_combo.currentText() if hasattr(self, "index_combo") else "")
 
     def _device_card(self):
         f, lay = card("音频设备")

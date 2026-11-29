@@ -210,6 +210,9 @@ class VoiceEngine:
         self.input_gain = 1.0
         self.output_gain = 1.0
         self._hp_state = None
+        self._in_hp_state = None
+        self._gate_gain = 1.0
+        self._gate_hold = 0
         self.voice_sim = 0.0
         self._sim_state = None
         self._lim_env = 1.0
@@ -399,14 +402,15 @@ class VoiceEngine:
         delay = 0.0
         if self._running and self.stream is not None:
             try:
+                xfade = float(getattr(self.cfg, "crossfade_time", 0.0) or 0.0)
                 delay = (
                     float(self.stream.latency[-1])
                     + float(getattr(self.cfg, "block_time", 0.0) or 0.0)
-                    + float(getattr(self.cfg, "crossfade_length", 0.0) or 0.0)
+                    + xfade
                     + 0.01
                 )
                 if getattr(self.cfg, "I_noise_reduce", False):
-                    delay += min(float(getattr(self.cfg, "crossfade_length", 0.0) or 0.0), 0.04)
+                    delay += min(xfade, 0.04)
             except Exception:
                 delay = 0.0
         return {
@@ -511,26 +515,75 @@ class VoiceEngine:
             zi[ch] = z
         return out
 
-    def _apply_limiter(self, x):
-        """峰值限幅：-1 dBFS 上限，快攻击慢释放，防止增益/均衡后削波。"""
-        import numpy as np
+    def _apply_input_hpf(self, x):
+        """输入前置 80Hz 二阶高通：滤掉喷麦/交流哼声/桌面低频，提升 F0 稳度。"""
         sr = int(getattr(self.cfg, "samplerate", 0) or 0)
         if sr <= 0 or x.size == 0:
             return x
-        peak = float(np.max(np.abs(x)))
-        if peak <= 1e-9:
+        if getattr(self, "_in_hp_state", None) is None or self._in_hp_state[0] != sr:
+            sos = butter(2, 80.0, btype="highpass", fs=sr, output="sos")
+            self._in_hp_state = (sr, sos, np.zeros((sos.shape[0], 2), dtype=np.float64))
+        sr_, sos, zi = self._in_hp_state
+        y, z = sosfilt(sos, np.asarray(x, dtype=np.float64), zi=zi)
+        self._in_hp_state = (sr_, sos, z)
+        return y.astype(np.float32)
+
+    def _apply_noise_gate(self, indata):
+        """带滞回 + Hold/Attack/Release 的平滑噪声门，避免硬切零咔哒与吞字尾。"""
+        thr_db = float(getattr(self.cfg, "threhold", -60))
+        if thr_db <= -60.0 or indata.size == 0:
+            self._gate_gain = 1.0
+            self._gate_hold = 0
+            return indata
+        zc = max(1, int(self.zc))
+        n = indata.shape[0]
+        n_hops = max(1, n // zc)
+        open_thr = 10.0 ** (thr_db / 20.0)
+        close_thr = 10.0 ** ((thr_db - 4.0) / 20.0)
+        hold_hops = 18  # 180 ms 保持，防止截断字尾与气口
+        atk_step = 1.0  # 10 ms 内快速打开
+        rel_mul = 0.72  # 约 80 ms 平滑淡出至静音
+        g = float(getattr(self, "_gate_gain", 1.0))
+        hold = int(getattr(self, "_gate_hold", 0))
+        gains = np.empty(n_hops + 1, dtype=np.float32)
+        gains[0] = g
+        for i in range(n_hops):
+            seg = indata[i * zc : (i + 1) * zc]
+            rms = float(np.sqrt(np.mean(seg * seg) + 1e-12))
+            if rms >= open_thr:
+                hold = hold_hops
+                g = min(1.0, g + atk_step)
+            elif hold > 0 or rms >= close_thr:
+                if hold > 0:
+                    hold -= 1
+                g = min(1.0, g + atk_step * 0.5)
+            else:
+                g *= rel_mul
+                if g < 1e-3:
+                    g = 0.0
+            gains[i + 1] = g
+        self._gate_gain = g
+        self._gate_hold = hold
+        env = np.interp(
+            np.linspace(0.0, n_hops, n, endpoint=False),
+            np.arange(n_hops + 1, dtype=np.float32),
+            gains,
+        ).astype(np.float32)
+        return indata * env
+
+    def _apply_limiter(self, x):
+        """平滑软拐点限幅：-2 dBFS 以下无损直通，上限 -0.5 dBFS，消除整块阶梯咔哒。"""
+        if x.size == 0:
             return x
-        thr = 0.891  # -1 dBFS
-        target = 1.0 if peak <= thr else thr / peak
-        n = x.shape[0] if x.ndim > 1 else x.size
-        block_dur = float(n) / float(sr)
-        if target < getattr(self, "_lim_env", 1.0):
-            self._lim_env = target
-        else:
-            rel = float(np.exp(-block_dur / 0.10))
-            self._lim_env = target + (getattr(self, "_lim_env", 1.0) - target) * rel
-        y = x * self._lim_env
-        np.clip(y, -1.0, 1.0, out=y)
+        thr = 0.7943   # -2.0 dBFS
+        ceil = 0.9441  # -0.5 dBFS
+        ax = np.abs(x)
+        if float(np.max(ax)) <= thr:
+            return x
+        head = ceil - thr
+        over = ax > thr
+        y = x.astype(np.float32, copy=True)
+        y[over] = np.sign(x[over]) * (thr + head * np.tanh((ax[over] - thr) / head))
         return y
 
     def set_pre_shift(self, semitones):
@@ -803,6 +856,13 @@ class VoiceEngine:
             self._log("采样率 %s 不被设备支持，回退到 %s", want_sr, dev_sr)
             want_sr = dev_sr
         self.cfg.samplerate = int(want_sr)
+        self._in_hp_state = None
+        self._gate_gain = 1.0
+        self._gate_hold = 0
+        try:
+            self.diagnostics.sample_rate = self.cfg.samplerate
+        except Exception:
+            pass
         self.deesser = DeEsser(self.cfg.samplerate)
         self.deesser.set_amount(self.deesser_amount)
         self.zc = self.cfg.samplerate // 100
@@ -1060,26 +1120,17 @@ class VoiceEngine:
 
     def _process_audio(self, indata, outdata, frames):
         start_time = time.perf_counter()
-        indata = librosa.to_mono(indata.T)
+        if indata.ndim > 1 and indata.shape[1] > 1:
+            indata = indata.mean(axis=1, dtype=np.float32)
+        else:
+            indata = np.asarray(indata, dtype=np.float32).reshape(-1)
+        indata = self._apply_input_hpf(indata)
         if getattr(self, "pre_shift", 0):
             indata = self._apply_pre_shift(indata)
         if getattr(self, "input_gain", 1.0) != 1.0:
             indata = indata * self.input_gain
         raw_in = indata.copy()
-        if self.cfg.threhold > -60:
-            indata = np.append(self.rms_buffer, indata)
-            rms = librosa.feature.rms(
-                y=indata, frame_length=4 * self.zc, hop_length=self.zc
-            )[:, 2:]
-            self.rms_buffer[:] = indata[-4 * self.zc :]
-            indata = indata[2 * self.zc - self.zc // 2 :]
-            db_threhold = (
-                librosa.amplitude_to_db(rms, ref=1.0)[0] < self.cfg.threhold
-            )
-            for i in range(db_threhold.shape[0]):
-                if db_threhold[i]:
-                    indata[i * self.zc : (i + 1) * self.zc] = 0
-            indata = indata[self.zc // 2 :]
+        indata = self._apply_noise_gate(indata)
         self.input_wav[: -self.block_frame] = self.input_wav[
             self.block_frame :
         ].clone()
@@ -1158,40 +1209,39 @@ class VoiceEngine:
             infer_wav = self.tg(
                 infer_wav.unsqueeze(0), self.output_buffer.unsqueeze(0)
             ).squeeze(0)
-        # volume envelop mixing
+        # volume envelop mixing (纯 GPU avg_pool1d，避免回调内 GPU↔CPU 同步与瞬态增益爆炸)
         if self.cfg.rms_mix_rate < 1 and self.function == "vc":
             if self.cfg.I_noise_reduce:
                 input_wav = self.input_wav_denoise[self.extra_frame :]
             else:
                 input_wav = self.input_wav[self.extra_frame :]
-            rms1 = librosa.feature.rms(
-                y=input_wav[: infer_wav.shape[0]].cpu().numpy(),
-                frame_length=4 * self.zc,
-                hop_length=self.zc,
+            n_rms = infer_wav.shape[0]
+            win = 4 * self.zc
+            pad = 2 * self.zc
+            x1 = input_wav[:n_rms].reshape(1, 1, -1)
+            x2 = infer_wav.reshape(1, 1, -1)
+            rms1 = torch.sqrt(
+                F.avg_pool1d(
+                    x1 * x1, kernel_size=win, stride=self.zc, padding=pad,
+                    count_include_pad=False,
+                )
+                + 1e-12
             )
-            rms1 = torch.from_numpy(rms1).to(self.rvc_config.device)
+            rms2 = torch.sqrt(
+                F.avg_pool1d(
+                    x2 * x2, kernel_size=win, stride=self.zc, padding=pad,
+                    count_include_pad=False,
+                )
+                + 1e-12
+            )
             rms1 = F.interpolate(
-                rms1.unsqueeze(0),
-                size=infer_wav.shape[0] + 1,
-                mode="linear",
-                align_corners=True,
+                rms1, size=n_rms + 1, mode="linear", align_corners=True
             )[0, 0, :-1]
-            rms2 = librosa.feature.rms(
-                y=infer_wav[:].cpu().numpy(),
-                frame_length=4 * self.zc,
-                hop_length=self.zc,
-            )
-            rms2 = torch.from_numpy(rms2).to(self.rvc_config.device)
             rms2 = F.interpolate(
-                rms2.unsqueeze(0),
-                size=infer_wav.shape[0] + 1,
-                mode="linear",
-                align_corners=True,
+                rms2, size=n_rms + 1, mode="linear", align_corners=True
             )[0, 0, :-1]
-            rms2 = torch.max(rms2, torch.zeros_like(rms2) + 1e-3)
-            infer_wav *= torch.pow(
-                rms1 / rms2, 1.0 - self.cfg.rms_mix_rate
-            )
+            ratio = torch.clamp(rms1 / torch.clamp(rms2, min=1e-3), 0.0, 2.5)
+            infer_wav = infer_wav * torch.pow(ratio, 1.0 - self.cfg.rms_mix_rate)
         # SOLA algorithm from https://github.com/yxlllc/DDSP-SVC
         conv_input = infer_wav[
             None, None, : self.sola_buffer_frame + self.sola_search_frame
@@ -1217,21 +1267,24 @@ class VoiceEngine:
         self.sola_buffer[:] = infer_wav[
             self.block_frame : self.block_frame + self.sola_buffer_frame
         ]
-        outdata[:] = (
+        y = (
             infer_wav[: self.block_frame]
             .repeat(self.cfg.channels, 1)
             .t()
             .cpu()
             .numpy()
         )
-        if getattr(self, "deesser", None) is not None:
-            outdata[:] = self.deesser.process(outdata[:, 0])[:, None]
-        outdata = self._apply_dc_block(outdata)
-        outdata = self._apply_eq(outdata)
+        if getattr(self, "deesser", None) is not None and self.deesser.amount > 0.001:
+            proc = self.deesser.process(y[:, 0])
+            y = np.repeat(proc[:, None], y.shape[1], axis=1)
+        y = self._apply_dc_block(y)
+        y = self._apply_eq(y)
         if getattr(self, "output_gain", 1.0) != 1.0:
-            outdata *= self.output_gain
-        outdata = self._apply_voice_sim(outdata)
-        outdata = self._apply_limiter(outdata)
+            y = y * self.output_gain
+        y = self._apply_voice_sim(y)
+        y = self._apply_limiter(y)
+        # 必须原地写回 PortAudio 缓冲区，绝不能重新绑定 outdata 局部变量
+        outdata[:] = y
         if getattr(self, "show_scope", True):
             self.scope_out = outdata[:, 0].copy()
             self.scope_seq = getattr(self, "scope_seq", 0) + 1
