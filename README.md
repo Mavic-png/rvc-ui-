@@ -1,8 +1,15 @@
-# RVC Studio v2.9.0
+# RVC Studio v3.0.1
 
 实时变声的桌面客户端，基于 [RVC](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) 的推理引擎，界面用 PySide6 彻底重构。
 
 > 本仓库**只包含界面与实时推理引擎**，不附带 RVC 本体、预训练模型或任何声音模型。
+
+## v3.0.1 更新
+
+- **全新「静谧炭黑」夜间模式 + 一键秒切**：标题栏右上角新增 `☾ / ☀` 主题切换按钮，支持「静谧暖纸」与「静谧炭黑」双主题实时切换，自动持久化到设置并在下次启动保持；同步适配主窗口、Mini 置顶悬浮条、自定义滑块、波形胶囊、单选/复选框、下拉箭头与提示框
+- **柔羽化光晕径向切换过渡**：切换主题时从 `☾ / ☀` 按钮中心向全屏漫开 460 ms 柔羽化光晕波纹（支持中途打断无缝衔接、Mini 悬浮条同步过渡），纯 GUI 线程绘制零影响实时音频延迟
+- **支持自定义托盘/窗口图标**：自动优先加载同目录 `rvc_studio.ico` / `rvc_studio_icon.png`，未放置时回退内置暖墨声波矢量图标
+- **细节修复**：修复主控台右上角 `变声 | 监听` 分段开关默认选中态高亮问题
 
 ## v2.9.0 更新
 
@@ -42,9 +49,11 @@
 | ❌ 不包含 | RVC 上游 `infer/` 与其余上游 `tools/`、`configs/`、HuBERT/RMVPE 预训练模型、`.pth` 声音模型、`.index` 索引 |
 | 运行方式 | 放进已安装好的 RVC 根目录里运行，不是独立 exe |
 
-![主控台界面](screenshots/main.png)
+![主控台界面（炭黑夜间模式）](screenshots/main_dark.png)
 
-![Mini 置顶悬浮条](screenshots/mini.png)
+![主控台界面（暖纸浅色模式）](screenshots/main.png)
+
+![Mini 置顶悬浮条（暗 / 亮）](screenshots/mini_dark.png) ![Mini 置顶悬浮条（暖纸）](screenshots/mini.png)
 
 ## 特性
 

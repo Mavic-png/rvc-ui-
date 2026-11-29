@@ -8,6 +8,7 @@
 import glob
 import json
 import logging
+import math
 import shutil
 
 import numpy as np
@@ -19,10 +20,12 @@ import time
 
 from logging.handlers import RotatingFileHandler
 
-from PySide6.QtCore import QRectF, Qt, QThread, QTimer, Signal
-from PySide6.QtCore import QPointF
+from PySide6.QtCore import (
+    QEasingCurve, QPointF, QRectF, Qt, QThread, QTimer, QVariantAnimation, Signal,
+)
 from PySide6.QtGui import (
-    QColor, QFont, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
+    QColor, QFont, QIcon, QImage, QPainter, QPainterPath, QPalette, QPen, QPixmap,
+    QPolygonF, QRadialGradient,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -94,82 +97,135 @@ if not LOGGER.handlers:
 if RVC_DIR not in sys.path:
     sys.path.insert(0, RVC_DIR)
 
-PAPER = "#F7F6F2"
-SIDEBAR = "#F1EFEA"
-INK = "#18181B"
-ACCENT = "#18181B"
-ACCENT_DARK = "#27272A"
-LINE = "#E5E3DC"
-TRACK = "#E6E4DD"
-SECOND = "#52525B"
-HELPER = "#78756E"
-WHITE = "#FFFFFF"
-GREEN = "#15803D"
-GREEN_BG = "#DCFCE7"
-AMBER = "#B45309"
+THEMES = {
+    "light": {
+        "PAPER": "#F7F6F2", "SIDEBAR": "#F1EFEA", "CARD": "#FFFFFF", "SUBTILE": "#F7F6F2",
+        "INK": "#18181B", "SECOND": "#52525B", "HELPER": "#78756E",
+        "LINE": "#E5E3DC", "SHELL_BD": "#DDDAD1", "SUB_BD": "#ECEAE3",
+        "TRACK": "#E6E4DD", "HOVER": "#E9E6DF", "BORDER_HI": "#B8B4AA",
+        "GREEN": "#15803D", "GREEN_BTN": "#15803D", "GREEN_HV": "#166534", "GREEN_BG": "#DCFCE7",
+        "GREEN_BD": "#BBF7D0", "WAVE_ACT_BG": "#F3FAF5", "WAVE_IDLE": "#B8B4AA",
+        "WAVE_GRID1": "#EFECE4", "WAVE_GRID2": "#F4F2EC", "WAVE_MID": "#E2DFD7",
+        "AMBER": "#B45309", "DIS_BG": "#CFCBC2", "DIS_FG": "#FFFFFF",
+        "RUN_BG": "#18181B", "RUN_HV": "#27272A", "RUN_FG": "#FFFFFF", "RUN_BD": "#18181B",
+        "SEL_BG": "#18181B", "SEL_FG": "#FFFFFF", "SEL_BD": "#18181B", "TICK": "#FFFFFF",
+        "CLS_BG": "#FEE2E2", "CLS_FG": "#B91C1C", "SCROLL": "#D6D3CA",
+        "MET_IN": "#78756E",
+    },
+    "dark": {
+        "PAPER": "#161618", "SIDEBAR": "#111113", "CARD": "#1D1D21", "SUBTILE": "#151518",
+        "INK": "#ECECEF", "SECOND": "#A1A1AA", "HELPER": "#767680",
+        "LINE": "#2B2B31", "SHELL_BD": "#32323A", "SUB_BD": "#25252B",
+        "TRACK": "#2C2C33", "HOVER": "#25252B", "BORDER_HI": "#464650",
+        "GREEN": "#22C55E", "GREEN_BTN": "#16A34A", "GREEN_HV": "#15803D", "GREEN_BG": "#132A1C",
+        "GREEN_BD": "#1F4D30", "WAVE_ACT_BG": "#12231A", "WAVE_IDLE": "#52525B",
+        "WAVE_GRID1": "#242429", "WAVE_GRID2": "#1F1F24", "WAVE_MID": "#2F2F36",
+        "AMBER": "#FBBF24", "DIS_BG": "#2A2A31", "DIS_FG": "#71717A",
+        "RUN_BG": "#2A2A32", "RUN_HV": "#35353F", "RUN_FG": "#ECECEF", "RUN_BD": "#40404B",
+        "SEL_BG": "#282830", "SEL_FG": "#FFFFFF", "SEL_BD": "#3D3D48", "TICK": "#111113",
+        "CLS_BG": "#3F1518", "CLS_FG": "#F87171", "SCROLL": "#383842",
+        "MET_IN": "#A1A1AA",
+    },
+}
+T = dict(THEMES["light"])
+PAPER, SIDEBAR, INK, ACCENT, ACCENT_DARK = T["PAPER"], T["SIDEBAR"], T["INK"], T["INK"], "#27272A"
+LINE, TRACK, SECOND, HELPER, WHITE = T["LINE"], T["TRACK"], T["SECOND"], T["HELPER"], T["CARD"]
+GREEN, GREEN_BG, AMBER = T["GREEN"], T["GREEN_BG"], T["AMBER"]
 
-QSS = f"""
+
+def build_qss(t, tick_path, arrow_path=""):
+    tick = tick_path.replace("\\", "/")
+    arrow = arrow_path.replace("\\", "/") if arrow_path else ""
+    arrow_rule = (
+        f'QComboBox::down-arrow {{ image: url({arrow}); width: 10px; height: 10px; }}'
+        if arrow else ""
+    )
+    return f"""
 QWidget {{
-    background: {PAPER};
-    color: {INK};
+    background: {t["PAPER"]};
+    color: {t["INK"]};
     font-family: "Microsoft YaHei UI", "Segoe UI";
     font-size: 12px;
 }}
 QLabel {{ background: transparent; }}
-QWidget#winRoot {{ background: transparent; }}
+QWidget#winRoot, QWidget#titleBar, QWidget#transparentBox, QWidget#themeOverlay {{ background: transparent; }}
+QToolTip {{
+    background: {t["CARD"]};
+    color: {t["INK"]};
+    border: 1px solid {t["LINE"]};
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-size: 11px;
+}}
 QFrame#appShell {{
-    background: {PAPER};
-    border: 1px solid #DDDAD1;
+    background: {t["PAPER"]};
+    border: 1px solid {t["SHELL_BD"]};
     border-radius: 16px;
 }}
 QWidget#rightPane {{
-    background: {PAPER};
+    background: {t["PAPER"]};
     border-top-right-radius: 15px;
     border-bottom-right-radius: 15px;
 }}
 QFrame#sidebar {{
-    background: {SIDEBAR};
-    border-right: 1px solid {LINE};
+    background: {t["SIDEBAR"]};
+    border-right: 1px solid {t["LINE"]};
     border-top-left-radius: 15px;
     border-bottom-left-radius: 15px;
 }}
+QFrame#divider {{ background: {t["LINE"]}; }}
+QFrame#miniShell {{
+    background: {t["CARD"]};
+    border: 1px solid {t["SHELL_BD"]};
+    border-radius: 14px;
+}}
+QFrame#segWrap {{
+    background: {t["SIDEBAR"]};
+    border: 1px solid {t["LINE"]};
+    border-radius: 9px;
+}}
 QPushButton#winCtrl {{
     background: transparent;
-    color: {HELPER};
+    color: {t["HELPER"]};
     border: none;
     border-radius: 7px;
     font-size: 13px;
     font-weight: 600;
 }}
-QPushButton#winCtrl:hover {{ background: #EAE7DF; color: {INK}; }}
+QPushButton#winCtrl:hover {{ background: {t["HOVER"]}; color: {t["INK"]}; }}
 QPushButton#winClose {{
     background: transparent;
-    color: {HELPER};
+    color: {t["HELPER"]};
     border: none;
     border-radius: 7px;
     font-size: 14px;
     font-weight: 600;
 }}
-QPushButton#winClose:hover {{ background: #FEE2E2; color: #B91C1C; }}
+QPushButton#winClose:hover {{ background: {t["CLS_BG"]}; color: {t["CLS_FG"]}; }}
 QFrame#card {{
-    background: {WHITE};
-    border: 1px solid {LINE};
+    background: {t["CARD"]};
+    border: 1px solid {t["LINE"]};
     border-radius: 14px;
 }}
 QFrame#subTile {{
-    background: {PAPER};
-    border: 1px solid #ECEAE3;
+    background: {t["SUBTILE"]};
+    border: 1px solid {t["SUB_BD"]};
     border-radius: 10px;
 }}
-QLabel#cardTitle {{
-    color: {INK};
-    font-size: 12px;
-    font-weight: 600;
-}}
-QLabel#sectionHint {{ color: {HELPER}; font-size: 11px; }}
-QLabel#fieldLabel {{ color: {SECOND}; font-size: 12px; }}
+QLabel#brandTitle {{ color: {t["INK"]}; font-size: 16px; font-weight: 700; }}
+QLabel#heroModel {{ color: {t["INK"]}; font-size: 14px; font-weight: 700; }}
+QLabel#metricVal {{ color: {t["INK"]}; font-family: Consolas; font-size: 14px; font-weight: 600; }}
+QLabel#miniPitch {{ color: {t["INK"]}; font-family: Consolas; font-size: 11px; font-weight: 600; border: none; }}
+QLabel#miniTiny {{ color: {t["HELPER"]}; font-size: 10px; border: none; }}
+QLabel#sideStat {{ color: {t["HELPER"]}; font-family: Consolas; font-size: 11px; padding-left: 2px; }}
+QLabel#amberHint {{ color: {t["AMBER"]}; font-size: 11px; font-weight: 600; }}
+QLabel#cardTitle {{ color: {t["INK"]}; font-size: 12px; font-weight: 600; }}
+QLabel#sectionHint {{ color: {t["HELPER"]}; font-size: 11px; }}
+QLabel#pageTitle {{ color: {t["HELPER"]}; font-size: 11px; font-weight: 600; }}
+QLabel#fieldLabel {{ color: {t["SECOND"]}; font-size: 12px; }}
+QLabel#bodyText {{ color: {t["SECOND"]}; font-size: 12px; }}
 QLineEdit#valueEdit {{
-    color: {INK};
+    color: {t["INK"]};
     font-family: "Consolas", "Microsoft YaHei UI";
     font-size: 12px;
     font-weight: 600;
@@ -178,42 +234,80 @@ QLineEdit#valueEdit {{
     padding: 0;
 }}
 QLabel#statusPill {{
-    background: {PAPER};
-    border: 1px solid {LINE};
+    background: {t["SUBTILE"]};
+    border: 1px solid {t["LINE"]};
     border-radius: 11px;
     padding: 3px 10px;
-    color: {SECOND};
+    color: {t["SECOND"]};
     font-size: 11px;
     font-weight: 600;
 }}
-QLabel#hint {{ color: {HELPER}; font-size: 11px; }}
+QLabel#statusPill[state="active"] {{
+    background: {t["GREEN_BG"]};
+    border: 1px solid {t["GREEN_BD"]};
+    color: {t["GREEN"]};
+}}
+QLabel#statusPill[state="standby"] {{
+    background: {t["SUBTILE"]};
+    border: 1px solid {t["LINE"]};
+    color: {t["HELPER"]};
+}}
+QLabel#miniPtt {{
+    background: {t["SUBTILE"]};
+    border: 1px solid {t["LINE"]};
+    border-radius: 9px;
+    padding: 2px 7px;
+    color: {t["SECOND"]};
+    font-size: 10px;
+    font-weight: 600;
+}}
+QLabel#miniPtt[state="active"] {{
+    background: {t["GREEN_BG"]};
+    border: 1px solid {t["GREEN_BD"]};
+    color: {t["GREEN"]};
+}}
+QLabel#miniPtt[state="standby"] {{
+    color: {t["HELPER"]};
+}}
+QLabel#hint {{ color: {t["HELPER"]}; font-size: 11px; }}
 QLineEdit, QComboBox {{
-    background: {WHITE};
-    border: 1px solid {LINE};
+    background: {t["CARD"]};
+    border: 1px solid {t["LINE"]};
     border-radius: 9px;
     padding: 6px 10px;
-    color: {INK};
-    selection-background-color: {INK};
+    color: {t["INK"]};
+    selection-background-color: {t["SEL_BG"]};
+    selection-color: {t["SEL_FG"]};
 }}
-QComboBox:hover, QLineEdit:focus {{ border-color: #C4C1B8; }}
-QComboBox::drop-down {{ border: none; width: 22px; }}
+QComboBox:hover, QLineEdit:focus {{ border-color: {t["BORDER_HI"]}; }}
+QComboBox::drop-down {{ border: none; width: 24px; }}
+{arrow_rule}
 QComboBox QAbstractItemView {{
-    background: {WHITE};
-    border: 1px solid {LINE};
-    selection-background-color: {SIDEBAR};
-    selection-color: {INK};
-    color: {INK};
+    background: {t["CARD"]};
+    border: 1px solid {t["LINE"]};
+    selection-background-color: {t["HOVER"]};
+    selection-color: {t["INK"]};
+    color: {t["INK"]};
     outline: none;
 }}
+QMenu {{
+    background: {t["CARD"]};
+    border: 1px solid {t["LINE"]};
+    border-radius: 8px;
+    padding: 4px;
+    color: {t["INK"]};
+}}
+QMenu::item {{ padding: 5px 14px; border-radius: 5px; }}
+QMenu::item:selected {{ background: {t["HOVER"]}; }}
 QLineEdit#modelSearch {{
-    background: {WHITE};
-    border: 1px solid {LINE};
+    background: {t["CARD"]};
+    border: 1px solid {t["LINE"]};
     border-radius: 8px;
     padding: 4px 9px;
     font-size: 11px;
-    color: {INK};
+    color: {t["INK"]};
 }}
-QLineEdit#modelSearch:focus {{ border-color: #B8B4AA; }}
+QLineEdit#modelSearch:focus {{ border-color: {t["BORDER_HI"]}; }}
 QListWidget#modelList {{
     background: transparent;
     border: none;
@@ -223,41 +317,46 @@ QListWidget#modelList {{
 QListWidget#modelList::item {{
     padding: 5px 9px;
     border-radius: 8px;
-    color: {SECOND};
+    color: {t["SECOND"]};
     margin-bottom: 1px;
 }}
 QListWidget#modelList::item:disabled {{
-    color: {HELPER};
+    color: {t["HELPER"]};
     font-size: 10px;
     padding: 6px 4px 2px 4px;
     background: transparent;
 }}
-QListWidget#modelList::item:hover:!disabled {{ background: #E9E6DF; color: {INK}; }}
-QListWidget#modelList::item:selected {{ background: {INK}; color: {WHITE}; font-weight: 600; }}
+QListWidget#modelList::item:hover:!disabled {{ background: {t["HOVER"]}; color: {t["INK"]}; }}
+QListWidget#modelList::item:selected {{
+    background: {t["SEL_BG"]};
+    color: {t["SEL_FG"]};
+    border: 1px solid {t["SEL_BD"]};
+    font-weight: 600;
+}}
 QPushButton#primary {{
-    background: {GREEN};
-    color: {WHITE};
+    background: {t["GREEN_BTN"]};
+    color: #FFFFFF;
     border: none;
     border-radius: 11px;
     padding: 10px 16px;
     font-size: 13px;
     font-weight: 600;
 }}
-QPushButton#primary:hover {{ background: #166534; }}
-QPushButton#primary:disabled {{ background: #CFCBC2; color: {WHITE}; }}
+QPushButton#primary:hover {{ background: {t["GREEN_HV"]}; }}
+QPushButton#primary:disabled {{ background: {t["DIS_BG"]}; color: {t["DIS_FG"]}; }}
 QPushButton#primaryRunning {{
-    background: {INK};
-    color: {WHITE};
-    border: none;
+    background: {t["RUN_BG"]};
+    color: {t["RUN_FG"]};
+    border: 1px solid {t["RUN_BD"]};
     border-radius: 11px;
-    padding: 10px 16px;
+    padding: 9px 16px;
     font-size: 13px;
     font-weight: 600;
 }}
-QPushButton#primaryRunning:hover {{ background: {ACCENT_DARK}; }}
+QPushButton#primaryRunning:hover {{ background: {t["RUN_HV"]}; }}
 QPushButton#navBtn {{
     background: transparent;
-    color: {SECOND};
+    color: {t["SECOND"]};
     border: 1px solid transparent;
     border-radius: 9px;
     padding: 8px 11px;
@@ -265,16 +364,16 @@ QPushButton#navBtn {{
     font-size: 12px;
     font-weight: 500;
 }}
-QPushButton#navBtn:hover {{ background: #E9E6DF; color: {INK}; }}
+QPushButton#navBtn:hover {{ background: {t["HOVER"]}; color: {t["INK"]}; }}
 QPushButton#navBtn[active="true"] {{
-    background: {WHITE};
-    color: {INK};
-    border: 1px solid {LINE};
+    background: {t["CARD"]};
+    color: {t["INK"]};
+    border: 1px solid {t["LINE"]};
     font-weight: 600;
 }}
 QPushButton#segBtn {{
     background: transparent;
-    color: {HELPER};
+    color: {t["HELPER"]};
     border: none;
     border-radius: 7px;
     padding: 4px 10px;
@@ -282,47 +381,60 @@ QPushButton#segBtn {{
     font-weight: 500;
 }}
 QPushButton#segBtn:checked {{
-    background: {WHITE};
-    color: {INK};
-    border: 1px solid #DDDAD1;
+    background: {t["CARD"]};
+    color: {t["INK"]};
+    border: 1px solid {t["SHELL_BD"]};
     font-weight: 600;
 }}
 QPushButton#ghost {{
-    background: {WHITE};
-    color: {INK};
-    border: 1px solid {LINE};
+    background: {t["CARD"]};
+    color: {t["INK"]};
+    border: 1px solid {t["LINE"]};
     border-radius: 8px;
     padding: 6px 12px;
     font-size: 12px;
 }}
-QPushButton#ghost:hover {{ border-color: #B8B4AA; background: {PAPER}; }}
+QPushButton#ghost:hover {{ border-color: {t["BORDER_HI"]}; background: {t["HOVER"]}; }}
 QPushButton#miniStep {{
-    background: {SIDEBAR};
-    color: {INK};
-    border: 1px solid {LINE};
+    background: {t["SIDEBAR"]};
+    color: {t["INK"]};
+    border: 1px solid {t["LINE"]};
     border-radius: 6px;
     padding: 2px 7px;
     font-weight: 600;
 }}
-QPushButton#miniStep:hover {{ background: #E5E2DA; }}
-QCheckBox, QRadioButton {{ background: transparent; color: {INK}; spacing: 7px; }}
+QPushButton#miniStep:hover {{ background: {t["HOVER"]}; }}
+QCheckBox, QRadioButton {{ background: transparent; color: {t["INK"]}; spacing: 7px; }}
 QCheckBox::indicator {{
     width: 14px; height: 14px;
-    border: 1px solid #CFCBC2;
+    border: 1px solid {t["BORDER_HI"]};
     border-radius: 4px;
-    background: {WHITE};
+    background: {t["CARD"]};
 }}
-QCheckBox::indicator:hover {{ border-color: {INK}; }}
+QCheckBox::indicator:hover {{ border-color: {t["INK"]}; }}
 QCheckBox::indicator:checked {{
-    background: {INK};
-    border-color: {INK};
-    image: url(__TICK__);
+    background: {t["INK"]};
+    border-color: {t["INK"]};
+    image: url({tick});
+}}
+QRadioButton::indicator {{
+    width: 14px; height: 14px;
+    border: 1px solid {t["BORDER_HI"]};
+    border-radius: 8px;
+    background: {t["CARD"]};
+}}
+QRadioButton::indicator:hover {{ border-color: {t["INK"]}; }}
+QRadioButton::indicator:checked {{
+    width: 8px; height: 8px;
+    border: 4px solid {t["INK"]};
+    border-radius: 8px;
+    background: {t["CARD"]};
 }}
 QPlainTextEdit {{
-    background: {PAPER};
-    border: 1px solid {LINE};
+    background: {t["SUBTILE"]};
+    border: 1px solid {t["LINE"]};
     border-radius: 10px;
-    color: {SECOND};
+    color: {t["SECOND"]};
     font-family: "Consolas", "Microsoft YaHei UI";
     font-size: 11px;
     padding: 6px;
@@ -334,17 +446,23 @@ QScrollBar:vertical {{
     margin: 2px 0;
 }}
 QScrollBar::handle:vertical {{
-    background: #D6D3CA;
+    background: {t["SCROLL"]};
     border-radius: 3px;
     min-height: 24px;
 }}
-QScrollBar::handle:vertical:hover {{ background: #B8B4AA; }}
+QScrollBar::handle:vertical:hover {{ background: {t["BORDER_HI"]}; }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
     background: transparent;
     height: 0px;
 }}
 """
+
+
+def set_widget_prop(widget, prop, val):
+    widget.setProperty(prop, val)
+    widget.style().unpolish(widget)
+    widget.style().polish(widget)
 
 
 class DesignSlider(QSlider):
@@ -387,29 +505,29 @@ class DesignSlider(QSlider):
         pos = left + span * ratio
 
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(TRACK))
+        p.setBrush(QColor(T["TRACK"]))
         p.drawRoundedRect(int(left), int(cy - 2), int(span), 4, 2, 2)
 
         start = left + span / 2.0 if self.bipolar else left
-        p.setBrush(QColor(ACCENT))
+        p.setBrush(QColor(T["INK"]))
         if abs(pos - start) > 0.5:
             x0, x1 = sorted((start, pos))
             p.drawRoundedRect(int(x0), int(cy - 2), int(x1 - x0), 4, 2, 2)
 
         radius = 7.0 if not self._hover else 7.8
-        p.setPen(QPen(QColor(WHITE), 2.0))
-        p.setBrush(QColor(INK))
+        p.setPen(QPen(QColor(T["CARD"]), 2.0))
+        p.setBrush(QColor(T["INK"]))
         p.drawEllipse(QRectF(pos - radius, cy - radius, radius * 2, radius * 2))
 
 
-def make_tick_icon(path):
+def make_tick_icon(path, color="#FFFFFF"):
     from PySide6.QtCore import QPointF
 
     img = QImage(14, 14, QImage.Format_ARGB32)
     img.fill(0)
     p = QPainter(img)
     p.setRenderHint(QPainter.Antialiasing)
-    pen = QPen(QColor(WHITE))
+    pen = QPen(QColor(color))
     pen.setWidthF(2.0)
     pen.setCapStyle(Qt.RoundCap)
     pen.setJoinStyle(Qt.RoundJoin)
@@ -420,8 +538,139 @@ def make_tick_icon(path):
     return path
 
 
+def make_arrow_icon(path, color="#78756E"):
+    img = QImage(12, 12, QImage.Format_ARGB32)
+    img.fill(0)
+    p = QPainter(img)
+    p.setRenderHint(QPainter.Antialiasing)
+    pen = QPen(QColor(color))
+    pen.setWidthF(1.7)
+    pen.setCapStyle(Qt.RoundCap)
+    pen.setJoinStyle(Qt.RoundJoin)
+    p.setPen(pen)
+    p.drawPolyline([QPointF(2.5, 4.3), QPointF(6.0, 7.8), QPointF(9.5, 4.3)])
+    p.end()
+    img.save(path)
+    return path
+
+
+class ThemeTransitionOverlay(QWidget):
+    """丝滑羽化径向波纹主题切换遮罩：从切换按钮中心柔和漫开，不遮挡真实圆角与鼠标交互。"""
+
+    def __init__(self, target, old_pm, origin, to_dark=True, corner_radius=16.0, duration=460):
+        super().__init__(target)
+        self.setObjectName("themeOverlay")
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setGeometry(target.rect())
+        self._dpr = max(1.0, float(old_pm.devicePixelRatio()))
+        self._old_img = old_pm.toImage().convertToFormat(QImage.Format_ARGB32_Premultiplied)
+        self._old_img.setDevicePixelRatio(self._dpr)
+        self._origin = QPointF(origin)
+        self._to_dark = bool(to_dark)
+        self._corner = float(corner_radius)
+        self._feather = min(96.0, max(44.0, min(self.width(), self.height()) * 0.14))
+        w, h = float(self.width()), float(self.height())
+        cx, cy = self._origin.x(), self._origin.y()
+        self._max_r = max(
+            math.hypot(cx, cy), math.hypot(w - cx, cy),
+            math.hypot(cx, h - cy), math.hypot(w - cx, h - cy),
+        )
+        self._progress = 0.0
+        self._anim = QVariantAnimation(self)
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(1.0)
+        self._anim.setDuration(int(duration))
+        self._anim.setEasingCurve(QEasingCurve.InOutCubic)
+        self._anim.valueChanged.connect(self._on_tick)
+        self._anim.finished.connect(self._cleanup)
+
+    def start(self):
+        self.raise_()
+        self.show()
+        self._anim.start()
+
+    def set_progress_manual(self, value):
+        self._progress = max(0.0, min(1.0, float(value)))
+        self.update()
+
+    def _on_tick(self, value):
+        self._progress = float(value)
+        self.update()
+
+    def _cleanup(self):
+        self.hide()
+        self.deleteLater()
+
+    def abort(self):
+        self._anim.stop()
+        self._cleanup()
+
+    def paintEvent(self, _event):
+        if self._progress >= 0.999:
+            return
+        w, h = self.width(), self.height()
+        if w <= 0 or h <= 0:
+            return
+        outer_r = self._progress * (self._max_r + self._feather)
+        inner_r = max(0.0, outer_r - self._feather)
+
+        buf = self._old_img.copy()
+        buf.setDevicePixelRatio(self._dpr)
+        if outer_r > 0.5:
+            bp = QPainter(buf)
+            bp.setRenderHint(QPainter.Antialiasing)
+            bp.setCompositionMode(QPainter.CompositionMode_DestinationOut)
+            grad = QRadialGradient(self._origin, outer_r)
+            in_stop = min(0.995, inner_r / outer_r)
+            span = max(1e-4, 1.0 - in_stop)
+            grad.setColorAt(0.0, QColor(0, 0, 0, 255))
+            if in_stop > 0.001:
+                grad.setColorAt(in_stop, QColor(0, 0, 0, 255))
+            grad.setColorAt(min(0.998, in_stop + span * 0.34), QColor(0, 0, 0, 178))
+            grad.setColorAt(min(0.999, in_stop + span * 0.68), QColor(0, 0, 0, 56))
+            grad.setColorAt(1.0, QColor(0, 0, 0, 0))
+            bp.fillRect(0, 0, w, h, grad)
+            bp.end()
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        clip = QPainterPath()
+        clip.addRoundedRect(QRectF(0, 0, w, h), self._corner, self._corner)
+        p.setClipPath(clip)
+        p.drawImage(0, 0, buf)
+
+        # 极克制的波前微光晕（切暗如薄暮，切亮如晨光），中段轻现、首尾自然消散
+        sheen = math.sin(math.pi * self._progress)
+        if outer_r > 6.0 and sheen > 0.02:
+            ring_r = outer_r * 0.96
+            rg = QRadialGradient(self._origin, max(1.0, ring_r))
+            edge = max(0.0, 1.0 - (self._feather * 0.85) / max(1.0, ring_r))
+            mid = min(0.99, edge + (1.0 - edge) * 0.52)
+            rgb = (160, 174, 196) if self._to_dark else (255, 249, 232)
+            peak_a = int(round((22 if self._to_dark else 34) * sheen))
+            rg.setColorAt(0.0, QColor(rgb[0], rgb[1], rgb[2], 0))
+            if edge > 0.001:
+                rg.setColorAt(edge, QColor(rgb[0], rgb[1], rgb[2], 0))
+            rg.setColorAt(mid, QColor(rgb[0], rgb[1], rgb[2], peak_a))
+            rg.setColorAt(1.0, QColor(rgb[0], rgb[1], rgb[2], 0))
+            p.fillRect(0, 0, w, h, rg)
+        p.end()
+
+
 def make_app_icon():
-    """绘制暖墨圆角声波品牌图标（用于窗口、任务栏与侧栏标识，取代默认 Qt 图标）。"""
+    """优先加载同目录自定义 rvc_studio.ico，否则回退绘制暖墨圆角声波图标。"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for candidate in (
+        os.path.join(here, "rvc_studio.ico"),
+        os.path.join(RVC_DIR, "rvc_studio.ico"),
+        os.path.join(here, "rvc_studio_icon.png"),
+    ):
+        if os.path.isfile(candidate):
+            ico = QIcon(candidate)
+            if not ico.isNull():
+                return ico
     icon = QIcon()
     for sz in (16, 24, 32, 48, 64, 128):
         pm = QPixmap(sz, sz)
@@ -470,7 +719,7 @@ def card(title, hint=None):
 
 def make_seg_bar(buttons):
     wrap = QFrame()
-    wrap.setStyleSheet(f"background: {SIDEBAR}; border: 1px solid {LINE}; border-radius: 9px;")
+    wrap.setObjectName("segWrap")
     lay = QHBoxLayout(wrap)
     lay.setContentsMargins(3, 3, 3, 3)
     lay.setSpacing(2)
@@ -485,9 +734,9 @@ def make_seg_bar(buttons):
 class LevelMeterBar(QWidget):
     """纤细圆角实时电平条（支持 dB 映射与平滑回落）。"""
 
-    def __init__(self, fill_color=GREEN, height=6):
+    def __init__(self, color_key="GREEN", height=6):
         super().__init__()
-        self.fill_color = QColor(fill_color)
+        self.color_key = color_key
         self.level = 0.0
         self.setFixedHeight(height)
 
@@ -507,22 +756,20 @@ class LevelMeterBar(QWidget):
         w, h = self.width(), self.height()
         r = h / 2.0
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(TRACK))
+        p.setBrush(QColor(T["TRACK"]))
         p.drawRoundedRect(QRectF(0, 0, w, h), r, r)
         if self.level > 0.01:
             fw = max(h, w * self.level)
-            col = QColor("#DC2626") if self.level > 0.92 else self.fill_color
+            col = QColor("#EF4444") if self.level > 0.92 else QColor(T.get(self.color_key, T["GREEN"]))
             p.setBrush(col)
             p.drawRoundedRect(QRectF(0, 0, fw, h), r, r)
 
 
 class SmoothWavePill(QWidget):
-    """暖纸胶囊输出波形：变声正在出声时平滑起伏并亮起，归平即可安心松麦。"""
+    """暖纸/炭黑自适应胶囊输出波形：变声正在出声时平滑起伏并亮起，归平即可安心松麦。"""
 
-    def __init__(self, height=38, active_color=GREEN):
+    def __init__(self, height=38):
         super().__init__()
-        self.active_color = QColor(active_color)
-        self.idle_color = QColor("#B8B4AA")
         self.env = 0.0
         self.phase = 0.0
         self.active = False
@@ -553,8 +800,8 @@ class SmoothWavePill(QWidget):
         if w < 16 or h < 12:
             return
         rect = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
-        bg = QColor("#F3FAF5") if self.active else QColor(PAPER)
-        bd = QColor("#BBF7D0") if self.active else QColor(LINE)
+        bg = QColor(T["WAVE_ACT_BG"]) if self.active else QColor(T["SUBTILE"])
+        bd = QColor(T["GREEN_BD"]) if self.active else QColor(T["LINE"])
         p.setBrush(bg)
         p.setPen(QPen(bd, 1.0))
         p.drawRoundedRect(rect, 11.0, 11.0)
@@ -578,7 +825,7 @@ class SmoothWavePill(QWidget):
                 path.moveTo(x, y)
             else:
                 path.lineTo(x, y)
-        col = self.active_color if self.active else self.idle_color
+        col = QColor(T["GREEN"] if self.active else T["WAVE_IDLE"])
         pen = QPen(col, 2.2 if self.active else 1.6)
         pen.setCapStyle(Qt.RoundCap)
         pen.setJoinStyle(Qt.RoundJoin)
@@ -601,9 +848,9 @@ def field_row(label, widget):
 class WaveformWidget(QWidget):
     """滚动波形：镜像填充 + 自适应增益 + 网格。"""
 
-    def __init__(self, color):
+    def __init__(self, color_key="INK"):
         super().__init__()
-        self.color = QColor(color)
+        self.color_key = color_key
         self.blocks = []
         self.max_blocks = 8
         self.enabled = False
@@ -641,18 +888,18 @@ class WaveformWidget(QWidget):
         clip = QPainterPath()
         clip.addRoundedRect(0, 0, w, h, 9, 9)
         p.setClipPath(clip)
-        p.fillRect(0, 0, w, h, QColor(WHITE))
+        p.fillRect(0, 0, w, h, QColor(T["CARD"]))
 
-        p.setPen(QPen(QColor("#EFECE4"), 1))
+        p.setPen(QPen(QColor(T["WAVE_GRID1"]), 1))
         for i in (1, 3):
             y = int(h * i / 4)
             p.drawLine(0, y, w, y)
-        p.setPen(QPen(QColor("#F4F2EC"), 1))
+        p.setPen(QPen(QColor(T["WAVE_GRID2"]), 1))
         for i in (1, 2, 3):
             x = int(w * i / 4)
             p.drawLine(x, 0, x, h)
 
-        p.setPen(QPen(QColor("#E2DFD7"), 1))
+        p.setPen(QPen(QColor(T["WAVE_MID"]), 1))
         p.drawLine(0, h // 2, w, h // 2)
 
         if not self.enabled or not self.blocks:
@@ -693,18 +940,19 @@ class WaveformWidget(QWidget):
             [QPointF(x, y) for x, y in tops]
             + [QPointF(x, y) for x, y in reversed(bottoms)]
         )
-        fill = QColor(self.color)
+        col = QColor(T.get(self.color_key, T["INK"]))
+        fill = QColor(col)
         fill.setAlpha(62)
         p.setPen(Qt.NoPen)
         p.setBrush(fill)
         p.drawPolygon(poly)
 
         p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(self.color, 1.4))
+        p.setPen(QPen(col, 1.4))
         p.drawPolyline([QPointF(x, y) for x, y in tops])
         p.drawPolyline([QPointF(x, y) for x, y in bottoms])
 
-        p.setPen(QColor(HELPER))
+        p.setPen(QColor(T["HELPER"]))
         p.setFont(QFont("Microsoft YaHei UI", 7))
         if gain > 1.5:
             p.drawText(self.rect().adjusted(8, 0, 0, -3), Qt.AlignLeft | Qt.AlignBottom,
@@ -714,7 +962,7 @@ class WaveformWidget(QWidget):
                    "%.1f s" % secs)
 
     def _hint(self, p, w, h, text):
-        p.setPen(QColor(HELPER))
+        p.setPen(QColor(T["HELPER"]))
         p.setFont(QFont("Microsoft YaHei UI", 8))
         p.drawText(self.rect(), Qt.AlignCenter, text)
 
@@ -732,9 +980,9 @@ class MiniFloatingBar(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(6, 6, 6, 6)
         box = QFrame()
-        box.setStyleSheet(
-            f"QFrame {{ background: {WHITE}; border: 1px solid #D9D6CE; border-radius: 14px; }}"
-        )
+        box.setObjectName("miniShell")
+        self._shell_box = box
+        self._theme_overlay = None
         lay = QVBoxLayout(box)
         lay.setContentsMargins(10, 9, 10, 9)
         lay.setSpacing(7)
@@ -742,17 +990,16 @@ class MiniFloatingBar(QWidget):
         top = QHBoxLayout()
         top.setSpacing(5)
         self.lbl_ptt = QLabel("○ 待机")
-        self.lbl_ptt.setObjectName("statusPill")
+        self.lbl_ptt.setObjectName("miniPtt")
+        set_widget_prop(self.lbl_ptt, "state", "standby")
         b_dec = QPushButton("−")
         b_dec.setObjectName("miniStep")
         b_dec.setFixedSize(22, 22)
         b_dec.clicked.connect(lambda: studio._step_pitch(-1))
         self.lbl_pitch = QLabel("+0")
+        self.lbl_pitch.setObjectName("miniPitch")
         self.lbl_pitch.setFixedWidth(30)
         self.lbl_pitch.setAlignment(Qt.AlignCenter)
-        self.lbl_pitch.setStyleSheet(
-            f"color: {INK}; font-family: Consolas; font-size: 11px; font-weight: 600; border: none;"
-        )
         b_inc = QPushButton("+")
         b_inc.setObjectName("miniStep")
         b_inc.setFixedSize(22, 22)
@@ -780,15 +1027,15 @@ class MiniFloatingBar(QWidget):
         top.addWidget(self.btn_expand)
         lay.addLayout(top)
 
-        self.wave_pill = SmoothWavePill(height=34, active_color=GREEN)
+        self.wave_pill = SmoothWavePill(height=34)
         lay.addWidget(self.wave_pill)
 
         meters = QHBoxLayout()
         meters.setSpacing(8)
-        for text, attr, col in (("进", "bar_in", "#78756E"), ("出", "bar_out", GREEN)):
+        for text, attr, ck in (("进", "bar_in", "MET_IN"), ("出", "bar_out", "GREEN")):
             t = QLabel(text)
-            t.setStyleSheet(f"color: {HELPER}; font-size: 10px; border: none;")
-            bar = LevelMeterBar(fill_color=col, height=4)
+            t.setObjectName("miniTiny")
+            bar = LevelMeterBar(color_key=ck, height=4)
             setattr(self, attr, bar)
             meters.addWidget(t)
             meters.addWidget(bar, 1)
@@ -801,22 +1048,13 @@ class MiniFloatingBar(QWidget):
         self.wave_pill.feed_rms(out_rms, running=running)
         if not running:
             self.lbl_ptt.setText("○ 待机")
-            self.lbl_ptt.setStyleSheet(
-                f"background: {PAPER}; border: 1px solid {LINE}; border-radius: 9px;"
-                f" padding: 2px 7px; color: {HELPER}; font-size: 10px; font-weight: 600;"
-            )
+            set_widget_prop(self.lbl_ptt, "state", "standby")
         elif self.wave_pill.active:
             self.lbl_ptt.setText("● 输出中")
-            self.lbl_ptt.setStyleSheet(
-                f"background: {GREEN_BG}; border: 1px solid #BBF7D0; border-radius: 9px;"
-                f" padding: 2px 7px; color: {GREEN}; font-size: 10px; font-weight: 600;"
-            )
+            set_widget_prop(self.lbl_ptt, "state", "active")
         else:
             self.lbl_ptt.setText("○ 可松麦")
-            self.lbl_ptt.setStyleSheet(
-                f"background: {PAPER}; border: 1px solid {LINE}; border-radius: 9px;"
-                f" padding: 2px 7px; color: {SECOND}; font-size: 10px; font-weight: 600;"
-            )
+            set_widget_prop(self.lbl_ptt, "state", "idle")
 
     def sync_meta(self, model_name, pitch, running, delay_ms=0):
         self.lbl_pitch.setText("%+d" % int(pitch))
@@ -904,13 +1142,13 @@ class F0Canvas(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         w, h = self.width(), self.height()
-        p.fillRect(0, 0, w, h, QColor("#ffffff"))
-        p.setPen(QPen(QColor("#d8dde3"), 1))
+        p.fillRect(0, 0, w, h, QColor(T["CARD"]))
+        p.setPen(QPen(QColor(T["LINE"]), 1))
         for i in range(1, 4):
             y = h * i / 4
             p.drawLine(0, int(y), w, int(y))
         if len(self.values) < 2:
-            p.setPen(QColor("#8a97a8"))
+            p.setPen(QColor(T["HELPER"]))
             p.drawText(self.rect(), Qt.AlignCenter, "等待 F0 数据…")
             return
         lo = min(self.values)
@@ -918,7 +1156,7 @@ class F0Canvas(QWidget):
         if hi - lo < 1.0:
             hi = lo + 1.0
         span = hi - lo
-        pen = QPen(QColor("#315d93"), 2)
+        pen = QPen(QColor(T["GREEN"]), 2)
         p.setPen(pen)
         path = QPainterPath()
         n = len(self.values)
@@ -930,7 +1168,7 @@ class F0Canvas(QWidget):
             else:
                 path.lineTo(x, y)
         p.drawPath(path)
-        p.setPen(QColor("#5a6b80"))
+        p.setPen(QColor(T["SECOND"]))
         p.drawText(6, 14, "%.0f Hz" % hi)
         p.drawText(6, h - 6, "%.0f Hz" % lo)
 
@@ -960,9 +1198,9 @@ class DiagnosticsDialog(QDialog):
         ]
         for idx, (key, title) in enumerate(keys):
             k = QLabel(title)
-            k.setStyleSheet("color: #5a6b80;")
+            k.setObjectName("fieldLabel")
             v = QLabel("—")
-            v.setStyleSheet("color: #0a1f3d; font-weight: 600;")
+            v.setObjectName("cardTitle")
             grid.addWidget(k, idx // 4, (idx % 4) * 2)
             grid.addWidget(v, idx // 4, (idx % 4) * 2 + 1)
             self.labels[key] = v
@@ -976,12 +1214,9 @@ class DiagnosticsDialog(QDialog):
         self.script_view.setReadOnly(True)
         self.script_view.setPlainText(DIAG_SCRIPT)
         self.script_view.setMaximumHeight(150)
-        self.script_view.setStyleSheet(
-            "QPlainTextEdit { background: #f7f8fa; border: 1px solid #d8dde3;"
-            " border-radius: 8px; padding: 8px; color: #33445c; font-size: 12px; }")
         lay.addWidget(self.script_view)
         hint = QLabel("录制停止后自动保存到：%s" % DIAG_DIR)
-        hint.setStyleSheet("color: #5a6b80; font-size: 11px;")
+        hint.setObjectName("hint")
         lay.addWidget(hint)
 
         row = QHBoxLayout()
@@ -1128,7 +1363,7 @@ class Studio(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("RVC Studio v2.9.0")
+        self.setWindowTitle("RVC Studio v3.0.1")
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.resize(1004, 694)
@@ -1143,6 +1378,7 @@ class Studio(QMainWindow):
         self.pinned_models = []
         self.model_aliases = {}
         self._all_models = []
+        self.theme = "light"
         self._current_model = ""
         self._preset_guard = False
         self._last_scope_seq = -1
@@ -1164,6 +1400,9 @@ class Studio(QMainWindow):
         shadow.setOffset(0, 5)
         shadow.setColor(QColor(24, 24, 27, 42))
         shell_frame.setGraphicsEffect(shadow)
+        self._shell_frame = shell_frame
+        self._shell_shadow = shadow
+        self._theme_overlay = None
         outer.addWidget(shell_frame)
 
         shell = QHBoxLayout(shell_frame)
@@ -1260,15 +1499,21 @@ class Studio(QMainWindow):
 
     def _build_titlebar(self):
         bar = QWidget()
+        bar.setObjectName("titleBar")
         bar.setFixedHeight(34)
-        bar.setStyleSheet("background: transparent;")
         lay = QHBoxLayout(bar)
         lay.setContentsMargins(20, 6, 12, 0)
         lay.setSpacing(4)
         self.lbl_page_title = QLabel("主控台")
-        self.lbl_page_title.setStyleSheet(f"color: {HELPER}; font-size: 11px; font-weight: 600;")
+        self.lbl_page_title.setObjectName("pageTitle")
         lay.addWidget(self.lbl_page_title)
         lay.addStretch(1)
+        self.btn_theme = QPushButton("☾")
+        self.btn_theme.setObjectName("winCtrl")
+        self.btn_theme.setFixedSize(28, 24)
+        self.btn_theme.setCursor(Qt.PointingHandCursor)
+        self.btn_theme.setToolTip("切换黑夜 / 暖纸模式")
+        self.btn_theme.clicked.connect(self._toggle_theme)
         b_min = QPushButton("−")
         b_min.setObjectName("winCtrl")
         b_min.setFixedSize(28, 24)
@@ -1281,9 +1526,96 @@ class Studio(QMainWindow):
         b_cls.setCursor(Qt.PointingHandCursor)
         b_cls.setToolTip("关闭")
         b_cls.clicked.connect(self.close)
+        lay.addWidget(self.btn_theme)
         lay.addWidget(b_min)
         lay.addWidget(b_cls)
         return bar
+
+    def _toggle_theme(self):
+        self._apply_theme("dark" if self.theme == "light" else "light", animate=True)
+        self._save_settings()
+
+    def _clear_overlay_ref(self, holder, ov):
+        if getattr(holder, "_theme_overlay", None) is ov:
+            holder._theme_overlay = None
+
+    def _apply_theme(self, name, animate=False):
+        name = "dark" if name == "dark" else "light"
+        old_pm = None
+        mini_old_pm = None
+        if animate and name != self.theme:
+            if hasattr(self, "_shell_frame") and self.isVisible() and self._shell_frame.width() > 0:
+                old_pm = self._shell_frame.grab()
+                if self._theme_overlay is not None:
+                    self._theme_overlay.abort()
+                    self._theme_overlay = None
+            if (
+                hasattr(self, "mini_bar") and self.mini_bar is not None
+                and self.mini_bar.isVisible() and hasattr(self.mini_bar, "_shell_box")
+                and self.mini_bar._shell_box.width() > 0
+            ):
+                mini_old_pm = self.mini_bar._shell_box.grab()
+                if self.mini_bar._theme_overlay is not None:
+                    self.mini_bar._theme_overlay.abort()
+                    self.mini_bar._theme_overlay = None
+
+        self.theme = name
+        T.clear()
+        T.update(THEMES[name])
+        tick_path = make_tick_icon(
+            os.path.join(tempfile.gettempdir(), f"rvc_qt_tick_{name}.png"),
+            T["TICK"],
+        )
+        arrow_path = make_arrow_icon(
+            os.path.join(tempfile.gettempdir(), f"rvc_qt_arrow_{name}.png"),
+            T["SECOND"],
+        )
+        app = QApplication.instance()
+        if app is not None:
+            pal = app.palette()
+            pal.setColor(QPalette.PlaceholderText, QColor(T["HELPER"]))
+            app.setPalette(pal)
+            app.setStyleSheet(build_qss(T, tick_path, arrow_path))
+        if hasattr(self, "_shell_shadow"):
+            self._shell_shadow.setColor(
+                QColor(0, 0, 0, 125) if name == "dark" else QColor(24, 24, 27, 42)
+            )
+        if hasattr(self, "btn_theme"):
+            self.btn_theme.setText("☀" if name == "dark" else "☾")
+            self.btn_theme.setToolTip("切换到暖纸浅色模式" if name == "dark" else "切换到炭黑夜间模式")
+        self._update_pin_button(self.pth_combo.currentText() if hasattr(self, "pth_combo") else "")
+        for w in self.findChildren(QWidget):
+            w.update()
+        if hasattr(self, "mini_bar") and self.mini_bar is not None:
+            for w in self.mini_bar.findChildren(QWidget):
+                w.update()
+            self.mini_bar.update()
+
+        if old_pm is not None:
+            origin = self.btn_theme.mapTo(self._shell_frame, self.btn_theme.rect().center())
+            ov = ThemeTransitionOverlay(
+                self._shell_frame, old_pm, origin,
+                to_dark=(name == "dark"), corner_radius=16.0, duration=460,
+            )
+            ov.destroyed.connect(lambda _o=None, h=self, o=ov: self._clear_overlay_ref(h, o))
+            self._theme_overlay = ov
+            ov.start()
+        if mini_old_pm is not None:
+            mb = self.mini_bar._shell_box
+            m_origin = QPointF(mb.width() - 24.0, 16.0)
+            mov = ThemeTransitionOverlay(
+                mb, mini_old_pm, m_origin,
+                to_dark=(name == "dark"), corner_radius=14.0, duration=340,
+            )
+            mov.destroyed.connect(lambda _o=None, h=self.mini_bar, o=mov: self._clear_overlay_ref(h, o))
+            self.mini_bar._theme_overlay = mov
+            mov.start()
+
+    def resizeEvent(self, event):
+        if getattr(self, "_theme_overlay", None) is not None:
+            self._theme_overlay.abort()
+            self._theme_overlay = None
+        super().resizeEvent(event)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton and event.position().y() <= 68:
@@ -1320,9 +1652,9 @@ class Studio(QMainWindow):
         brand = QVBoxLayout()
         brand.setSpacing(1)
         t = QLabel("RVC Studio")
-        t.setStyleSheet(f"color: {INK}; font-size: 16px; font-weight: 700;")
-        s = QLabel("Voice Workbench · v2.9")
-        s.setStyleSheet(f"color: {HELPER}; font-size: 11px;")
+        t.setObjectName("brandTitle")
+        s = QLabel("Voice Workbench · v3.0.1")
+        s.setObjectName("sectionHint")
         brand.addWidget(t)
         brand.addWidget(s)
         brand_row.addWidget(ico)
@@ -1348,14 +1680,14 @@ class Studio(QMainWindow):
         lay.addLayout(nav_box)
 
         div = QFrame()
+        div.setObjectName("divider")
         div.setFixedHeight(1)
-        div.setStyleSheet(f"background: {LINE};")
         lay.addWidget(div)
 
         mhead = QHBoxLayout()
         mhead.setSpacing(4)
         mlab = QLabel("模型")
-        mlab.setStyleSheet(f"color: {HELPER}; font-size: 11px; font-weight: 600;")
+        mlab.setObjectName("pageTitle")
         self.btn_pin_cur = QPushButton("★")
         self.btn_pin_cur.setObjectName("ghost")
         self.btn_pin_cur.setFixedSize(24, 22)
@@ -1395,7 +1727,7 @@ class Studio(QMainWindow):
         lay.addWidget(self.model_list, 1)
 
         self.chk_ckpt = QCheckBox("显示训练检查点")
-        self.chk_ckpt.setStyleSheet(f"color: {HELPER}; font-size: 11px;")
+        self.chk_ckpt.setStyleSheet("font-size: 11px;")
         self.chk_ckpt.toggled.connect(lambda _v: self._fill_models())
         lay.addWidget(self.chk_ckpt)
 
@@ -1406,9 +1738,7 @@ class Studio(QMainWindow):
         lay.addWidget(self.btn_mini)
 
         self.lbl_side_stat = QLabel("待机 · 延迟 0 ms · 溢出 0")
-        self.lbl_side_stat.setStyleSheet(
-            f"color: {HELPER}; font-family: Consolas; font-size: 11px; padding-left: 2px;"
-        )
+        self.lbl_side_stat.setObjectName("sideStat")
         lay.addWidget(self.lbl_side_stat)
         return side
 
@@ -1543,7 +1873,7 @@ class Studio(QMainWindow):
         pinned = bool(fname and fname in self.pinned_models)
         self.btn_pin_cur.setText("★" if pinned else "☆")
         self.btn_pin_cur.setStyleSheet(
-            f"padding: 0; font-size: 12px; color: {AMBER if pinned else HELPER};"
+            f"padding: 0; font-size: 12px; color: {T['AMBER'] if pinned else T['HELPER']};"
         )
 
     def _browse_pth(self):
@@ -1726,7 +2056,7 @@ class Studio(QMainWindow):
             "· 输出目标：Voicemeeter Input / CABLE Input → 游戏麦克风选择对应虚拟麦\n"
             "· 收音建议：嘴离麦 10–15 cm，配合主控台「输入增益」与「响应阈值」稳住电平"
         )
-        tlab.setStyleSheet(f"color: {SECOND}; line-height: 1.6;")
+        tlab.setObjectName("bodyText")
         tlay.addWidget(tlab)
         lay.addWidget(tip)
         lay.addStretch(1)
@@ -1797,7 +2127,7 @@ class Studio(QMainWindow):
         k = QLabel(title)
         k.setObjectName("hint")
         v = QLabel(val)
-        v.setStyleSheet(f"color: {INK}; font-family: Consolas; font-size: 14px; font-weight: 600;")
+        v.setObjectName("metricVal")
         bl.addWidget(k)
         bl.addWidget(v)
         return box, v
@@ -1825,7 +2155,7 @@ class Studio(QMainWindow):
         self.chk_in_nr = QCheckBox("输入降噪 (TorchGate)")
         self.chk_out_nr = QCheckBox("输出降噪 (TorchGate)")
         self.lbl_restart = QLabel("缓冲参数已修改，重启音频后生效")
-        self.lbl_restart.setStyleSheet(f"color: {AMBER}; font-size: 11px; font-weight: 600;")
+        self.lbl_restart.setObjectName("amberHint")
         self.lbl_restart.setVisible(False)
         nr_row.addWidget(self.chk_in_nr)
         nr_row.addWidget(self.chk_out_nr)
@@ -1872,7 +2202,7 @@ class Studio(QMainWindow):
 
     def slider_tile(self, key, label, lo, hi, val, fmt, suffix="", bipolar=False):
         box = QWidget()
-        box.setStyleSheet("background: transparent;")
+        box.setObjectName("transparentBox")
         lay = QVBoxLayout(box)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(4)
@@ -1939,11 +2269,13 @@ class Studio(QMainWindow):
         title_row = QHBoxLayout()
         title_row.setSpacing(8)
         self.lbl_hero_model = QLabel("未选择模型")
-        self.lbl_hero_model.setStyleSheet(f"color: {INK}; font-size: 14px; font-weight: 700;")
+        self.lbl_hero_model.setObjectName("heroModel")
         self.chip_status = QLabel("● 待机")
         self.chip_status.setObjectName("statusPill")
+        set_widget_prop(self.chip_status, "state", "standby")
         self.lbl_hero_ptt = QLabel("○ 可松麦")
         self.lbl_hero_ptt.setObjectName("statusPill")
+        set_widget_prop(self.lbl_hero_ptt, "state", "standby")
         title_row.addWidget(self.lbl_hero_model)
         title_row.addWidget(self.chip_status)
         title_row.addWidget(self.lbl_hero_ptt)
@@ -1954,12 +2286,13 @@ class Studio(QMainWindow):
         info.addWidget(self.lbl_preset)
         h_top.addLayout(info, 1)
 
-        self.hero_wave_pill = SmoothWavePill(height=38, active_color=GREEN)
+        self.hero_wave_pill = SmoothWavePill(height=38)
         self.hero_wave_pill.setFixedWidth(185)
         h_top.addWidget(self.hero_wave_pill)
 
         self.rb_vc = QPushButton("变声")
         self.rb_monitor = QPushButton("监听")
+        route_bar = make_seg_bar((self.rb_vc, self.rb_monitor))
         self.grp_route = QButtonGroup(self)
         self.grp_route.setExclusive(True)
         self.grp_route.addButton(self.rb_vc)
@@ -1967,7 +2300,7 @@ class Studio(QMainWindow):
         self.rb_vc.setChecked(True)
         self.rb_monitor.toggled.connect(lambda on: self._set_function("im") if on else None)
         self.rb_vc.toggled.connect(lambda on: self._set_function("vc") if on else None)
-        h_top.addWidget(make_seg_bar((self.rb_vc, self.rb_monitor)))
+        h_top.addWidget(route_bar)
         hl.addLayout(h_top)
 
         h_idx = QHBoxLayout()
@@ -1984,7 +2317,7 @@ class Studio(QMainWindow):
         btn_idx.setStyleSheet("padding: 5px 10px; font-size: 11px;")
         btn_idx.clicked.connect(self._browse_index)
         self.chk_scope = QCheckBox("展开详细波形")
-        self.chk_scope.setStyleSheet(f"color: {SECOND}; font-size: 11px;")
+        self.chk_scope.setStyleSheet("font-size: 11px;")
         self.chk_scope.toggled.connect(self._on_scope_toggled)
         h_idx.addWidget(idx_lab)
         h_idx.addWidget(self.index_combo, 1)
@@ -1998,8 +2331,8 @@ class Studio(QMainWindow):
         wp = QHBoxLayout(self.wave_panel)
         wp.setContentsMargins(0, 4, 0, 0)
         wp.setSpacing(12)
-        self.wave_out = WaveformWidget(INK)
-        self.wave_in = WaveformWidget(GREEN)
+        self.wave_out = WaveformWidget("INK")
+        self.wave_in = WaveformWidget("GREEN")
         for wt, wd in (("输出波形", self.wave_out), ("输入波形", self.wave_in)):
             wb = QFrame()
             wb.setObjectName("subTile")
@@ -2019,13 +2352,14 @@ class Studio(QMainWindow):
         self.rb_pm = QPushButton("PM")
         self.rb_rmvpe = QPushButton("RMVPE")
         self.rb_fcpe = QPushButton("FCPE")
+        f0_bar = make_seg_bar((self.rb_pm, self.rb_rmvpe, self.rb_fcpe))
         self.grp_f0 = QButtonGroup(self)
         self.grp_f0.setExclusive(True)
         for rb in (self.rb_pm, self.rb_rmvpe, self.rb_fcpe):
             self.grp_f0.addButton(rb)
         self.rb_rmvpe.setChecked(True)
         c1._head_layout.addWidget(QLabel("音高算法"))
-        c1._head_layout.addWidget(make_seg_bar((self.rb_pm, self.rb_rmvpe, self.rb_fcpe)))
+        c1._head_layout.addWidget(f0_bar)
 
         g1 = QGridLayout()
         g1.setHorizontalSpacing(26)
@@ -2039,9 +2373,9 @@ class Studio(QMainWindow):
 
         # 3) 声音修饰与电平 2x3 + IN/OUT 电平条
         c2, l2 = card("声音修饰与电平")
-        self.bar_in = LevelMeterBar(fill_color="#78756E", height=6)
+        self.bar_in = LevelMeterBar(color_key="MET_IN", height=6)
         self.bar_in.setFixedWidth(74)
-        self.bar_out = LevelMeterBar(fill_color=GREEN, height=6)
+        self.bar_out = LevelMeterBar(color_key="GREEN", height=6)
         self.bar_out.setFixedWidth(74)
         for lbl, bar in (("IN", self.bar_in), ("OUT", self.bar_out)):
             ml = QLabel(lbl)
@@ -2190,16 +2524,10 @@ class Studio(QMainWindow):
             self.hero_wave_pill.feed_rms(out_rms, running=True)
             if self.hero_wave_pill.active:
                 self.lbl_hero_ptt.setText("● 正在输出")
-                self.lbl_hero_ptt.setStyleSheet(
-                    f"background: {GREEN_BG}; border: 1px solid #BBF7D0; border-radius: 11px;"
-                    f" padding: 3px 10px; color: {GREEN}; font-size: 11px; font-weight: 600;"
-                )
+                set_widget_prop(self.lbl_hero_ptt, "state", "active")
             else:
                 self.lbl_hero_ptt.setText("○ 可松麦")
-                self.lbl_hero_ptt.setStyleSheet(
-                    f"background: {PAPER}; border: 1px solid {LINE}; border-radius: 11px;"
-                    f" padding: 3px 10px; color: {SECOND}; font-size: 11px; font-weight: 600;"
-                )
+                set_widget_prop(self.lbl_hero_ptt, "state", "idle")
             if self.mini_bar.isVisible():
                 self.mini_bar.update_audio(in_rms, out_rms, True)
         except Exception:
@@ -2255,21 +2583,12 @@ class Studio(QMainWindow):
         self.btn_start.style().polish(self.btn_start)
         if running:
             self.chip_status.setText(status_text or "● 运行中")
-            self.chip_status.setStyleSheet(
-                f"background: {GREEN_BG}; border: 1px solid #BBF7D0; border-radius: 11px;"
-                f" padding: 3px 10px; color: {GREEN}; font-size: 11px; font-weight: 600;"
-            )
+            set_widget_prop(self.chip_status, "state", "active")
         else:
             self.chip_status.setText(status_text or "● 待机")
-            self.chip_status.setStyleSheet(
-                f"background: {PAPER}; border: 1px solid {LINE}; border-radius: 11px;"
-                f" padding: 3px 10px; color: {SECOND}; font-size: 11px; font-weight: 600;"
-            )
+            set_widget_prop(self.chip_status, "state", "standby")
             self.lbl_hero_ptt.setText("○ 待机")
-            self.lbl_hero_ptt.setStyleSheet(
-                f"background: {PAPER}; border: 1px solid {LINE}; border-radius: 11px;"
-                f" padding: 3px 10px; color: {HELPER}; font-size: 11px; font-weight: 600;"
-            )
+            set_widget_prop(self.lbl_hero_ptt, "state", "standby")
             self.hero_wave_pill.clear()
             self.bar_in.clear()
             self.bar_out.clear()
@@ -2331,6 +2650,7 @@ class Studio(QMainWindow):
         self.model_presets = data.get("model_presets") or {}
         self.pinned_models = list(data.get("pinned_models") or [])
         self.model_aliases = dict(data.get("model_aliases") or {})
+        self._apply_theme(data.get("theme", "light"))
         self._rebuild_model_list()
 
         def set_combo(combo, value, editable):
@@ -2382,6 +2702,7 @@ class Studio(QMainWindow):
             "model_presets": self.model_presets,
             "pinned_models": self.pinned_models,
             "model_aliases": self.model_aliases,
+            "theme": self.theme,
         }
         tmp = SETTINGS_PATH + ".tmp"
         try:
@@ -2645,8 +2966,9 @@ def main():
         return
     global _INSTANCE_LOCK
     _INSTANCE_LOCK = lock
-    tick = make_tick_icon(os.path.join(tempfile.gettempdir(), "rvc_qt_tick.png"))
-    app.setStyleSheet(QSS.replace("__TICK__", tick.replace("\\", "/")))
+    tick = make_tick_icon(os.path.join(tempfile.gettempdir(), "rvc_qt_tick_light.png"), T["TICK"])
+    arrow = make_arrow_icon(os.path.join(tempfile.gettempdir(), "rvc_qt_arrow_light.png"), T["SECOND"])
+    app.setStyleSheet(build_qss(T, tick, arrow))
     app.setFont(QFont("Microsoft YaHei UI", 10))
     win = Studio()
     win.show()
