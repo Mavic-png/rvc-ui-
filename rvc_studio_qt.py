@@ -32,7 +32,6 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
-    QDialog,
     QFileDialog,
     QFrame,
     QGraphicsDropShadowEffect,
@@ -78,7 +77,6 @@ os.makedirs(WEIGHTS_DIR, exist_ok=True)
 os.makedirs(LOGS_DIR, exist_ok=True)
 SETTINGS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                              "rvc_studio_qt_settings.json")
-DIAG_DIR = os.path.join(RVC_DIR, "diagnostics")
 BUFFER_KEYS = {"block_time", "crossfade_length", "extra_time"}
 
 APP_LOG = os.path.join(LOGS_DIR, "rvc_studio_app.log")
@@ -1093,6 +1091,22 @@ class EngineLoader(QThread):
             self.failed.emit("%s: %s" % (type(exc).__name__, exc))
 
 
+class HotTaskWorker(QThread):
+    done = Signal(bool, str)
+
+    def __init__(self, fn, label=""):
+        super().__init__()
+        self._fn = fn
+        self._label = label
+
+    def run(self):
+        try:
+            ok = self._fn()
+            self.done.emit(bool(ok) if ok is not None else True, self._label)
+        except Exception as exc:  # noqa: BLE001
+            self.done.emit(False, "%s：%s" % (self._label, exc))
+
+
 class EngineWorker(QThread):
     log = Signal(str)
     ready = Signal()
@@ -1115,255 +1129,12 @@ class EngineWorker(QThread):
             self.failed.emit("%s: %s" % (type(exc).__name__, exc))
 
 
-DIAG_SCRIPT = """【测试语音 A · 正常语速，约 20 秒】
-今天天气不错，我们沿着河边慢慢走。远处有几只白鹭掠过水面，风从树叶间穿过来，带着一点潮湿的草木气味。路边的长椅上坐着一位老人，他正低头把面包撕成小块，喂给脚边的麻雀。
-
-【测试语音 B · 快速说话，约 15 秒】
-我刚才在楼下看见一辆蓝色的自行车，车筐里放着一袋面包和两瓶牛奶，骑车的人戴着灰色帽子，拐弯的时候差点撞到路边的栏杆，幸好他及时捏住了刹车。
-
-【测试语音 C · 大小声交替】
-（轻声）你听，外面的雨好像停了。
-（大声）快看！彩虹从楼后面出来了！
-（轻声）我们等一会儿再走吧。
-（正常）好，那就再坐五分钟。"""
-
-
-class F0Canvas(QWidget):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.values = []
-        self.setMinimumHeight(180)
-
-    def set_values(self, values):
-        self.values = list(values or [])
-        self.update()
-
-    def paintEvent(self, _event):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        w, h = self.width(), self.height()
-        p.fillRect(0, 0, w, h, QColor(T["CARD"]))
-        p.setPen(QPen(QColor(T["LINE"]), 1))
-        for i in range(1, 4):
-            y = h * i / 4
-            p.drawLine(0, int(y), w, int(y))
-        if len(self.values) < 2:
-            p.setPen(QColor(T["HELPER"]))
-            p.drawText(self.rect(), Qt.AlignCenter, "等待 F0 数据…")
-            return
-        lo = min(self.values)
-        hi = max(self.values)
-        if hi - lo < 1.0:
-            hi = lo + 1.0
-        span = hi - lo
-        pen = QPen(QColor(T["GREEN"]), 2)
-        p.setPen(pen)
-        path = QPainterPath()
-        n = len(self.values)
-        for i, v in enumerate(self.values):
-            x = i * (w - 1) / max(1, n - 1)
-            y = h - 6 - (v - lo) / span * (h - 12)
-            if i == 0:
-                path.moveTo(x, y)
-            else:
-                path.lineTo(x, y)
-        p.drawPath(path)
-        p.setPen(QColor(T["SECOND"]))
-        p.drawText(6, 14, "%.0f Hz" % hi)
-        p.drawText(6, h - 6, "%.0f Hz" % lo)
-
-
-class DiagnosticsDialog(QDialog):
-    def __init__(self, parent, engine):
-        super().__init__(parent)
-        self.engine = engine
-        self.setWindowTitle("音质诊断")
-        self.resize(780, 780)
-        lay = QVBoxLayout(self)
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(24)
-        grid.setVerticalSpacing(8)
-        self.labels = {}
-        keys = [
-            ("in_peak", "输入峰值"), ("in_rms", "输入 RMS"),
-            ("in_clip", "输入削波样本"), ("in_clip_rate", "输入削波率"),
-            ("in_silence_ratio", "输入静音比例"),
-            ("out_peak", "输出峰值"), ("out_rms", "输出 RMS"),
-            ("out_clip", "输出削波样本"), ("out_clip_rate", "输出削波率"),
-            ("out_silence_ratio", "输出静音比例"),
-            ("f0_valid_ratio", "F0 有效帧比例"), ("f0_frames", "F0 帧数"),
-            ("blocks", "采集块数"), ("record_seconds", "录音时长"),
-            ("cb_p95_ms", "处理 P95"), ("cb_p99_ms", "处理 P99"),
-            ("overflows", "输入溢出"), ("underflows", "输出欠载"),
-        ]
-        for idx, (key, title) in enumerate(keys):
-            k = QLabel(title)
-            k.setObjectName("fieldLabel")
-            v = QLabel("—")
-            v.setObjectName("cardTitle")
-            grid.addWidget(k, idx // 4, (idx % 4) * 2)
-            grid.addWidget(v, idx // 4, (idx % 4) * 2 + 1)
-            self.labels[key] = v
-        lay.addLayout(grid)
-        lay.addWidget(QLabel("F0 曲线"))
-        self.f0 = F0Canvas(self)
-        lay.addWidget(self.f0, 1)
-
-        lay.addWidget(QLabel("朗读测试文本"))
-        self.script_view = QPlainTextEdit()
-        self.script_view.setReadOnly(True)
-        self.script_view.setPlainText(DIAG_SCRIPT)
-        self.script_view.setMaximumHeight(150)
-        lay.addWidget(self.script_view)
-        hint = QLabel("录制停止后自动保存到：%s" % DIAG_DIR)
-        hint.setObjectName("hint")
-        lay.addWidget(hint)
-
-        row = QHBoxLayout()
-        self.btn_rec = QPushButton("开始录制诊断音频")
-        self.btn_rec.clicked.connect(self._toggle_recording)
-        self.btn_export = QPushButton("导出报告")
-        self.btn_export.clicked.connect(self._export_report)
-        self.btn_copy = QPushButton("复制文本")
-        self.btn_copy.clicked.connect(
-            lambda: QApplication.clipboard().setText(DIAG_SCRIPT))
-        btn_close = QPushButton("关闭")
-        btn_close.clicked.connect(self.close)
-        row.addWidget(self.btn_rec)
-        row.addWidget(self.btn_export)
-        row.addWidget(self.btn_copy)
-        row.addStretch(1)
-        row.addWidget(btn_close)
-        lay.addLayout(row)
-
-        self.timer = QTimer(self)
-        self.timer.setInterval(300)
-        self.timer.timeout.connect(self.refresh)
-        self.timer.start()
-        self.refresh()
-
-    def refresh(self):
-        try:
-            snap = self.engine.diagnostics.snapshot()
-            st = self.engine.status()
-        except Exception:
-            return
-        for key, label in self.labels.items():
-            value = snap.get(key, st.get(key, "—"))
-            if isinstance(value, float):
-                label.setText("%.4f" % value)
-            else:
-                label.setText(str(value))
-        self.labels["cb_p95_ms"].setText("%.1f ms" % st.get("cb_p95_ms", 0.0))
-        self.labels["cb_p99_ms"].setText("%.1f ms" % st.get("cb_p99_ms", 0.0))
-        self.labels["overflows"].setText(str(st.get("overflows", 0)))
-        self.labels["underflows"].setText(str(st.get("underflows", 0)))
-        self.f0.set_values(snap.get("f0_curve") or [])
-        if snap.get("recording"):
-            self.btn_rec.setText("停止录制（%.1f s）" % snap.get("record_seconds", 0.0))
-        else:
-            self.btn_rec.setText("开始录制诊断音频")
-
-    def _report_extra(self):
-        cfg = self.engine.cfg
-        return {
-            "f0method": cfg.f0method,
-            "index_rate": cfg.index_rate,
-            "pitch": cfg.pitch,
-            "formant": cfg.formant,
-            "input_nr": cfg.I_noise_reduce,
-            "output_nr": cfg.O_noise_reduce,
-            "model": os.path.basename(cfg.pth_path),
-            "index": os.path.basename(cfg.index_path) if cfg.index_path else "",
-            "block_time": cfg.block_time,
-            "crossfade_time": cfg.crossfade_time,
-            "extra_time": cfg.extra_time,
-            "threhold": cfg.threhold,
-            "rms_mix_rate": cfg.rms_mix_rate,
-            "input_gain": getattr(self.engine, "input_gain", 1.0),
-            "output_gain": getattr(self.engine, "output_gain", 1.0),
-            "deesser": getattr(self.engine, "deesser_amount", 0.0),
-            "eq_high_db": getattr(self.engine, "eq_high_db", 0.0),
-            "voice_sim": getattr(self.engine, "voice_sim", 0.0),
-            "hostapi": cfg.sg_hostapi,
-            "sr_type": cfg.sr_type,
-        }
-
-    def _toggle_recording(self):
-        running = False
-        try:
-            running = bool(self.engine.status().get("running"))
-        except Exception:
-            pass
-        if not running and not self.engine.diagnostics.snapshot().get("recording"):
-            QMessageBox.information(
-                self, "音质诊断",
-                "请先在主界面点「开始音频转换」，确认输入设备有声音后再开始录制。")
-            return
-        if self.engine.diagnostics.snapshot().get("recording"):
-            self.engine.diagnostics.stop_recording()
-            try:
-                os.makedirs(DIAG_DIR, exist_ok=True)
-            except OSError as exc:
-                QMessageBox.warning(self, "诊断", "无法创建诊断目录：%s" % exc)
-                return
-            cfg = self.engine.cfg
-            stamp = time.strftime("%Y%m%d_%H%M%S")
-            tag = "%s_nr%d%d_idx%03d" % (
-                cfg.f0method,
-                1 if cfg.I_noise_reduce else 0,
-                1 if cfg.O_noise_reduce else 0,
-                int(round(float(cfg.index_rate) * 100)))
-            base = os.path.join(DIAG_DIR, "diag_%s_%s" % (stamp, tag))
-            ok = self.engine.diagnostics.save_recording(base + ".wav")
-            if ok:
-                try:
-                    self.engine.diagnostics.export_report(
-                        base + ".json", self._report_extra())
-                except Exception:
-                    pass
-                QMessageBox.information(
-                    self, "诊断",
-                    "已自动保存：\nWAV  %s\nJSON %s" % (base + ".wav", base + ".json"))
-            else:
-                QMessageBox.warning(
-                    self, "诊断",
-                    "录制期间没有收到音频数据。\n\n"
-                    "请确认：\n"
-                    "1. 已在主界面开始音频转换\n"
-                    "2. 采集块数在增加\n"
-                    "3. 输入设备有声音")
-        else:
-            self.engine.diagnostics.start_recording(60)
-            self.refresh()
-
-    def _export_report(self):
-        path, _ = QFileDialog.getSaveFileName(
-            self, "导出诊断报告", os.path.join(tempfile.gettempdir(), "rvc_diag.json"),
-            "JSON (*.json)")
-        if not path:
-            return
-        try:
-            self.engine.diagnostics.export_report(path, self._report_extra())
-            QMessageBox.information(self, "诊断", "已导出：\n%s" % path)
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "导出失败", str(exc))
-
-    def closeEvent(self, event):
-        self.timer.stop()
-        try:
-            self.engine.diagnostics.stop_recording()
-        except Exception:
-            pass
-        super().closeEvent(event)
-
-
 class Studio(QMainWindow):
     engine_error = Signal(str, bool)
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("RVC Studio v3.0.1")
+        self.setWindowTitle("RVC Studio v3.0.2")
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.resize(1004, 694)
@@ -1372,6 +1143,9 @@ class Studio(QMainWindow):
         self.running = False
         self.engine = None
         self.worker = None
+        self._hot_worker = None
+        self._hot_pending = None
+        self._pending_formant = None
         self.sliders = {}
         self.value_edits = {}
         self.model_presets = {}
@@ -1445,8 +1219,14 @@ class Studio(QMainWindow):
         self.device_timer.setInterval(2500)
         self.device_timer.timeout.connect(self._check_devices)
         self.wave_timer = QTimer(self)
-        self.wave_timer.setInterval(50)
+        self.wave_timer.setInterval(30)
         self.wave_timer.timeout.connect(self._poll_wave)
+        self._formant_timer = QTimer(self)
+        self._formant_timer.setSingleShot(True)
+        self._formant_timer.timeout.connect(self._flush_formant)
+        self._hot_model_timer = QTimer(self)
+        self._hot_model_timer.setSingleShot(True)
+        self._hot_model_timer.timeout.connect(self._run_hot_model_switch)
         self.refresh_devices()
         self._load_settings()
         self._sync_mini_meta()
@@ -1653,7 +1433,7 @@ class Studio(QMainWindow):
         brand.setSpacing(1)
         t = QLabel("RVC Studio")
         t.setObjectName("brandTitle")
-        s = QLabel("Voice Workbench · v3.0.1")
+        s = QLabel("Voice Workbench · v3.0.2")
         s.setObjectName("sectionHint")
         brand.addWidget(t)
         brand.addWidget(s)
@@ -1670,7 +1450,7 @@ class Studio(QMainWindow):
         nav_box = QVBoxLayout()
         nav_box.setSpacing(3)
         self.nav_buttons = []
-        for idx, text in enumerate(("主控台", "音频设备", "性能与诊断")):
+        for idx, text in enumerate(("主控台", "音频设备", "性能与日志")):
             b = QPushButton(text)
             b.setObjectName("navBtn")
             b.setCursor(Qt.PointingHandCursor)
@@ -1744,7 +1524,7 @@ class Studio(QMainWindow):
 
     def _switch_page(self, index):
         self.pages.setCurrentIndex(index)
-        titles = ("主控台", "音频设备与路由", "性能与音质诊断")
+        titles = ("主控台", "音频设备与路由", "性能与日志")
         if hasattr(self, "lbl_page_title") and 0 <= index < len(titles):
             self.lbl_page_title.setText(titles[index])
         for i, btn in enumerate(self.nav_buttons):
@@ -1974,9 +1754,83 @@ class Studio(QMainWindow):
                     best = (score, item)
         return best[1] if best else "（不使用索引）"
 
-    def _on_index_changed(self, idx_text):
+    def _enqueue_hot_task(self, fn, label, status_hint=None):
+        if not self.running or self.engine is None:
+            return
+        if self._hot_worker is not None and self._hot_worker.isRunning():
+            self._hot_pending = (fn, label, status_hint)
+            return
+        if status_hint and hasattr(self, "chip_status"):
+            self.chip_status.setText(status_hint)
+            set_widget_prop(self.chip_status, "state", "standby")
+        w = HotTaskWorker(fn, label)
+        w.done.connect(self._on_hot_task_done)
+        self._hot_worker = w
+        w.start()
+
+    def _on_hot_task_done(self, ok, label):
+        w = self._hot_worker
+        self._hot_worker = None
+        if w is not None:
+            w.wait(1000)
+        if not ok and label:
+            self.append_log("热切换失败：%s" % label)
+        if self._hot_pending is not None:
+            fn, nxt_label, nxt_hint = self._hot_pending
+            self._hot_pending = None
+            self._enqueue_hot_task(fn, nxt_label, nxt_hint)
+            return
+        if self.running and hasattr(self, "chip_status"):
+            self.chip_status.setText("● 运行中")
+            set_widget_prop(self.chip_status, "state", "active")
+
+    def _run_hot_model_switch(self):
+        if not self.running or self.engine is None:
+            return
+        pth = self._abs_pth()
+        idx = self._abs_index()
+        pitch = self.sliders["pitch"].value()
+        formant = self.sliders["formant"].value() / 100.0
+        rate = self.sliders["index_rate"].value() / 100.0
+        eng = self.engine
+        self._enqueue_hot_task(
+            lambda: eng.hot_switch_model(pth, idx, pitch, formant, rate),
+            "切换模型",
+            "● 切换模型中…",
+        )
+
+    def _on_f0_changed(self, method):
+        if not self.running or self.engine is None:
+            return
+        eng = self.engine
+        self._enqueue_hot_task(
+            lambda: eng.set_f0_method(method),
+            "切换音高算法",
+            "● 切换 %s…" % method.upper(),
+        )
+
+    def _flush_formant(self):
+        val = self._pending_formant
+        self._pending_formant = None
+        if val is None or not self.running or self.engine is None:
+            return
+        try:
+            self.engine._apply_slider("formant", val)
+        except Exception:
+            pass
+
+    def _on_index_changed(self, idx_text, from_model_switch=False):
         if hasattr(self, "stat_index"):
             self.stat_index.setText("关闭" if idx_text in ("", "（不使用索引）") else "已启用")
+        if not from_model_switch and self.running and self.engine is not None:
+            idx_path = self._abs_index()
+            rate = self.sliders["index_rate"].value() / 100.0
+            eng = self.engine
+            self._enqueue_hot_task(
+                lambda: eng.hot_switch_index(idx_path, rate),
+                "切换索引",
+                "● 加载索引中…",
+            )
 
     def _on_model_changed(self, name):
         old = getattr(self, "_current_model", "")
@@ -1999,8 +1853,13 @@ class Studio(QMainWindow):
             self.stat_model.setText(name or "—")
         self._sync_model_list_selection(name)
         self._update_pin_button(name)
-        self._on_index_changed(self.index_combo.currentText() if hasattr(self, "index_combo") else "")
+        self._on_index_changed(
+            self.index_combo.currentText() if hasattr(self, "index_combo") else "",
+            from_model_switch=True,
+        )
         self._sync_mini_meta()
+        if switched and self.running and self.engine is not None:
+            self._hot_model_timer.start(240)
 
     def _page_device(self):
         scroll = QScrollArea()
@@ -2071,10 +1930,14 @@ class Studio(QMainWindow):
         self.host_combo.blockSignals(True)
         self.host_combo.clear()
         self.host_combo.addItems([a["name"] for a in apis])
+        wasapi = next((i for i in range(self.host_combo.count())
+                       if "WASAPI" in self.host_combo.itemText(i).upper()), -1)
         mme = next((i for i in range(self.host_combo.count())
                     if self.host_combo.itemText(i).upper() == "MME"), -1)
         if cur:
             self.host_combo.setCurrentText(cur)
+        elif wasapi >= 0:
+            self.host_combo.setCurrentIndex(wasapi)
         elif mme >= 0:
             self.host_combo.setCurrentIndex(mme)
         self.host_combo.blockSignals(False)
@@ -2141,7 +2004,25 @@ class Studio(QMainWindow):
         lay.setContentsMargins(20, 8, 20, 14)
         lay.setSpacing(14)
 
-        c_buf, l_buf = card("缓冲与降噪", "调整缓冲后需重启音频生效")
+        c_buf, l_buf = card("缓冲与降噪")
+        self._lat_presets = []
+        buf_btns = []
+        for label, vals, tip in (
+            ("极速", (10, 4, 100), "0.10s 采样 / 1.00s 上下文（配合 WASAPI 异步流约 ~200ms 延迟，适合开黑）"),
+            ("均衡", (16, 4, 140), "0.16s 采样 / 1.40s 上下文（日常推荐）"),
+            ("高稳", (25, 5, 200), "0.25s 采样 / 2.00s 上下文（极稳抗抖动）"),
+        ):
+            pb = QPushButton(label)
+            pb.setToolTip(tip)
+            pb.clicked.connect(lambda _c=False, v=vals: self._apply_latency_preset(*v))
+            buf_btns.append(pb)
+            self._lat_presets.append((pb, vals))
+        self.grp_lat_preset = QButtonGroup(self)
+        self.grp_lat_preset.setExclusive(False)
+        lat_bar = make_seg_bar(buf_btns)
+        for pb in buf_btns:
+            self.grp_lat_preset.addButton(pb)
+        c_buf._head_layout.addWidget(lat_bar)
         gb = QGridLayout()
         gb.setHorizontalSpacing(22)
         gb.setVerticalSpacing(12)
@@ -2164,12 +2045,7 @@ class Studio(QMainWindow):
         l_buf.addLayout(nr_row)
         lay.addWidget(c_buf)
 
-        c_stat, l_stat = card("实时性能与音质诊断")
-        self.btn_diag = QPushButton("打开音质诊断（双声道录制 / F0）")
-        self.btn_diag.setObjectName("ghost")
-        self.btn_diag.setCursor(Qt.PointingHandCursor)
-        self.btn_diag.clicked.connect(self._open_diagnostics)
-        c_stat._head_layout.addWidget(self.btn_diag)
+        c_stat, l_stat = card("实时性能指标")
 
         mg = QGridLayout()
         mg.setHorizontalSpacing(10)
@@ -2358,6 +2234,9 @@ class Studio(QMainWindow):
         for rb in (self.rb_pm, self.rb_rmvpe, self.rb_fcpe):
             self.grp_f0.addButton(rb)
         self.rb_rmvpe.setChecked(True)
+        self.rb_pm.toggled.connect(lambda on: self._on_f0_changed("pm") if on else None)
+        self.rb_rmvpe.toggled.connect(lambda on: self._on_f0_changed("rmvpe") if on else None)
+        self.rb_fcpe.toggled.connect(lambda on: self._on_f0_changed("fcpe") if on else None)
         c1._head_layout.addWidget(QLabel("音高算法"))
         c1._head_layout.addWidget(f0_bar)
 
@@ -2371,8 +2250,15 @@ class Studio(QMainWindow):
         l1.addLayout(g1)
         lay.addWidget(c1)
 
-        # 3) 声音修饰与电平 2x3 + IN/OUT 电平条
+        # 3) 声音修饰与电平 2x3 + 智能稳声 + IN/OUT 电平条
         c2, l2 = card("声音修饰与电平")
+        self.chk_auto_gain = QCheckBox("智能稳声")
+        self.chk_auto_gain.setChecked(True)
+        self.chk_auto_gain.setStyleSheet("font-size: 11px;")
+        self.chk_auto_gain.setToolTip("自动稳住说话电平 + 抑制八度劈叉与闭嘴残余底噪")
+        self.chk_auto_gain.toggled.connect(self._on_auto_gain_toggled)
+        c2._head_layout.addWidget(self.chk_auto_gain)
+        c2._head_layout.addSpacing(10)
         self.bar_in = LevelMeterBar(color_key="MET_IN", height=6)
         self.bar_in.setFixedWidth(74)
         self.bar_out = LevelMeterBar(color_key="GREEN", height=6)
@@ -2440,6 +2326,36 @@ class Studio(QMainWindow):
         else:
             self.lbl_preset.setText("参数预设：无，调整任意参数后自动保存")
 
+    def _sync_latency_preset(self):
+        if not hasattr(self, "_lat_presets"):
+            return
+        cur = (
+            self.sliders["block_time"].value() if "block_time" in self.sliders else -1,
+            self.sliders["crossfade_length"].value() if "crossfade_length" in self.sliders else -1,
+            self.sliders["extra_time"].value() if "extra_time" in self.sliders else -1,
+        )
+        for pb, vals in self._lat_presets:
+            pb.blockSignals(True)
+            pb.setChecked(cur == vals)
+            pb.blockSignals(False)
+
+    def _apply_latency_preset(self, block_cs, xfade_cs, extra_cs):
+        for key, val in (
+            ("block_time", block_cs),
+            ("crossfade_length", xfade_cs),
+            ("extra_time", extra_cs),
+        ):
+            s = self.sliders.get(key)
+            if s is not None:
+                s.setValue(int(val))
+        self._sync_latency_preset()
+        if self.running:
+            self.lbl_restart.setVisible(True)
+
+    def _on_auto_gain_toggled(self, checked):
+        if self.engine is not None and hasattr(self.engine, "set_auto_gain"):
+            self.engine.set_auto_gain(bool(checked))
+
     def _on_slider(self, key, raw):
         self._remember_preset()
         if key == "voice_sim":
@@ -2457,10 +2373,17 @@ class Studio(QMainWindow):
             )
         if key == "pitch":
             self._sync_mini_meta()
+        if key in BUFFER_KEYS:
+            self._sync_latency_preset()
+            if self.running:
+                self.lbl_restart.setVisible(True)
+            return
         if not self.running:
             return
-        if key in BUFFER_KEYS:
-            self.lbl_restart.setVisible(True)
+        if key == "formant":
+            # 防抖 150ms 下发 formant，避免拖动时连续抓 CUDA Graph 导致卡顿和打满缓存
+            self._pending_formant = raw / 100.0
+            self._formant_timer.start(150)
             return
         scale = {"formant": 100.0, "index_rate": 100.0, "rms_mix_rate": 100.0,
                  "deess": 100.0, "block_time": 100.0, "crossfade_length": 100.0,
@@ -2477,8 +2400,9 @@ class Studio(QMainWindow):
         self.wave_panel.setVisible(on)
         self.wave_out.enabled = on
         self.wave_in.enabled = on
+        # 始终保留轻量 scope 数据源，避免关闭详细波形时误伤主控台/Mini 实时输出波纹
         if self.engine is not None:
-            self.engine.set_scope(on or (hasattr(self, "mini_bar") and self.mini_bar.isVisible()))
+            self.engine.set_scope(True)
         if not on:
             self.wave_out.clear()
             self.wave_in.clear()
@@ -2501,24 +2425,24 @@ class Studio(QMainWindow):
         if self.engine is None or not self.running:
             return
         try:
-            seq = int(getattr(self.engine, "scope_seq", 0))
-            if seq != self._last_scope_seq:
-                self._last_scope_seq = seq
-                out, inp = self.engine.get_scope()
-                if out is not None:
-                    self._out_rms_q = self._slice_rms(out, 6)
-                    if self.wave_out.enabled:
-                        self.wave_out.push(out)
-                if inp is not None:
-                    self._in_rms_q = self._slice_rms(inp, 6)
-                    if self.wave_in.enabled:
-                        self.wave_in.push(inp)
-            in_rms = self._in_rms_q.pop(0) if self._in_rms_q else float(
-                getattr(self.engine.diagnostics, "in_rms_last", 0.0)
+            out_chunk, in_chunk = (
+                self.engine.pop_scope_chunks()
+                if hasattr(self.engine, "pop_scope_chunks")
+                else (None, None)
             )
-            out_rms = self._out_rms_q.pop(0) if self._out_rms_q else float(
-                getattr(self.engine.diagnostics, "out_rms_last", 0.0)
-            )
+            if out_chunk is not None and out_chunk.size:
+                out_rms = float(np.sqrt(np.mean(out_chunk * out_chunk) + 1e-12))
+                if self.wave_out.enabled:
+                    self.wave_out.push(out_chunk)
+            else:
+                out_rms = float(getattr(self.engine, "out_rms_last", 0.0))
+            if in_chunk is not None and in_chunk.size:
+                ig = float(getattr(self.engine, "input_gain", 1.0) or 1.0)
+                in_rms = float(np.sqrt(np.mean(in_chunk * in_chunk) + 1e-12)) * ig
+                if self.wave_in.enabled:
+                    self.wave_in.push(in_chunk)
+            else:
+                in_rms = float(getattr(self.engine, "in_rms_last", 0.0))
             self.bar_in.set_rms(in_rms)
             self.bar_out.set_rms(out_rms)
             self.hero_wave_pill.feed_rms(out_rms, running=True)
@@ -2678,12 +2602,15 @@ class Studio(QMainWindow):
         self.chk_in_nr.setChecked(bool(data.get("input_nr", False)))
         self.chk_out_nr.setChecked(bool(data.get("output_nr", False)))
         self.chk_wasapi.setChecked(bool(data.get("wasapi_exclusive", False)))
+        if hasattr(self, "chk_auto_gain"):
+            self.chk_auto_gain.setChecked(bool(data.get("auto_gain", True)))
         for key, value in (data.get("sliders") or {}).items():
             if key in self.sliders:
                 try:
                     self.sliders[key].setValue(int(value))
                 except Exception:
                     pass
+        self._sync_latency_preset()
 
     def _save_settings(self):
         data = {
@@ -2698,6 +2625,7 @@ class Studio(QMainWindow):
             "input_nr": self.chk_in_nr.isChecked(),
             "output_nr": self.chk_out_nr.isChecked(),
             "wasapi_exclusive": self.chk_wasapi.isChecked(),
+            "auto_gain": self.chk_auto_gain.isChecked() if hasattr(self, "chk_auto_gain") else True,
             "sliders": {k: s.value() for k, s in self.sliders.items()},
             "model_presets": self.model_presets,
             "pinned_models": self.pinned_models,
@@ -2772,6 +2700,8 @@ class Studio(QMainWindow):
         eng.set_function("im" if self.rb_monitor.isChecked() else "vc")
         eng.set_eq_high(self.sliders["eq_high"].value())
         eng.set_voice_sim(self.sliders["voice_sim"].value() / 100.0)
+        if hasattr(eng, "set_auto_gain") and hasattr(self, "chk_auto_gain"):
+            eng.set_auto_gain(self.chk_auto_gain.isChecked())
         eng.set_gain(self.sliders["input_gain"].value() / 100.0,
                      self.sliders["output_gain"].value() / 100.0)
         self.lbl_restart.setVisible(False)
@@ -2802,13 +2732,6 @@ class Studio(QMainWindow):
         self.wave_timer.start()
         self._poll_status()
 
-    def _open_diagnostics(self):
-        if self.engine is None:
-            QMessageBox.information(self, "音质诊断", "音频引擎还在加载，请稍候。")
-            return
-        dlg = DiagnosticsDialog(self, self.engine)
-        dlg.exec()
-
     def _on_failed(self, message):
         self.running = False
         self._apply_run_ui(False, "● 启动失败")
@@ -2824,6 +2747,10 @@ class Studio(QMainWindow):
         self.status_timer.stop()
         self.device_timer.stop()
         self.wave_timer.stop()
+        self._formant_timer.stop()
+        self._hot_model_timer.stop()
+        self._hot_pending = None
+        self._pending_formant = None
         self.wave_out.clear()
         self.wave_in.clear()
         self.running = False
@@ -2892,7 +2819,10 @@ class Studio(QMainWindow):
             self.stat_sr.setText("%d Hz" % st["sr"])
             self.stat_delay.setText("%d ms" % st["delay_ms"])
             self.stat_infer.setText("%d ms" % st["infer_ms"])
-            self.stat_cb_avg.setText("%.1f ms" % st.get("cb_avg_ms", 0.0))
+            cb_avg = float(st.get("cb_avg_ms", 0.0))
+            blk_ms = max(1.0, float(st.get("block_ms", 250) or 250))
+            load_pct = int(round(cb_avg / blk_ms * 100.0))
+            self.stat_cb_avg.setText("%.1f ms (%d%%)" % (cb_avg, load_pct))
             self.stat_cb_p95.setText("%.1f ms" % st.get("cb_p95_ms", 0.0))
             self.stat_cb_p99.setText("%.1f ms" % st.get("cb_p99_ms", 0.0))
             ov = int(st.get("overflows", 0))
@@ -2913,6 +2843,11 @@ class Studio(QMainWindow):
         if self.worker is not None:
             try:
                 self.worker.wait(5000)
+            except Exception:
+                pass
+        if getattr(self, "_hot_worker", None) is not None:
+            try:
+                self._hot_worker.wait(3000)
             except Exception:
                 pass
         super().closeEvent(event)

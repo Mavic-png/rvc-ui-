@@ -7,6 +7,7 @@
 """
 import json
 import logging
+import math
 import os
 from collections import deque
 import re
@@ -15,7 +16,6 @@ import threading
 import time
 import traceback
 
-import librosa
 import numpy as np
 import sounddevice as sd
 import torch
@@ -23,7 +23,6 @@ import torch.nn.functional as F
 import torchaudio.transforms as tat
 from scipy.signal import butter, lfilter, sosfilt
 
-from audio_diagnostics import AudioDiagnostics
 from configs.config import Config
 from infer import rtrvc as rvc_for_realtime
 from tools.cuda_graph import cuda_graph_enabled, run_cuda_graph
@@ -53,132 +52,148 @@ class EngineConfig:
 
 
 class DeEsser:
-    def __init__(self, sr):
-        from scipy.signal import butter
+    """频段自适应齿音抑制（5.5–9.5 kHz 动态削峰，保留 10 kHz+ 空气感且零相位涂抹）。"""
 
-        self.sr = sr
+    def __init__(self, sr):
+        self.sr = int(sr)
         self.amount = 0.0
-        self.lp = butter(2, 6000, btype="lowpass", fs=sr, output="sos")
-        self.hp = butter(2, 6000, btype="highpass", fs=sr, output="sos")
-        self.zi = {}
-        self.env_zi = np.zeros(1, dtype=np.float64)
+        nyq = max(1000.0, self.sr * 0.5)
+        lo = min(5500.0, nyq * 0.55)
+        hi = min(9500.0, nyq * 0.88)
+        self.bp = butter(2, [lo, hi], btype="bandpass", fs=self.sr, output="sos")
+        self.zi_bp = np.zeros((self.bp.shape[0], 2), dtype=np.float64)
+        self.sib_env_zi = np.zeros(1, dtype=np.float64)
+        self.full_env_zi = np.zeros(1, dtype=np.float64)
         self.gain_zi = np.zeros(1, dtype=np.float64)
-        self.alpha = 1.0 - np.exp(-1.0 / (0.005 * sr))
-        self.alpha_g = 1.0 - np.exp(-1.0 / (0.08 * sr))
+        self.alpha_fast = 1.0 - math.exp(-1.0 / (0.003 * self.sr))
+        self.alpha_broad = 1.0 - math.exp(-1.0 / (0.025 * self.sr))
+        self.alpha_g = 1.0 - math.exp(-1.0 / (0.045 * self.sr))
         self.gain_zi[0] = 1.0 - self.alpha_g
 
     def _reset(self):
-        self.zi = {}
-        self.env_zi[:] = 0.0
-        self.gain_zi[:] = 1.0 - self.alpha_g
+        self.zi_bp[:] = 0.0
+        self.sib_env_zi[:] = 0.0
+        self.full_env_zi[:] = 0.0
+        self.gain_zi[0] = 1.0 - self.alpha_g
 
     def set_amount(self, a):
-        self.amount = float(a)
+        self.amount = max(0.0, min(1.0, float(a)))
         if self.amount <= 0.001:
             self._reset()
 
     def process(self, x):
-        if self.amount <= 0.001:
+        if self.amount <= 0.001 or x.size == 0:
             return x
-        from scipy.signal import lfilter, sosfilt
-
-        x = np.asarray(x, dtype=np.float32)
-        zi = self.zi  # 取一次引用：GUI 线程 set_amount/_reset 时不会拿到半空的 dict
-        for k in ("lp1", "lp2", "hp1", "hp2"):
-            if k not in zi:
-                sos = self.lp if k.startswith("lp") else self.hp
-                zi[k] = np.zeros((sos.shape[0], 2), dtype=np.float64)
-        low, zi["lp1"] = sosfilt(self.lp, x, zi=zi["lp1"])
-        low, zi["lp2"] = sosfilt(self.lp, low, zi=zi["lp2"])
-        high, zi["hp1"] = sosfilt(self.hp, x, zi=zi["hp1"])
-        high, zi["hp2"] = sosfilt(self.hp, high, zi=zi["hp2"])
-        env, self.env_zi = lfilter(
-            [self.alpha],
-            [1.0, -(1.0 - self.alpha)],
-            np.abs(high).astype(np.float64),
-            zi=self.env_zi,
+        x64 = np.asarray(x, dtype=np.float64)
+        sib, self.zi_bp = sosfilt(self.bp, x64, zi=self.zi_bp)
+        sib_env, self.sib_env_zi = lfilter(
+            [self.alpha_fast], [1.0, -(1.0 - self.alpha_fast)],
+            np.abs(sib), zi=self.sib_env_zi,
         )
-        over = np.maximum(env - 0.02, 0.0)
-        red = 10.0 * self.amount * over / (env + 1e-6)
-        gain = np.power(10.0, -red / 20.0)
+        full_env, self.full_env_zi = lfilter(
+            [self.alpha_broad], [1.0, -(1.0 - self.alpha_broad)],
+            np.abs(x64), zi=self.full_env_zi,
+        )
+        # 自适应相对阈值：小声说话或大声唱歌均准确触发齿音，不靠死阈值盲压
+        thr = np.maximum(0.006, 0.20 * full_env)
+        excess = np.maximum(sib_env - thr, 0.0) / (sib_env + 1e-6)
+        red_db = 12.0 * self.amount * excess
+        gain = np.power(10.0, -red_db / 20.0)
         gain, self.gain_zi = lfilter(
-            [self.alpha_g],
-            [1.0, -(1.0 - self.alpha_g)],
-            gain,
-            zi=self.gain_zi,
+            [self.alpha_g], [1.0, -(1.0 - self.alpha_g)],
+            gain, zi=self.gain_zi,
         )
-        y = low + high * gain
+        y = x64 - sib * (1.0 - gain)
         return np.clip(y, -1.0, 1.0).astype(np.float32)
 
 
-class _WsolaShifter:
-    """流式 WSOLA 变调（音高与共振峰一起移动，时长不变）。"""
+class _AudioRingBuffer:
+    """线程安全单声道 float32 环形缓冲（O(1) 切片读写，专供 10ms 声卡回调与推理线程解耦）。"""
 
-    def __init__(self, sr, semitones, frame=2048, hop=512, search=128):
-        self.sr = sr
-        self.frame = frame
-        self.hop = hop
-        self.search = search
-        self.win = np.hanning(frame)
-        self.set_semitones(semitones)
+    def __init__(self, capacity):
+        self.cap = max(256, int(capacity))
+        self._buf = np.zeros(self.cap, dtype=np.float32)
+        self._r = 0
+        self._w = 0
+        self._len = 0
+        self._lock = threading.Lock()
 
-    def set_semitones(self, semitones):
-        self.r = 2.0 ** (float(semitones) / 12.0)
-        self.inbuf = np.zeros(0, dtype=np.float32)
-        self.pos = 0.0
-        self.stretch = np.zeros(0, dtype=np.float32)
-        self.wbuf = np.zeros(0, dtype=np.float32)
-        self.ow = 0
-        self.prev_tail = None
-        self.res_pos = 0.0
+    @property
+    def available(self):
+        with self._lock:
+            return self._len
 
-    def _ensure(self, n):
-        if len(self.stretch) < n:
-            pad = n - len(self.stretch)
-            self.stretch = np.concatenate([self.stretch, np.zeros(pad, dtype=np.float32)])
-            self.wbuf = np.concatenate([self.wbuf, np.zeros(pad, dtype=np.float32)])
+    def clear(self):
+        with self._lock:
+            self._r = 0
+            self._w = 0
+            self._len = 0
 
-    def _produce(self):
-        while True:
-            base = int(round(self.pos))
-            if base + self.frame + self.search > len(self.inbuf):
-                return
-            best = 0
-            if self.prev_tail is not None:
-                best_score = -1e30
-                for k in range(-self.search, self.search + 1):
-                    seg = self.inbuf[base + k: base + k + self.search]
-                    if len(seg) < self.search:
-                        continue
-                    score = float(np.dot(seg, self.prev_tail))
-                    if score > best_score:
-                        best_score = score
-                        best = k
-            seg = self.inbuf[base + best: base + best + self.frame]
-            if len(seg) < self.frame:
-                return
-            self._ensure(self.ow + self.frame)
-            self.stretch[self.ow:self.ow + self.frame] += seg * self.win
-            self.wbuf[self.ow:self.ow + self.frame] += self.win
-            self.prev_tail = self.stretch[self.ow + self.frame - self.search:
-                                          self.ow + self.frame].copy()
-            self.ow += self.hop
-            self.pos += self.hop / self.r
+    def write(self, data):
+        arr = np.asarray(data, dtype=np.float32).reshape(-1)
+        n = arr.shape[0]
+        if n == 0:
+            return 0
+        with self._lock:
+            dropped = 0
+            if n >= self.cap:
+                arr = arr[-self.cap :]
+                n = self.cap
+                dropped = self._len
+                self._r = 0
+                self._w = 0
+                self._len = 0
+            elif self._len + n > self.cap:
+                overflow = (self._len + n) - self.cap
+                self._r = (self._r + overflow) % self.cap
+                self._len -= overflow
+                dropped = overflow
+            first = min(n, self.cap - self._w)
+            self._buf[self._w : self._w + first] = arr[:first]
+            rem = n - first
+            if rem > 0:
+                self._buf[:rem] = arr[first:]
+            self._w = (self._w + n) % self.cap
+            self._len += n
+            return dropped
 
-    def process(self, x):
-        x = np.asarray(x, dtype=np.float32)
-        L = len(x)
-        self.inbuf = np.concatenate([self.inbuf, x])
-        self._produce()
-        need = int(np.ceil(self.res_pos + L * self.r)) + 2
-        self._ensure(need)
-        src = self.stretch[:need]
-        w = self.wbuf[:need]
-        src = np.divide(src, w, out=np.zeros_like(src), where=w > 1e-6)
-        idx = self.res_pos + np.arange(L) * self.r
-        out = np.interp(idx, np.arange(len(src)), src)
-        self.res_pos += L * self.r
-        return out.astype(np.float32)
+    def read_exact(self, n):
+        with self._lock:
+            if self._len < n:
+                return None
+            out = np.empty(n, dtype=np.float32)
+            first = min(n, self.cap - self._r)
+            out[:first] = self._buf[self._r : self._r + first]
+            rem = n - first
+            if rem > 0:
+                out[first:] = self._buf[:rem]
+            self._r = (self._r + n) % self.cap
+            self._len -= n
+            return out
+
+    def read_into_or_zero(self, n):
+        with self._lock:
+            got = min(n, self._len)
+            out = np.zeros(n, dtype=np.float32)
+            if got > 0:
+                first = min(got, self.cap - self._r)
+                out[:first] = self._buf[self._r : self._r + first]
+                rem = got - first
+                if rem > 0:
+                    out[first:got] = self._buf[:rem]
+                self._r = (self._r + got) % self.cap
+                self._len -= got
+            return out, got
+
+    def trim_to(self, max_len):
+        with self._lock:
+            if self._len <= max_len:
+                return 0
+            drop = self._len - max_len
+            self._r = (self._r + drop) % self.cap
+            self._len -= drop
+            return drop
+
 
 class VoiceEngine:
     """实时变声引擎。"""
@@ -213,6 +228,12 @@ class VoiceEngine:
         self._in_hp_state = None
         self._gate_gain = 1.0
         self._gate_hold = 0
+        self.auto_gain = True
+        self.f0_smooth = True
+        self._agc_gain = 1.0
+        self._out_gate_gain = 1.0
+        self._out_gate_hold = 0
+        self._silent_samples = 0
         self.voice_sim = 0.0
         self._sim_state = None
         self._lim_env = 1.0
@@ -221,12 +242,21 @@ class VoiceEngine:
         self._eq_coeffs = None
         self._eq_zi = None
         self._eq_sr = 0
-        self.pre_shift = 0.0
-        self._pre_shifters = None
-        self._pre_shift_sr = 0
         # ---- 线程/故障状态 ----
         self._cb_lock = threading.Lock()
         self._eq_lock = threading.Lock()
+        self._hot_lock = threading.Lock()
+        self._scope_lock = threading.Lock()
+        self._scope_in_q = deque(maxlen=12)
+        self._scope_out_q = deque(maxlen=12)
+        self._in_event = threading.Event()
+        self._worker_thread = None
+        self._in_ring = None
+        self._out_ring = None
+        self._io_frame = 480
+        self._out_cushion = 1920
+        self._out_last_sample = 0.0
+        self._underrun_active = False
         self._faulted = False
         self.cuda_faulted = False
         self.last_error = None
@@ -237,8 +267,8 @@ class VoiceEngine:
         self._lat_cb = deque(maxlen=600)
         self._lat_infer = deque(maxlen=600)
         self._lat_period = deque(maxlen=600)
-        self.diagnostics = AudioDiagnostics()
-        self._diag_pitchf = None
+        self.in_rms_last = 0.0
+        self.out_rms_last = 0.0
         self._last_cb_at = 0.0
         self.stat_overflows = 0
         self.stat_underflows = 0
@@ -402,21 +432,25 @@ class VoiceEngine:
         delay = 0.0
         if self._running and self.stream is not None:
             try:
+                sr = max(1, int(getattr(self.cfg, "samplerate", 48000) or 48000))
                 xfade = float(getattr(self.cfg, "crossfade_time", 0.0) or 0.0)
+                sola_s = min(xfade, 0.04)
+                cushion_s = float(getattr(self, "_out_cushion", 0)) / sr
                 delay = (
                     float(self.stream.latency[-1])
                     + float(getattr(self.cfg, "block_time", 0.0) or 0.0)
-                    + xfade
-                    + 0.01
+                    + cushion_s
+                    + sola_s
                 )
                 if getattr(self.cfg, "I_noise_reduce", False):
-                    delay += min(xfade, 0.04)
+                    delay += sola_s
             except Exception:
                 delay = 0.0
         return {
             "running": bool(self._running),
             "sr": int(getattr(self.cfg, "samplerate", 0) or 0),
             "delay_ms": int(round(delay * 1000)),
+            "block_ms": int(round(float(getattr(self.cfg, "block_time", 0.25) or 0.25) * 1000)),
             "infer_ms": int(getattr(self, "stat_infer", 0) or 0),
             "faulted": bool(self._faulted),
             "cuda_faulted": bool(self.cuda_faulted),
@@ -426,6 +460,17 @@ class VoiceEngine:
 
     def get_scope(self):
         return getattr(self, "scope_out", None), getattr(self, "scope_in", None)
+
+    def pop_scope_chunks(self):
+        """取出自上次轮询以来声卡回调实时吐出的 10ms 音频块（用于真 20ms 级波形与电平刷新）。"""
+        with self._scope_lock:
+            out_list = list(self._scope_out_q)
+            in_list = list(self._scope_in_q)
+            self._scope_out_q.clear()
+            self._scope_in_q.clear()
+        out_arr = np.concatenate(out_list) if out_list else None
+        in_arr = np.concatenate(in_list) if in_list else None
+        return out_arr, in_arr
 
     def set_function(self, fn):
         self.function = fn if fn in ("vc", "im") else "vc"
@@ -462,29 +507,26 @@ class VoiceEngine:
         self.voice_sim = max(0.0, min(1.0, v))
 
     def _apply_voice_sim(self, x):
-        import numpy as np
-        from scipy.signal import lfilter, butter
         mix = float(getattr(self, "voice_sim", 0.0) or 0.0)
         if mix <= 0.001:
             return x
         sr = int(getattr(self.cfg, "samplerate", 0) or 0)
         if sr <= 0:
             return x
-        cutoff = 16000.0 - 8000.0 * mix
-        cutoff = min(cutoff, sr / 2.0 - 200.0)
+        cutoff = min(16000.0 - 8000.0 * mix, sr / 2.0 - 200.0)
         shelf = -2.0 * mix
-        key = (sr, round(cutoff, 1), round(shelf, 2))
+        nch = x.shape[1] if x.ndim > 1 else 1
+        key = (sr, nch, round(cutoff, 1), round(shelf, 2))
         if getattr(self, "_sim_state", None) is None or self._sim_state[0] != key:
-            nch = x.shape[1] if x.ndim > 1 else 1
             lp_b, lp_a = butter(2, cutoff / (sr / 2.0), btype="low")
             sh_b, sh_a = self._design_high_shelf(sr, shelf)
             self._sim_state = (key, lp_b, lp_a, sh_b, sh_a,
                                np.zeros((nch, 2)), np.zeros((nch, 2)))
-        key_, lp_b, lp_a, sh_b, sh_a, zlp, zsh = self._sim_state
+        _, lp_b, lp_a, sh_b, sh_a, zlp, zsh = self._sim_state
         if x.ndim == 1:
             y, z = lfilter(lp_b, lp_a, x, zi=zlp[0]); zlp[0] = z
             y, z = lfilter(sh_b, sh_a, y, zi=zsh[0]); zsh[0] = z
-            return y
+            return y.astype(np.float32, copy=False)
         out = np.empty_like(x)
         for ch in range(x.shape[1]):
             y, z = lfilter(lp_b, lp_a, x[:, ch], zi=zlp[ch]); zlp[ch] = z
@@ -494,20 +536,19 @@ class VoiceEngine:
 
     def _apply_dc_block(self, x):
         """20Hz 一阶高通，去掉直流和低频轰鸣。"""
-        import numpy as np
-        from scipy.signal import lfilter
         sr = int(getattr(self.cfg, "samplerate", 0) or 0)
         if sr <= 0:
             return x
-        if getattr(self, "_hp_state", None) is None or self._hp_state[0] != sr:
-            a = float(np.exp(-2.0 * np.pi * 20.0 / sr))
-            nch = x.shape[1] if x.ndim > 1 else 1
-            self._hp_state = (sr, [a, -a], [1.0, -a], np.zeros((nch, 1)))
-        sr_, b, aa, zi = self._hp_state
+        nch = x.shape[1] if x.ndim > 1 else 1
+        key = (sr, nch)
+        if getattr(self, "_hp_state", None) is None or self._hp_state[0] != key:
+            a = float(math.exp(-2.0 * math.pi * 20.0 / sr))
+            self._hp_state = (key, [a, -a], [1.0, -a], np.zeros((nch, 1)))
+        _, b, aa, zi = self._hp_state
         if x.ndim == 1:
             y, z = lfilter(b, aa, x, zi=zi[0])
             zi[0] = z
-            return y
+            return y.astype(np.float32, copy=False)
         out = np.empty_like(x)
         for ch in range(x.shape[1]):
             y, z = lfilter(b, aa, x[:, ch], zi=zi[ch])
@@ -586,34 +627,77 @@ class VoiceEngine:
         y[over] = np.sign(x[over]) * (thr + head * np.tanh((ax[over] - thr) / head))
         return y
 
-    def set_pre_shift(self, semitones):
-        """前置变调：先把人声整体变高（含共振峰），再送进 RVC。"""
-        try:
-            st = float(semitones)
-        except Exception:
-            st = 0.0
-        self.pre_shift = max(-12.0, min(12.0, st))
-        self._pre_shifters = None
-        self._pre_shift_sr = 0
+    def set_auto_gain(self, enabled):
+        """智能稳声开关：同时控制轻度输入自动稳声（AGC）与 F0 抗八度劈叉保护。"""
+        self.auto_gain = bool(enabled)
+        self.f0_smooth = bool(enabled)
+        if not self.auto_gain:
+            self._agc_gain = 1.0
 
-    def _apply_pre_shift(self, indata):
-        st = float(getattr(self, "pre_shift", 0.0) or 0.0)
-        if abs(st) < 0.05:
+    def _apply_input_agc(self, indata):
+        """轻度输入稳声：仅在有效人声段缓慢校准至 -18 dBFS，不抬静音底噪、防削波。"""
+        if not getattr(self, "auto_gain", True) or indata.size == 0:
             return indata
-        sr = int(getattr(self.cfg, "samplerate", 0) or 0)
-        if sr <= 0:
+        rms = float(np.sqrt(np.mean(indata * indata) + 1e-12))
+        prev_g = float(getattr(self, "_agc_gain", 1.0))
+        if rms > 0.0045:  # 约 -47 dBFS 以上才视为有效人声
+            target_rms = 0.125  # -18 dBFS：HuBERT 与 RMVPE 最稳区间
+            want_g = max(0.55, min(3.0, target_rms / rms))
+            alpha = 0.35 if want_g < prev_g else 0.16
+            new_g = prev_g + (want_g - prev_g) * alpha
+        else:
+            new_g = prev_g
+        self._agc_gain = new_g
+        if abs(new_g - 1.0) < 0.01 and abs(prev_g - 1.0) < 0.01:
             return indata
-        if self._pre_shifters is None or self._pre_shift_sr != sr:
-            self._pre_shifters = _WsolaShifter(sr, st)
-            self._pre_shift_sr = sr
-        try:
-            return self._pre_shifters.process(indata)
-        except Exception:
-            return indata
+        ramp = np.linspace(prev_g, new_g, indata.shape[0], dtype=np.float32)
+        y = indata * ramp
+        # 轻度软顶保护（-2.5 dBFS 起压），避免大喊削波
+        peak = float(np.max(np.abs(y)))
+        if peak > 0.75:
+            thr, head = 0.75, 0.20
+            ay = np.abs(y)
+            over = ay > thr
+            y[over] = np.sign(y[over]) * (thr + head * np.tanh((ay[over] - thr) / head))
+        return y
+
+    @staticmethod
+    def _clean_f0_pitchf(f0):
+        """抑制 1–2 帧孤立八度劈叉 / 电音毛刺，保留正常语调滑音与颤音。"""
+        n = f0.shape[0]
+        if n < 5:
+            return f0
+        out = f0.astype(np.float32, copy=True)
+        valid = out > 20.0
+        if int(np.count_nonzero(valid)) < 5:
+            return out
+        semi = np.where(valid, 12.0 * np.log2(np.maximum(out, 1.0)), 0.0)
+        # 1) 单帧孤立突变（前后上下文一致在 3.5 st 内，中心帧偏离 >= 5.5 st）
+        for i in range(2, n - 2):
+            if not (valid[i - 1] and valid[i] and valid[i + 1]):
+                continue
+            left = 0.5 * (semi[i - 2] + semi[i - 1]) if valid[i - 2] else semi[i - 1]
+            right = 0.5 * (semi[i + 1] + semi[i + 2]) if valid[i + 2] else semi[i + 1]
+            if abs(left - right) <= 3.5:
+                ref = 0.5 * (left + right)
+                if abs(semi[i] - ref) >= 5.5:
+                    semi[i] = ref
+                    out[i] = float(2.0 ** (ref / 12.0))
+        # 2) 双帧连续八度毛刺
+        for i in range(1, n - 3):
+            if not (valid[i - 1] and valid[i] and valid[i + 1] and valid[i + 2]):
+                continue
+            if abs(semi[i - 1] - semi[i + 2]) <= 3.5:
+                ref = 0.5 * (semi[i - 1] + semi[i + 2])
+                if abs(semi[i] - ref) >= 6.0 and abs(semi[i + 1] - ref) >= 6.0:
+                    s1 = semi[i - 1] + (semi[i + 2] - semi[i - 1]) / 3.0
+                    s2 = semi[i - 1] + 2.0 * (semi[i + 2] - semi[i - 1]) / 3.0
+                    semi[i], semi[i + 1] = s1, s2
+                    out[i] = float(2.0 ** (s1 / 12.0))
+                    out[i + 1] = float(2.0 ** (s2 / 12.0))
+        return out
 
     def _design_high_shelf(self, sr, gain_db, f0=4500.0, q=0.707):
-        from scipy.signal import lfilter  # noqa: F401
-        import math
         amp = 10.0 ** (-abs(gain_db) / 40.0)
         w0 = 2.0 * math.pi * f0 / float(sr)
         cos_w0 = math.cos(w0)
@@ -637,24 +721,27 @@ class VoiceEngine:
         db = float(getattr(self, "eq_high_db", 0.0) or 0.0)
         if db <= 0.01:
             return outdata
-        import numpy as np
-        from scipy.signal import lfilter
         sr = int(getattr(self.cfg, "samplerate", 0) or 0)
         if sr <= 0:
             return outdata
-        if self._eq_coeffs is None or self._eq_sr != sr or self._eq_zi is None:
+        channels = outdata.shape[1] if outdata.ndim > 1 else 1
+        if (
+            self._eq_coeffs is None
+            or self._eq_sr != sr
+            or self._eq_zi is None
+            or len(self._eq_zi) != channels
+        ):
             self._eq_coeffs = self._design_high_shelf(sr, db)
             self._eq_sr = sr
-            channels = outdata.shape[1] if outdata.ndim > 1 else 1
             self._eq_zi = [np.zeros(2) for _ in range(channels)]
         b, a = self._eq_coeffs
         if outdata.ndim == 1:
             outdata, z = lfilter(b, a, outdata, zi=self._eq_zi[0])
             self._eq_zi[0] = z
-        else:
-            for ch in range(outdata.shape[1]):
-                outdata[:, ch], z = lfilter(b, a, outdata[:, ch], zi=self._eq_zi[ch])
-                self._eq_zi[ch] = z
+            return outdata.astype(np.float32, copy=False)
+        for ch in range(outdata.shape[1]):
+            outdata[:, ch], z = lfilter(b, a, outdata[:, ch], zi=self._eq_zi[ch])
+            self._eq_zi[ch] = z
         return outdata
 
 
@@ -735,10 +822,11 @@ class VoiceEngine:
         if pattern.findall(values["index_path"]):
             self._log("index文件路径不可包含中文")
             return False
-        self.set_devices(values["sg_input_device"], values["sg_output_device"])
-        # self.device_latency = values["device_latency"]
         self.cfg.sg_hostapi = values["sg_hostapi"]
         self.cfg.sg_wasapi_exclusive = values["sg_wasapi_exclusive"]
+        self.update_devices(hostapi_name=self.cfg.sg_hostapi)
+        self.set_devices(values["sg_input_device"], values["sg_output_device"])
+        # self.device_latency = values["device_latency"]
         self.cfg.sg_input_device = values["sg_input_device"]
         self.cfg.sg_output_device = values["sg_output_device"]
         self.cfg.pth_path = values["pth_path"]
@@ -770,22 +858,157 @@ class VoiceEngine:
             self.cfg.threhold = v
         elif key == "pitch":
             self.cfg.pitch = v
-            if hasattr(self, "rvc"):
+            if getattr(self, "rvc", None) is not None:
                 self.rvc.change_key(v)
         elif key == "formant":
             self.cfg.formant = v
-            if hasattr(self, "rvc"):
+            if getattr(self, "rvc", None) is not None:
                 self.rvc.change_formant(v)
         elif key == "index_rate":
             self.cfg.index_rate = v
-            if hasattr(self, "rvc"):
-                self.rvc.change_index_rate(v)
+            rvc = getattr(self, "rvc", None)
+            if rvc is not None:
+                idx_p = getattr(rvc, "index_path", "") or ""
+                if float(v) > 0 and (not idx_p or not os.path.isfile(idx_p)):
+                    rvc.index_rate = 0.0
+                else:
+                    rvc.change_index_rate(v)
         elif key == "rms_mix_rate":
             self.cfg.rms_mix_rate = v
         elif key == "deess":
             self.deesser_amount = v
-            if hasattr(self, "deesser"):
+            if getattr(self, "deesser", None) is not None:
                 self.deesser.set_amount(v)
+
+    def _wrap_rvc_f0(self, rvc_obj):
+        """包装上游 RVC.get_f0：开启智能稳声时抑制孤立 1–2 帧八度劈叉。"""
+        try:
+            _orig_get_f0 = rvc_obj.get_f0
+
+            def _wrapped_get_f0(*args, **kwargs):
+                pitch, pitchf = _orig_get_f0(*args, **kwargs)
+                if getattr(self, "f0_smooth", True):
+                    try:
+                        f0_np = pitchf.detach().cpu().numpy()
+                        if f0_np.size >= 5:
+                            cleaned = self._clean_f0_pitchf(f0_np)
+                            if not np.array_equal(cleaned, f0_np):
+                                pitch, pitchf = rvc_obj.get_f0_post(cleaned)
+                    except Exception:
+                        pass
+                return pitch, pitchf
+
+            rvc_obj.get_f0 = _wrapped_get_f0
+        except Exception:
+            pass
+
+    def set_f0_method(self, method):
+        """运行中无缝热切 F0 算法（pm / rmvpe / fcpe），首次使用在回调外预加载权重。"""
+        if method not in ("pm", "rmvpe", "fcpe"):
+            return
+        with self._hot_lock:
+            rvc = getattr(self, "rvc", None)
+            if rvc is not None:
+                if method == "rmvpe" and not hasattr(rvc, "model_rmvpe"):
+                    from infer.rmvpe import RMVPE
+
+                    m = RMVPE("assets/rmvpe/rmvpe.pt", is_half=rvc.is_half, device=rvc.device)
+                    with self._cb_lock:
+                        if self.rvc is rvc:
+                            rvc.model_rmvpe = m
+                elif method == "fcpe" and not hasattr(rvc, "model_fcpe"):
+                    from infer.fcpe import FCPEInfer
+
+                    m = FCPEInfer(rvc.device)
+                    with self._cb_lock:
+                        if self.rvc is rvc:
+                            rvc.model_fcpe = m
+            with self._cb_lock:
+                self.cfg.f0method = method
+        self._log("音高算法已切换为 %s", method.upper())
+
+    def hot_switch_index(self, index_path, index_rate):
+        """运行中热切索引文件（在回调外读盘，锁内仅原子替换引用）。"""
+        index_path = (index_path or "").strip()
+        if index_path and re.search(r"[^\x00-\x7F]", index_path):
+            self._log("index文件路径不可包含中文，已跳过热切换")
+            return False
+        with self._hot_lock:
+            rvc = getattr(self, "rvc", None)
+            if rvc is None:
+                self.cfg.index_path = index_path
+                self.cfg.index_rate = float(index_rate)
+                return True
+            new_idx = None
+            new_big = None
+            rate = float(index_rate)
+            if index_path and os.path.isfile(index_path) and rate > 0:
+                import faiss
+
+                new_idx = faiss.read_index(index_path)
+                new_big = new_idx.reconstruct_n(0, new_idx.ntotal)
+            with self._cb_lock:
+                if self.rvc is rvc:
+                    self.cfg.index_path = index_path
+                    self.cfg.index_rate = rate
+                    rvc.index_path = index_path
+                    if new_idx is not None:
+                        rvc.index = new_idx
+                        rvc.big_npy = new_big
+                        rvc.index_rate = rate
+                    else:
+                        if hasattr(rvc, "index"):
+                            delattr(rvc, "index")
+                        rvc.index_rate = 0.0
+        self._log("索引已更新：%s", os.path.basename(index_path) if index_path else "关闭")
+        return True
+
+    def hot_switch_model(self, pth_path, index_path="", pitch=None, formant=None, index_rate=None):
+        """运行中热切声音模型（复用已加载的 HuBERT / F0 模型，无需重启声卡流）。"""
+        pth_path = (pth_path or "").strip()
+        index_path = (index_path or "").strip()
+        if not pth_path or not os.path.isfile(pth_path):
+            return False
+        if re.search(r"[^\x00-\x7F]", pth_path) or (index_path and re.search(r"[^\x00-\x7F]", index_path)):
+            self._log("模型或索引路径含中文，无法热切换")
+            return False
+        with self._hot_lock:
+            cur_rvc = getattr(self, "rvc", None)
+            if cur_rvc is None or not self._running:
+                return False
+            use_pitch = self.cfg.pitch if pitch is None else pitch
+            use_formant = self.cfg.formant if formant is None else formant
+            use_rate = self.cfg.index_rate if index_rate is None else float(index_rate)
+            if not index_path or not os.path.isfile(index_path):
+                use_rate = 0.0
+            new_rvc = rvc_for_realtime.RVC(
+                use_pitch, use_formant, pth_path, index_path, use_rate,
+                self.rvc_config, cur_rvc,
+            )
+            self._wrap_rvc_f0(new_rvc)
+            sr = int(getattr(self.cfg, "samplerate", 0) or new_rvc.tgt_sr)
+            new_resampler2 = (
+                tat.Resample(orig_freq=new_rvc.tgt_sr, new_freq=sr, dtype=torch.float32).to(
+                    self.rvc_config.device
+                )
+                if new_rvc.tgt_sr != sr
+                else None
+            )
+            with self._cb_lock:
+                if not self._running:
+                    return False
+                self.cfg.pth_path = pth_path
+                self.cfg.index_path = index_path
+                self.cfg.pitch = use_pitch
+                self.cfg.formant = use_formant
+                self.cfg.index_rate = use_rate
+                self.rvc = new_rvc
+                self.resampler2 = new_resampler2
+                if self.sola_buffer is not None:
+                    self.sola_buffer.zero_()
+                self._agc_gain = 1.0
+        self._log("已热切换模型：%s（%d Hz）", os.path.basename(pth_path), int(new_rvc.tgt_sr))
+        return True
 
 
     def start_vc(self):
@@ -795,11 +1018,8 @@ class VoiceEngine:
         self.cuda_faulted = False
         self.last_error = None
         self.reset_stats()
-        try:
-            self.diagnostics.sample_rate = int(self.cfg.samplerate or 48000)
-            self.diagnostics.reset()
-        except Exception:
-            pass
+        self.in_rms_last = 0.0
+        self.out_rms_last = 0.0
         try:
             from tools.cuda_graph import empty_cuda_cache_safely
 
@@ -809,29 +1029,21 @@ class VoiceEngine:
                 torch.cuda.empty_cache()
             except Exception:
                 pass
+        init_idx_rate = (
+            self.cfg.index_rate
+            if (self.cfg.index_path and os.path.isfile(self.cfg.index_path))
+            else 0.0
+        )
         self.rvc = rvc_for_realtime.RVC(
             self.cfg.pitch,
             self.cfg.formant,
             self.cfg.pth_path,
             self.cfg.index_path,
-            self.cfg.index_rate,
+            init_idx_rate,
             self.rvc_config,
             self.rvc if hasattr(self, "rvc") else None,
         )
-        try:
-            _orig_get_f0 = self.rvc.get_f0
-
-            def _diag_get_f0(*args, **kwargs):
-                pitch, pitchf = _orig_get_f0(*args, **kwargs)
-                try:
-                    self._diag_pitchf = pitchf.detach().cpu().numpy().copy()
-                except Exception:
-                    self._diag_pitchf = None
-                return pitch, pitchf
-
-            self.rvc.get_f0 = _diag_get_f0
-        except Exception:
-            self._diag_pitchf = None
+        self._wrap_rvc_f0(self.rvc)
         self.cfg.channels = self.get_device_channels()
         dev_sr = self.get_device_samplerate()
         want_sr = (
@@ -859,10 +1071,10 @@ class VoiceEngine:
         self._in_hp_state = None
         self._gate_gain = 1.0
         self._gate_hold = 0
-        try:
-            self.diagnostics.sample_rate = self.cfg.samplerate
-        except Exception:
-            pass
+        self._agc_gain = 1.0
+        self._out_gate_gain = 1.0
+        self._out_gate_hold = 0
+        self._silent_samples = 0
         self.deesser = DeEsser(self.cfg.samplerate)
         self.deesser.set_amount(self.deesser_amount)
         self.zc = self.cfg.samplerate // 100
@@ -915,7 +1127,6 @@ class VoiceEngine:
             device=self.rvc_config.device,
             dtype=torch.float32,
         )
-        self.rms_buffer = np.zeros(4 * self.zc, dtype="float32")
         self.sola_buffer = torch.zeros(
             self.sola_buffer_frame, device=self.rvc_config.device, dtype=torch.float32
         )
@@ -1029,43 +1240,87 @@ class VoiceEngine:
     def start_stream(self):
         if self._running:
             return
+        sr = int(self.cfg.samplerate)
+        io_frame = max(64, int(self.zc))  # 10 ms 硬件小帧，大幅压缩 PortAudio/WASAPI 缓冲
+        # 约 35–40 ms 抗抖动输出垫片：吸收推理耗时波动而不产生欠载咔哒
+        cushion = min(max(3 * io_frame, int(0.035 * sr)), self.block_frame)
+        self._io_frame = io_frame
+        self._out_cushion = cushion
+        cap = max(8 * self.block_frame, 4 * sr)
+        self._in_ring = _AudioRingBuffer(cap)
+        self._out_ring = _AudioRingBuffer(cap)
+        self._out_ring.write(np.zeros(self.block_frame + cushion, dtype=np.float32))
+        self._out_last_sample = 0.0
+        self._underrun_active = False
+        self._in_event.clear()
+        with self._scope_lock:
+            self._scope_in_q.clear()
+            self._scope_out_q.clear()
+
         if "WASAPI" in self.cfg.sg_hostapi and self.cfg.sg_wasapi_exclusive:
             extra_settings = sd.WasapiSettings(exclusive=True)
         else:
             extra_settings = None
-        stream = sd.Stream(
-            callback=self.audio_callback,
-            blocksize=self.block_frame,
-            samplerate=self.cfg.samplerate,
-            channels=self.cfg.channels,
-            dtype="float32",
-            extra_settings=extra_settings,
-        )
+        try:
+            stream = sd.Stream(
+                callback=self.audio_callback,
+                blocksize=io_frame,
+                samplerate=sr,
+                channels=self.cfg.channels,
+                dtype="float32",
+                latency="low",
+                extra_settings=extra_settings,
+            )
+        except Exception:
+            stream = sd.Stream(
+                callback=self.audio_callback,
+                blocksize=io_frame,
+                samplerate=sr,
+                channels=self.cfg.channels,
+                dtype="float32",
+                extra_settings=extra_settings,
+            )
         self.stream = stream
         self._faulted = False
         self.last_error = None
         self._running = True
+        worker = threading.Thread(
+            target=self._worker_loop, name="rvc-infer-worker", daemon=True
+        )
+        self._worker_thread = worker
+        worker.start()
         try:
             stream.start()
         except Exception:
             self._running = False
+            self._in_event.set()
+            worker.join(timeout=2.0)
+            self._worker_thread = None
             self.stream = None
             raise
         self.stat_running = True
-        self.stat_sr = int(self.cfg.samplerate)
-
+        self.stat_sr = sr
+        try:
+            self._log(
+                "异步音频流已启动（10ms 回调 · 硬件缓冲 %.0f ms）",
+                float(stream.latency[-1]) * 1000.0,
+            )
+        except Exception:
+            pass
 
     def stop_stream(self):
         stream, self.stream = self.stream, None
+        worker, self._worker_thread = self._worker_thread, None
         self._running = False
+        self._in_event.set()
         if stream is not None:
             try:
                 stream.abort()
             except Exception:
                 self._logger.exception("PortAudio stream abort failed")
-        # 关键：等已经进入的回调真正退出后再释放缓冲。声卡回调线程可能还在用
-        # self.input_wav 等 CUDA 张量，提前换掉会让 kernel 读到已释放的显存，
-        # 表现为随机的 CUDA illegal memory access（栈里看不出真正现场）。
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=3.0)
+        # 确保推理线程与声卡回调均已彻底退出后再关闭流与释放缓冲
         with self._cb_lock:
             pass
         if stream is not None:
@@ -1073,74 +1328,157 @@ class VoiceEngine:
                 stream.close()
             except Exception:
                 self._logger.exception("PortAudio stream close failed")
+        if self._in_ring is not None:
+            self._in_ring.clear()
+        if self._out_ring is not None:
+            self._out_ring.clear()
         self.stat_running = False
+        self.in_rms_last = 0.0
+        self.out_rms_last = 0.0
         self.scope_in = None
         self.scope_out = None
+        with self._scope_lock:
+            self._scope_in_q.clear()
+            self._scope_out_q.clear()
         self.scope_seq = getattr(self, "scope_seq", 0) + 1
 
-
     def audio_callback(self, indata, outdata, frames, times, status):
-        """声卡回调入口：异常绝不允许逃出 cffi 回调。
-
-        以前回调里的任何异常都会直接冒到 PortAudio 的 C 回调；pythonw 没有
-        控制台，于是弹 "Python-CFFI error" 框并停掉音频流，日志里什么都不留。
-        现在统一转成静音 + 崩溃日志 + 通知界面。
-        """
-        now = time.perf_counter()
-        with self._lat_lock:
-            if self._last_cb_at:
-                period_ms = (now - self._last_cb_at) * 1000.0
-                self._lat_period.append(period_ms)
-            self._last_cb_at = now
-        if status is not None:
-            try:
+        """10 ms 极速无阻塞声卡回调：只做环形缓冲收发，绝不阻塞 GPU 推理，异常永不逃出。"""
+        try:
+            if status is not None:
                 with self._lat_lock:
                     if getattr(status, "input_overflow", False):
                         self.stat_overflows += 1
                     if getattr(status, "output_underflow", False):
                         self.stat_underflows += 1
-            except Exception:
-                pass
-        if not self._running or self._faulted:
-            outdata.fill(0.0)
-            return
-        if not self._cb_lock.acquire(blocking=False):
-            outdata.fill(0.0)
-            return
-        try:
-            self._process_audio(indata, outdata, frames)
+            if not self._running or self._faulted or self._in_ring is None or self._out_ring is None:
+                outdata.fill(0.0)
+                return
+            if indata.ndim > 1 and indata.shape[1] > 1:
+                x_in = indata.mean(axis=1, dtype=np.float32)
+            else:
+                x_in = np.asarray(indata, dtype=np.float32).reshape(-1)
+            dropped = self._in_ring.write(x_in)
+            if dropped > 0:
+                with self._lat_lock:
+                    self.stat_overflows += 1
+            if self._in_ring.available >= self.block_frame:
+                self._in_event.set()
+
+            y_out, got = self._out_ring.read_into_or_zero(frames)
+            if got < frames:
+                # 输出暂时欠载：平滑 64 采样淡出至零，避免硬切断咔哒声
+                fade_n = min(64, frames - got)
+                if fade_n > 0 and abs(self._out_last_sample) > 1e-5:
+                    y_out[got : got + fade_n] = np.linspace(
+                        self._out_last_sample, 0.0, fade_n, dtype=np.float32
+                    )
+                if not self._underrun_active:
+                    with self._lat_lock:
+                        self.stat_underflows += 1
+                self._underrun_active = True
+            elif self._underrun_active:
+                fade_n = min(64, frames)
+                if fade_n > 0:
+                    y_out[:fade_n] *= np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+                self._underrun_active = False
+            self._out_last_sample = float(y_out[-1]) if frames > 0 else 0.0
+
+            if outdata.ndim == 1:
+                outdata[:] = y_out
+            else:
+                outdata[:] = y_out[:, None]
+
+            ig = float(getattr(self, "input_gain", 1.0) or 1.0)
+            self.in_rms_last = float(np.sqrt(np.mean(x_in * x_in) + 1e-12)) * ig
+            self.out_rms_last = float(np.sqrt(np.mean(y_out * y_out) + 1e-12))
+            if getattr(self, "show_scope", True):
+                with self._scope_lock:
+                    self._scope_in_q.append(x_in.copy())
+                    self._scope_out_q.append(y_out.copy())
+                self.scope_seq = getattr(self, "scope_seq", 0) + 1
         except Exception:
             try:
                 outdata.fill(0.0)
             except Exception:
                 pass
             self._handle_callback_error()
-        finally:
-            self._cb_lock.release()
 
-    def _process_audio(self, indata, outdata, frames):
+    def _worker_loop(self):
+        """独立 GPU 推理工作线程：消费 block_frame 输入块、产出变声块并防时钟漂移积压。"""
+        try:
+            if sys.platform == "win32":
+                import ctypes
+
+                ctypes.windll.kernel32.SetThreadPriority(
+                    ctypes.windll.kernel32.GetCurrentThread(), 1
+                )
+        except Exception:
+            pass
+        try:
+            if torch.cuda.is_available() and getattr(self.rvc_config.device, "type", "") == "cuda":
+                torch.cuda.set_device(self.rvc_config.device)
+        except Exception:
+            pass
+
+        sr = max(1, int(getattr(self.cfg, "samplerate", 48000) or 48000))
+        max_out_backlog = self.block_frame + max(
+            self._out_cushion + 4 * self._io_frame, int(0.09 * sr)
+        )
+        while self._running and not self._faulted:
+            in_ring = self._in_ring
+            out_ring = self._out_ring
+            if in_ring is None or out_ring is None:
+                break
+            chunk = in_ring.read_exact(self.block_frame)
+            if chunk is None:
+                self._in_event.wait(timeout=0.02)
+                self._in_event.clear()
+                continue
+            now = time.perf_counter()
+            with self._lat_lock:
+                if self._last_cb_at:
+                    self._lat_period.append((now - self._last_cb_at) * 1000.0)
+                self._last_cb_at = now
+            with self._cb_lock:
+                if not self._running or self._faulted:
+                    break
+                try:
+                    y = self._process_block(chunk)
+                except Exception:
+                    self._handle_callback_error()
+                    break
+            out_ring.write(y)
+            # 抗双时钟漂移：确保长时间运行不缓慢累积额外缓冲延迟
+            if out_ring.available > max_out_backlog:
+                out_ring.trim_to(self.block_frame + self._out_cushion)
+
+    def _process_block(self, indata):
         start_time = time.perf_counter()
-        if indata.ndim > 1 and indata.shape[1] > 1:
-            indata = indata.mean(axis=1, dtype=np.float32)
-        else:
-            indata = np.asarray(indata, dtype=np.float32).reshape(-1)
+        indata = np.asarray(indata, dtype=np.float32).reshape(-1)
         indata = self._apply_input_hpf(indata)
-        if getattr(self, "pre_shift", 0):
-            indata = self._apply_pre_shift(indata)
         if getattr(self, "input_gain", 1.0) != 1.0:
             indata = indata * self.input_gain
-        raw_in = indata.copy()
         indata = self._apply_noise_gate(indata)
+        indata = self._apply_input_agc(indata)
+        block_rms = float(np.sqrt(np.mean(indata * indata) + 1e-12))
+        thr_db = float(getattr(self.cfg, "threhold", -60))
+        if thr_db > -60.0:
+            is_silent_block = (self._gate_gain <= 0.01 and block_rms < 1.5e-3)
+        elif getattr(self, "auto_gain", True):
+            is_silent_block = (block_rms < 2.2e-3)  # < -53 dBFS 纯底噪静默
+        else:
+            is_silent_block = False
+        if is_silent_block:
+            self._silent_samples += indata.shape[0]
+        else:
+            self._silent_samples = 0
         self.input_wav[: -self.block_frame] = self.input_wav[
             self.block_frame :
         ].clone()
         self.input_wav[-indata.shape[0] :] = torch.from_numpy(indata).to(
             self.rvc_config.device
         )
-        if getattr(self, "show_scope", True):
-            self.scope_in = np.asarray(
-                raw_in[-self.block_frame :], dtype=np.float32
-            ).copy()
         self.input_wav_res[: -self.block_frame_16k] = self.input_wav_res[
             self.block_frame_16k :
         ].clone()
@@ -1178,9 +1516,21 @@ class VoiceEngine:
                 lambda audio: self.resampler(audio),
                 resample_input,
             )[160:]
-        # infer
+        # infer（长静音快通路：输入窗口已全静默且尾音已淡出时直接跳过声码器推理，彻底消除底噪并降温）
         infer_started = time.perf_counter()
-        if self.function == "vc":
+        silence_bypass = (
+            self.function == "vc"
+            and is_silent_block
+            and self._out_gate_gain <= 1e-4
+            and self._silent_samples >= self.input_wav.shape[0]
+        )
+        if silence_bypass:
+            infer_wav = torch.zeros(
+                self.block_frame + self.sola_buffer_frame + self.sola_search_frame,
+                device=self.rvc_config.device,
+                dtype=torch.float32,
+            )
+        elif self.function == "vc":
             infer_wav = self.rvc.infer(
                 self.input_wav_res,
                 self.block_frame_16k,
@@ -1201,7 +1551,7 @@ class VoiceEngine:
             infer_wav = self.input_wav[self.extra_frame :].clone()
         infer_ms = (time.perf_counter() - infer_started) * 1000.0
         # output noise reduction
-        if self.cfg.O_noise_reduce and self.function == "vc":
+        if self.cfg.O_noise_reduce and self.function == "vc" and not silence_bypass:
             self.output_buffer[: -self.block_frame] = self.output_buffer[
                 self.block_frame :
             ].clone()
@@ -1210,7 +1560,7 @@ class VoiceEngine:
                 infer_wav.unsqueeze(0), self.output_buffer.unsqueeze(0)
             ).squeeze(0)
         # volume envelop mixing (纯 GPU avg_pool1d，避免回调内 GPU↔CPU 同步与瞬态增益爆炸)
-        if self.cfg.rms_mix_rate < 1 and self.function == "vc":
+        if self.cfg.rms_mix_rate < 1 and self.function == "vc" and not silence_bypass:
             if self.cfg.I_noise_reduce:
                 input_wav = self.input_wav_denoise[self.extra_frame :]
             else:
@@ -1242,23 +1592,26 @@ class VoiceEngine:
             )[0, 0, :-1]
             ratio = torch.clamp(rms1 / torch.clamp(rms2, min=1e-3), 0.0, 2.5)
             infer_wav = infer_wav * torch.pow(ratio, 1.0 - self.cfg.rms_mix_rate)
-        # SOLA algorithm from https://github.com/yxlllc/DDSP-SVC
-        conv_input = infer_wav[
-            None, None, : self.sola_buffer_frame + self.sola_search_frame
-        ]
-        cor_nom = F.conv1d(conv_input, self.sola_buffer[None, None, :])
-        cor_den = torch.sqrt(
-            F.conv1d(
-                conv_input**2,
-                self.sola_den_kernel,
-            )
-            + 1e-8
-        )
-        if sys.platform == "darwin":
-            _, sola_offset = torch.max(cor_nom[0, 0] / cor_den[0, 0])
-            sola_offset = sola_offset.item()
+        # SOLA algorithm from https://github.com/yxlllc/DDSP-SVC（静音缓冲免瞎搜噪声峰）
+        if silence_bypass or float(torch.dot(self.sola_buffer, self.sola_buffer)) < 1e-6:
+            sola_offset = 0
         else:
-            sola_offset = torch.argmax(cor_nom[0, 0] / cor_den[0, 0])
+            conv_input = infer_wav[
+                None, None, : self.sola_buffer_frame + self.sola_search_frame
+            ]
+            cor_nom = F.conv1d(conv_input, self.sola_buffer[None, None, :])
+            cor_den = torch.sqrt(
+                F.conv1d(
+                    conv_input**2,
+                    self.sola_den_kernel,
+                )
+                + 1e-8
+            )
+            if sys.platform == "darwin":
+                _, sola_offset = torch.max(cor_nom[0, 0] / cor_den[0, 0])
+                sola_offset = sola_offset.item()
+            else:
+                sola_offset = int(torch.argmax(cor_nom[0, 0] / cor_den[0, 0]).item())
         infer_wav = infer_wav[sola_offset:]
         infer_wav[: self.sola_buffer_frame] *= self.fade_in_window
         infer_wav[: self.sola_buffer_frame] += (
@@ -1267,43 +1620,51 @@ class VoiceEngine:
         self.sola_buffer[:] = infer_wav[
             self.block_frame : self.block_frame + self.sola_buffer_frame
         ]
-        y = (
-            infer_wav[: self.block_frame]
-            .repeat(self.cfg.channels, 1)
-            .t()
-            .cpu()
-            .numpy()
-        )
+        # 单声道 1D 全链路后处理（相比双声道重复滤波减半 CPU 开销）
+        y = infer_wav[: self.block_frame].detach().cpu().numpy().astype(np.float32, copy=False)
+        if self.function == "vc":
+            sr_cur = max(1, int(getattr(self.cfg, "samplerate", 48000) or 48000))
+            prev_og = float(getattr(self, "_out_gate_gain", 1.0))
+            if not is_silent_block:
+                self._out_gate_hold = int(0.24 * sr_cur)
+                self._out_gate_gain = 1.0
+                if prev_og < 0.999:
+                    fade_n = min(y.shape[0], max(1, int(0.012 * sr_cur)))
+                    y = y.copy()
+                    y[:fade_n] *= np.linspace(prev_og, 1.0, fade_n, dtype=np.float32)
+            else:
+                self._out_gate_hold = max(0, int(self._out_gate_hold) - y.shape[0])
+                if self._out_gate_hold == 0:
+                    if prev_og > 1e-4:
+                        fade_n = min(y.shape[0], max(1, int(0.045 * sr_cur)))
+                        y = y.copy()
+                        y[:fade_n] *= np.linspace(prev_og, 0.0, fade_n, dtype=np.float32)
+                        y[fade_n:] = 0.0
+                        self._out_gate_gain = 0.0
+                    else:
+                        y = np.zeros_like(y)
+                        self._out_gate_gain = 0.0
         if getattr(self, "deesser", None) is not None and self.deesser.amount > 0.001:
-            proc = self.deesser.process(y[:, 0])
-            y = np.repeat(proc[:, None], y.shape[1], axis=1)
+            y = self.deesser.process(y)
         y = self._apply_dc_block(y)
         y = self._apply_eq(y)
         if getattr(self, "output_gain", 1.0) != 1.0:
             y = y * self.output_gain
         y = self._apply_voice_sim(y)
         y = self._apply_limiter(y)
-        # 必须原地写回 PortAudio 缓冲区，绝不能重新绑定 outdata 局部变量
-        outdata[:] = y
-        if getattr(self, "show_scope", True):
-            self.scope_out = outdata[:, 0].copy()
-            self.scope_seq = getattr(self, "scope_seq", 0) + 1
-        try:
-            self.diagnostics.feed(raw_in, outdata,
-                                  getattr(self, "_diag_pitchf", None))
-        except Exception:
-            pass
         total_time = time.perf_counter() - start_time
         if self._running:
             self.stat_infer = int(infer_ms)
             with self._lat_lock:
                 self._lat_cb.append(total_time * 1000.0)
                 self._lat_infer.append(infer_ms)
+        return y
 
 
     def update_devices(self, hostapi_name=None):
-        """获取设备列表"""
-
+        """获取设备列表（按指定音频接口 Host API 刷新输入/输出设备映射）。"""
+        if self.stream is not None:
+            self.stop_stream()
         self._running = False
         sd._terminate()
         sd._initialize()
@@ -1336,17 +1697,28 @@ class VoiceEngine:
             if d["max_output_channels"] > 0 and d["hostapi_name"] == hostapi_name
         ]
 
+    @staticmethod
+    def _match_device(name, devices, indices, role):
+        if name in devices:
+            return indices[devices.index(name)], name
+        # 兼容 MME 31 字符截断名切到 WASAPI 全名时的前缀匹配
+        for idx, dev_name in zip(indices, devices):
+            if dev_name.startswith(name) or name.startswith(dev_name):
+                return idx, dev_name
+        raise ValueError("当前音频接口下未找到%s设备：%s（请重新选择设备）" % (role, name))
 
     def set_devices(self, input_device, output_device):
-        """设置输出设备"""
-        sd.default.device[0] = self.input_devices_indices[
-            self.input_devices.index(input_device)
-        ]
-        sd.default.device[1] = self.output_devices_indices[
-            self.output_devices.index(output_device)
-        ]
-        self._log("输入设备：%s:%s", str(sd.default.device[0]), input_device)
-        self._log("输出设备：%s:%s", str(sd.default.device[1]), output_device)
+        """设置输入/输出设备"""
+        in_idx, in_name = self._match_device(
+            input_device, self.input_devices, self.input_devices_indices, "输入"
+        )
+        out_idx, out_name = self._match_device(
+            output_device, self.output_devices, self.output_devices_indices, "输出"
+        )
+        sd.default.device[0] = in_idx
+        sd.default.device[1] = out_idx
+        self._log("输入设备：%s:%s", str(sd.default.device[0]), in_name)
+        self._log("输出设备：%s:%s", str(sd.default.device[1]), out_name)
 
 
     def get_device_samplerate(self):
