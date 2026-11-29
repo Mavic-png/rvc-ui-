@@ -1,8 +1,14 @@
-# RVC Studio v2.8.0
+# RVC Studio v2.9.0
 
-实时变声的桌面客户端，基于 [RVC](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) 的推理引擎，界面用 PySide6 重写。
+实时变声的桌面客户端，基于 [RVC](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) 的推理引擎，界面用 PySide6 彻底重构。
 
 > 本仓库**只包含界面与实时推理引擎**，不附带 RVC 本体、预训练模型或任何声音模型。
+
+## v2.9.0 更新
+
+- **全新「静谧暖纸」桌面 UI**：无边框 16 px 圆角投影窗体 + 一体化标题栏 + 定制暖墨声波任务栏图标；按使用频率重构为「主控台 / 音频设备 / 性能与诊断」三页，窗口瘦身至 `1004×694` 且保留全部参数
+- **Mini 置顶悬浮条（专为按键开麦 PTT 设计）**：`286×115` 极简置顶小条，内置 20 FPS 动态输出波形胶囊、`● 输出中 / ○ 可松麦` 实时状态、进/出双电平条与音调微调，直观判断变声延迟与松麦时机
+- **侧栏模型管理升级**：自动隐藏 `.pth` 后缀，支持实时搜索、收藏置顶分组（★ `常用置顶` / `全部模型`）以及右键自定义中文显示昵称（仅改显示名、不动磁盘文件，自动持久化）
 
 ## v2.8.0 更新
 
@@ -36,7 +42,9 @@
 | ❌ 不包含 | RVC 上游 `infer/` 与其余上游 `tools/`、`configs/`、HuBERT/RMVPE 预训练模型、`.pth` 声音模型、`.index` 索引 |
 | 运行方式 | 放进已安装好的 RVC 根目录里运行，不是独立 exe |
 
-![界面截图](screenshots/main.png)
+![主控台界面](screenshots/main.png)
+
+![Mini 置顶悬浮条](screenshots/mini.png)
 
 ## 特性
 

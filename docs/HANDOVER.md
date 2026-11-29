@@ -1,7 +1,7 @@
 # RVC Studio 项目简介与交接文档
 
 最后更新：2026-11-30
-当前主线版本：v2.8.0（界面标识）
+当前主线版本：v2.9.0（界面标识）
 
 ---
 
@@ -160,6 +160,12 @@ e8ebb77  feat(engine): 回调/推理延迟统计、溢出计数与异常日志
 - **纯 GPU RMS 响度混合**：`F.avg_pool1d` 替代回调内两遍 CPU `librosa.feature.rms` 与 GPU↔CPU 同步，并增加 `2.5x` 增益上限
 - **模型切换自动匹配索引**：`rvc_studio_qt.py` 同时扫描 `assets/indices/` 与 `logs/*/added_*.index`，切换模型自动绑定对应索引（无匹配则关闭）
 - **诊断与状态修正**：修复 40 kHz 模型诊断采样率初始化顺序与 `status()` 延迟统计字段名（`crossfade_time`）
+
+### 4.4 v2.9.0 新增
+
+- **「静谧暖纸」全量 UI 重构**：无边框 16 px 圆角投影窗体、自定义品牌声波图标与 Windows `AppUserModelID` 任务栏适配、三页分页架构（主控台 / 音频设备 / 性能与诊断）
+- **Mini 置顶悬浮条**：`286×115` 可拖动置顶条，按 50 ms 子块 20 FPS 驱动实时输出波形胶囊、`● 输出中 / ○ 可松麦` PTT 状态提示、进/出双电平条与音调 `−/+` 微调
+- **侧栏模型管理**：去 `.pth` 后缀、实时搜索、收藏置顶分组（`pinned_models`）、右键设置自定义显示昵称（`model_aliases`，自动持久化到 `rvc_studio_qt_settings.json`）
 
 ---
 
