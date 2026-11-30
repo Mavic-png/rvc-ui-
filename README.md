@@ -1,8 +1,20 @@
-# RVC Studio v3.0.4
+# RVC Studio v3.0.5
 
 实时变声的桌面客户端，基于 [RVC](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) 的推理引擎，界面用 PySide6 彻底重构。
 
 > 本仓库**只包含界面与实时推理引擎**，不附带 RVC 本体、预训练模型或任何声音模型。
+
+## v3.0.5 更新
+
+- **GPU FP16 常驻矩阵索引检索 + 中文路径全支持（`tools/fast_rtrvc.py`）**：
+  - 子类化上游推理引擎（零修改上游 `infer/rtrvc.py`），通过二进制流反序列化彻底解除 Windows 中文 `.pth` / `.index` 路径限制
+  - 中等及以下索引（FP16 ≤ 256 MB，覆盖多数 ≤ 512 MB 磁盘 `.index`）常驻 GPU 显存执行精确 Top-8 检索，消除 CPU FAISS 同步阻塞与 `IVF nprobe=1` 空桶失效；超大索引自动回退 CPU FAISS，并新增 v1/v2 维度不匹配防崩溃护栏；RTX 4070 SUPER 实测纯检索仅 **0.50–0.78 ms**，「性能与日志」页实时显示 `GPU FP16 / CPU FAISS / 关闭`
+- **RMVPE 真实逐帧置信度（`max_prob`）抗半频塌陷门控**：
+  - 直取 RMVPE 显著性峰值 `max_prob`（零修改上游 `infer/rmvpe.py`），配合跨块高置信参考音高对弱音/气声段（`max_prob < 0.10`）的连续半频骤降进行平滑保持与插值，由主控台「智能稳声」联动控制，有效压制大小声交替场景的弱音电音劈叉
+- **16 kHz 因果轻量 AI 输入降噪（GTCRN ONNX）**：
+  - 内置 523 KB MIT 协议 `gtcrn_simple.onnx`（CPU 单线程运行于 `onnxruntime`，零显存占用、零 CUDA Graph 干扰），实测抑制底噪 **32–33.8 dB** 且干净人声相关性 **0.9998**，替代易产生“水声”伪影的 `TorchGate` 输入谱减；任意块长无缝拼接，权重缺失或原声直通模式下自动回退 `TorchGate`
+- **10 ms 声卡回调零 NumPy 分配重构**：
+  - `_AudioRingBuffer` 新增原地读取 `read_into(out_buf)`（保留与 `trim_to()` 的并发安全锁），声卡回调全面复用预分配缓冲与 `np.dot` 电平计算，进一步压低高负载下的 GC 抖动
 
 ## v3.0.4 更新
 
@@ -78,7 +90,7 @@
 
 | | |
 |---|---|
-| ✅ 包含 | PySide6 界面（`rvc_studio_qt.py`）、实时变声引擎（`rvc_engine.py`）、音质诊断（`audio_diagnostics.py`）、CUDA/降噪补丁（`tools/cuda_graph.py`、`tools/file_io.py`、`tools/torchgate/`）、启动脚本（`run.bat`、`go-rvc-studio-qt-safe.bat`） |
+| ✅ 包含 | PySide6 界面（`rvc_studio_qt.py`）、实时变声引擎（`rvc_engine.py`）、音质诊断（`audio_diagnostics.py`）、推理加速与 AI 降噪模块（`tools/fast_rtrvc.py`、`tools/gtcrn_denoiser.py`、`tools/denoise/gtcrn_simple.onnx`、`tools/cuda_graph.py`、`tools/file_io.py`、`tools/torchgate/`）、启动脚本（`run.bat`、`go-rvc-studio-qt-safe.bat`） |
 | ❌ 不包含 | RVC 上游 `infer/` 与其余上游 `tools/`、`configs/`、HuBERT/RMVPE 预训练模型、`.pth` 声音模型、`.index` 索引 |
 | 运行方式 | 放进已安装好的 RVC 根目录里运行，不是独立 exe |
 
@@ -115,7 +127,7 @@ RVC根目录/
 ├─ configs/                  ← 已存在
 ├─ infer/                    ← 已存在（上游）
 ├─ runtime/                  ← RVC 自带
-├─ tools/                    ← 本仓库覆盖 cuda_graph.py、file_io.py、torchgate/
+├─ tools/                    ← 本仓库覆盖/新增 fast_rtrvc.py、gtcrn_denoiser.py、denoise/、cuda_graph.py、file_io.py、torchgate/
 ├─ rvc_studio_qt.py          ← 本仓库
 ├─ rvc_engine.py             ← 本仓库
 ├─ audio_diagnostics.py      ← 本仓库
@@ -160,6 +172,7 @@ runtime\pythonw.exe -X utf8 rvc_studio_qt.py
 ## 致谢
 
 - [Retrieval-based-Voice-Conversion-WebUI](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) — 推理引擎来源
+- [GTCRN](https://github.com/Xiaobin-Rong/gtcrn) & [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) — 16 kHz 轻量流式 AI 降噪模型（MIT License）
 - [歸藏设计](https://github.com/op7418/dsh-guizang-design) — 界面配色与设计规范参考
 
 ## License

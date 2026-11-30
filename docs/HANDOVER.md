@@ -1,7 +1,7 @@
 # RVC Studio 项目简介与交接文档
 
-最后更新：2026-11-30
-当前主线版本：v3.0.4（界面标识；自 `v3.0.1` 起统一按 `+0.0.1` 逐版递增：`v3.0.2` → `v3.0.3` → `v3.0.4` …）
+最后更新：2026-12-01
+当前主线版本：v3.0.5（界面标识；自 `v3.0.1` 起统一按 `+0.0.1` 逐版递增：`v3.0.2` → `v3.0.3` → `v3.0.4` → `v3.0.5` …）
 
 ---
 
@@ -17,7 +17,7 @@ RVC 根目录/
 ├─ configs/                    RVC 配置（上游）
 ├─ infer/                      RVC 推理代码（上游）
 ├─ runtime/                    RVC Python 环境
-├─ tools/                      RVC 工具（上游）+ 本仓库补丁（cuda_graph.py / file_io.py / torchgate/）
+├─ tools/                      RVC 工具（上游）+ 本仓库模块（fast_rtrvc.py / gtcrn_denoiser.py / denoise/ / cuda_graph.py / file_io.py / torchgate/）
 ├─ rvc_engine.py               本仓库：实时引擎
 ├─ rvc_studio_qt.py            本仓库：界面
 ├─ audio_diagnostics.py        本仓库：音质诊断采集
@@ -32,7 +32,7 @@ RVC 根目录/
 - 实时音频回调、RVC 推理调用、SOLA 拼接（`rvc_engine.py`）
 - 音高/共振峰/Index Rate/RMS/齿音/降噪等参数下发
 - 音质诊断采集与报告导出（`audio_diagnostics.py`）
-- CUDA Graph 加固、文件编码读取与降噪补丁（`tools/cuda_graph.py`、`tools/file_io.py`、`tools/torchgate/`）
+- CUDA Graph 加固、GPU FP16 索引与 RMVPE 置信度加速子类、GTCRN 轻量 AI 降噪与文件编码补丁（`tools/fast_rtrvc.py`、`tools/gtcrn_denoiser.py`、`tools/denoise/gtcrn_simple.onnx`、`tools/cuda_graph.py`、`tools/file_io.py`、`tools/torchgate/`）
 - 启动脚本（`run.bat`、`go-rvc-studio-qt-safe.bat`）
 - 配置持久化、设备监控、日志
 
@@ -196,6 +196,19 @@ e8ebb77  feat(engine): 回调/推理延迟统计、溢出计数与异常日志
 - **首次关闭记忆确认弹窗（`CloseConfirmDialog`）**：持久化 3 态 `close_action`（`ask` / `tray` / `quit`），未记忆时弹窗确认并支持在「音频设备」分段条中随时更改
 - **监听设备选取与试听链路修复**：`VoiceEngine.resolve_monitor_candidates()` 优先 WASAPI 48 kHz + 级联回退、`play_audition()` 新增人声峰值检查与 80 ms 尾音补齐、新增 `play_test_tone()` 测试音；修复 `EngineWorker` 覆盖 `engine._log_cb` 导致启动后日志信号报 `Signal source has been deleted` 的缺陷；UI 升级为 `监听设备` 下拉框 + `测试声音` 按钮 + 主控台右键 `试听` 快切菜单
 
+### 4.9 v3.0.5 新增
+
+- **GPU FP16 常驻矩阵索引检索 + 中文路径全支持（`tools/fast_rtrvc.py`）**：
+  - 子类化上游 `infer.rtrvc.RVC` 为 `FastRVC`（零修改上游 `infer/rtrvc.py`），通过 Python 二进制读取 + `faiss.deserialize_index` 彻底解除 Windows 中文 `.pth` / `.index` 路径限制
+  - 中等及以下索引（FP16 ≤ 256 MB，约覆盖 ≤ 512 MB 磁盘 `.index`）常驻显存，采用 `0.5*||db||² - q·dbᵀ` FP16 精确 Top-8 检索，零 GPU↔CPU 同步且杜绝 IVF `nprobe=1` 空桶失效；超大索引自动回退 CPU FAISS，并新增 v1/v2 维度不匹配防护
+  - RTX 4070 SUPER 实测纯 GPU 索引检索仅 **0.50 ms**（`N=10k`）/ **0.78 ms**（`N=90k`），全链路 `infer()` 约 **14.8–15.2 ms**；「性能与日志」页实时显示 `GPU FP16 / CPU FAISS / 关闭`
+- **RMVPE 真实逐帧置信度（`max_prob`）门控**：
+  - 在 `FastRVC.get_f0_rmvpe()` 中直取 `extract_mel → mel2hidden` 显著性峰值 `max_prob`（不修改上游 `infer/rmvpe.py`），结合跨块高置信参考音高对 `max_prob < 0.10` 的弱音半频塌陷（> 4 st 骤降）进行插值/保持门控，受主控台「智能稳声」开关联动控制；实测大小声交替语料 C 下 `<190 Hz` 半频塌陷帧减少约 28%
+- **10 ms 回调零 NumPy 分配重构**：
+  - `_AudioRingBuffer` 新增原地读取 `read_into(out_buf)`（保留锁以确保与推理线程 `trim_to()` 并发安全）；`audio_callback` 复用预分配 `_cb_in_buf` / `_cb_out_buf` / `_fade_in_64` / `_fade_out_64` 与 `np.dot` RMS，5000 次并发压测零异常、100 次稳态回调零 NumPy 数组分配
+- **16 kHz 因果轻量 AI 输入降噪（`tools/gtcrn_denoiser.py` + `tools/denoise/gtcrn_simple.onnx`）**：
+  - 内置 523 KB MIT 协议 GTCRN 流式 ONNX 模型（运行于既有 `onnxruntime` CPU 单线程，零显存占用、零 CUDA Graph 干扰），任意块长拼接误差 `0.00e+00`，实测底噪抑制 **32–33.8 dB**、干净人声相关性 **0.9998**，消除 `TorchGate` 音乐噪声/水声伪影；`rms_mix_rate` 直接对齐降噪后 16 kHz 特征；权重缺失或直通监听模式下自动无缝回退 `TorchGate`
+
 ---
 
 ## 5. 音质诊断的使用
@@ -305,28 +318,22 @@ Index Rate：0 / 0.25 / 0.5 / 0.75
 
 ## 7. 已知问题与技术债
 
-1. **音频回调仍然承担全部推理工作**
-   `_process_audio()` 内仍然有 librosa、GPU 推理、重采样、SOLA。
-   当前版本只增加了计时，没有做采集/推理/输出线程分离。
+1. **单进程 Python GIL 边界**
+   `v3.0.2` 已将 10 ms 回调与独立 `_worker_loop()` GPU 推理线程解耦、移除 `librosa` 并于 `v3.0.5` 实现回调零 NumPy 分配；但在纯 Python 单进程架构下，极端高负载重绘仍与音频线程共享 GIL，后续可按需评估独立推理子进程（`shared_memory`）。
 
 2. **统计锁在回调线程**
-   审查版在 `audio_callback` 中用 `_lat_lock` 保护周期和计数。
-   锁持有时间短，但严格实时性要求下应改成无锁 deque / 原子计数。
+   `audio_callback` 仅在发生溢出/欠载异常分支时获取 `_lat_lock`；稳态零锁竞争，但严格实时性要求下可改为原子计数。
 
 3. **设备恢复只做到停止 + 提示**
    没有自动重连状态机；设备恢复后需要用户手动重新开始。
 
-4. **中文路径仍被拒绝**
-   `set_values()` 仍会拒绝非 ASCII 的 `.pth` / `.index` 路径。
+4. **全量特征重算开销（`extra_time` 滑窗）**
+   当前遵循“不改上游 `infer/rtrvc.py`”，每次推理仍会重算整段 `extra_time` HuBERT 特征；后续可在 `FastRVC` 中进一步评估 HuBERT 增量特征缓存（需严格对齐卷积感受野边界）。
 
-5. **没有自动化测试**
-   当前只有手工/离屏验证，没有 `pytest` 或单元测试。
+5. **自动化 CI 测试尚未接入**
+   当前依赖本地实机/离屏验证脚本，尚未集成仓库级 `pytest` / CI 流水线。
 
-6. **Release 与 main 不同步**
-   见第 2 节：`v2.7-beta` tag 停在 `17dd775`，后续修复需发 `v2.7-beta.1`。
-
-7. **RVC 上游不提供 F0 置信度**
-   诊断只能给有效帧比例，不能给出逐帧置信度。
+> 注：早期 `v2.7` 记录的“回调内做推理含 librosa”、“中文 `.pth`/`.index` 路径被拒绝”、“缺少 RMVPE 逐帧置信度”与旧 tag 不同步问题均已在 `v3.0.2`–`v3.0.5` 解决。
 
 ---
 

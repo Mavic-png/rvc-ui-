@@ -1993,7 +1993,7 @@ class Studio(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("RVC Studio v3.0.4")
+        self.setWindowTitle("RVC Studio v3.0.5")
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.resize(1004, 694)
@@ -2347,7 +2347,7 @@ class Studio(QMainWindow):
         brand.setSpacing(1)
         t = QLabel("RVC Studio")
         t.setObjectName("brandTitle")
-        s = QLabel("Voice Workbench · v3.0.4")
+        s = QLabel("Voice Workbench · v3.0.5")
         s.setObjectName("sectionHint")
         brand.addWidget(t)
         brand.addWidget(s)
@@ -3026,7 +3026,10 @@ class Studio(QMainWindow):
 
         nr_row = QHBoxLayout()
         nr_row.setSpacing(18)
-        self.chk_in_nr = QCheckBox("输入降噪 (TorchGate)")
+        self.chk_in_nr = QCheckBox("输入 AI 降噪 (GTCRN)")
+        self.chk_in_nr.setToolTip(
+            "16 kHz 因果轻量 AI 降噪（~32 dB 底噪抑制、无水声伪影；权重缺失时自动回退 TorchGate）"
+        )
         self.chk_out_nr = QCheckBox("输出降噪 (TorchGate)")
         self.lbl_restart = QLabel("缓冲参数已修改，重启音频后生效")
         self.lbl_restart.setObjectName("amberHint")
@@ -3264,7 +3267,7 @@ class Studio(QMainWindow):
         self.chk_auto_gain = QCheckBox("智能稳声")
         self.chk_auto_gain.setChecked(True)
         self.chk_auto_gain.setStyleSheet("font-size: 11px;")
-        self.chk_auto_gain.setToolTip("自动稳住说话电平 + 抑制八度劈叉与闭嘴残余底噪")
+        self.chk_auto_gain.setToolTip("自动稳住说话电平 + RMVPE 逐帧置信度防半频塌陷与八度劈叉")
         self.chk_auto_gain.toggled.connect(self._on_auto_gain_toggled)
         c2._head_layout.addWidget(self.chk_auto_gain)
         c2._head_layout.addSpacing(10)
@@ -3675,7 +3678,7 @@ class Studio(QMainWindow):
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
         tray = QSystemTrayIcon(app_icon, self)
-        tray.setToolTip("RVC Studio v3.0.4")
+        tray.setToolTip("RVC Studio v3.0.5")
         self._tray_popover = TrayPopover(self, app_icon)
         tray.activated.connect(self._on_tray_activated)
         tray.show()
@@ -4137,6 +4140,11 @@ class Studio(QMainWindow):
             ov = int(st.get("overflows", 0))
             uf = int(st.get("underflows", 0))
             self.stat_overrun.setText("%d / %d" % (ov, uf))
+            if hasattr(self, "stat_index"):
+                be = st.get("index_backend", "none")
+                self.stat_index.setText(
+                    "GPU FP16" if be == "gpu_fp16" else ("CPU FAISS" if be == "cpu_faiss" else "关闭")
+                )
             self.lbl_side_stat.setText("运行 · %d ms · 溢出 %d" % (st["delay_ms"], ov + uf))
             self._sync_mini_meta()
 
