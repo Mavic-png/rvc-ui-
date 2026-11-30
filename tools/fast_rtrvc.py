@@ -9,6 +9,7 @@
    - SineGen 泛音相位锁相 + 10 ms 线性平滑 U/V 切换
    - Flow 滑动一致隐变量噪声（cache_noise_z）+ HiFiGAN 右前瞻上下文解码（dec_right_pad）
 """
+import math
 import os
 import traceback
 import types
@@ -107,20 +108,26 @@ def _patch_net_g_hifi(net_g, if_f0=1):
                 nsff0 = nsff0[:, head : head + dec_len]
                 if rpad > 0 and return_length2 is not None:
                     rl2 = int(return_length2.item()) if isinstance(return_length2, torch.Tensor) else int(return_length2)
-                    n_res_dec = int(round(rl2 * dec_len / float(length))) if rl2 != length else dec_len
-                    upp = int(getattr(self.dec, "upp", getattr(self, "hop_length", 0)))
-                    trim_samples = (rl2 * upp) if upp > 0 else None
+                    n_res_dec = int(math.ceil(rl2 * dec_len / float(length))) if rl2 != length else dec_len
+                    trim_frames = rl2
                 else:
                     n_res_dec = return_length2
+                    trim_frames = None
             else:
                 m_p, logs_p, x_mask = self.enc_p(phone, pitch, phone_lengths)
                 eps = noise_z.to(m_p.dtype) if (noise_z is not None and noise_z.shape == m_p.shape) else torch.randn_like(m_p)
                 z_p = (m_p + torch.exp(logs_p) * eps * noise_scale) * x_mask
                 z = self.flow(z_p, x_mask, g=g, reverse=True)
                 n_res_dec = return_length2
+                trim_frames = None
             o = self.dec(z * x_mask, nsff0, g=g, n_res=n_res_dec)
-            if trim_samples is not None and o.shape[-1] > trim_samples:
-                o = o[:, :, :trim_samples]
+            if trim_frames is not None and n_res_dec:
+                upp = int(getattr(self.dec, "upp", 0) or 0)
+                if upp <= 0:
+                    upp = int(o.shape[-1] // max(1, int(n_res_dec)))
+                trim_samples = int(trim_frames) * upp
+                if trim_samples > 0 and o.shape[-1] > trim_samples:
+                    o = o[:, :, :trim_samples]
             return o, x_mask, (z, z_p, m_p, logs_p)
 
         net_g.infer = types.MethodType(_hifi_infer_f0, net_g)
@@ -148,20 +155,26 @@ def _patch_net_g_hifi(net_g, if_f0=1):
                 x_mask = x_mask[:, :, dec_head : dec_head + dec_len]
                 if rpad > 0 and return_length2 is not None:
                     rl2 = int(return_length2.item()) if isinstance(return_length2, torch.Tensor) else int(return_length2)
-                    n_res_dec = int(round(rl2 * dec_len / float(length))) if rl2 != length else dec_len
-                    upp = int(getattr(self.dec, "upp", getattr(self, "hop_length", 0)))
-                    trim_samples = (rl2 * upp) if upp > 0 else None
+                    n_res_dec = int(math.ceil(rl2 * dec_len / float(length))) if rl2 != length else dec_len
+                    trim_frames = rl2
                 else:
                     n_res_dec = return_length2
+                    trim_frames = None
             else:
                 m_p, logs_p, x_mask = self.enc_p(phone, None, phone_lengths)
                 eps = noise_z.to(m_p.dtype) if (noise_z is not None and noise_z.shape == m_p.shape) else torch.randn_like(m_p)
                 z_p = (m_p + torch.exp(logs_p) * eps * noise_scale) * x_mask
                 z = self.flow(z_p, x_mask, g=g, reverse=True)
                 n_res_dec = return_length2
+                trim_frames = None
             o = self.dec(z * x_mask, g=g, n_res=n_res_dec)
-            if trim_samples is not None and o.shape[-1] > trim_samples:
-                o = o[:, :, :trim_samples]
+            if trim_frames is not None and n_res_dec:
+                upp = int(getattr(self.dec, "upp", 0) or 0)
+                if upp <= 0:
+                    upp = int(o.shape[-1] // max(1, int(n_res_dec)))
+                trim_samples = int(trim_frames) * upp
+                if trim_samples > 0 and o.shape[-1] > trim_samples:
+                    o = o[:, :, :trim_samples]
             return o, x_mask, (z, z_p, m_p, logs_p)
 
         net_g.infer = types.MethodType(_hifi_infer_nof0, net_g)
@@ -263,6 +276,9 @@ class FastRVC(rvc_for_realtime.RVC):
             self.cache_noise_z = prev_nz.to(device=self.device, dtype=torch.float32)
         else:
             self.cache_noise_z = torch.randn((1, inter_ch, 1024), device=self.device, dtype=torch.float32)
+        # 缓存常驻 GPU 单元素张量，消除每块 CPU->GPU 拷贝与隐式同步
+        self._sid_tensor = torch.zeros(1, device=self.device, dtype=torch.long)
+        self._plen_cache = {}
 
         rate = float(index_rate or 0.0)
         if rate != 0.0 and index_path and os.path.isfile(index_path):
@@ -541,8 +557,11 @@ class FastRVC(rvc_for_realtime.RVC):
         rpad_v = min(4, max(0, p_len - (sh_v + rl_v)))
         fp32_flag = int(bool(getattr(self, "vocoder_fp32", True)))
         feats_dec = feats.float() if fp32_flag else feats
-        p_len_tensor = torch.LongTensor([p_len]).to(self.device)
-        sid = torch.LongTensor([0]).to(self.device)
+        p_len_tensor = self._plen_cache.get(p_len)
+        if p_len_tensor is None:
+            p_len_tensor = torch.tensor([p_len], device=self.device, dtype=torch.long)
+            self._plen_cache[p_len] = p_len_tensor
+        sid = self._sid_tensor
         with torch.no_grad():
             if self.if_f0 == 1:
                 infered_audio = run_cuda_graph(
@@ -575,7 +594,14 @@ class FastRVC(rvc_for_realtime.RVC):
                     beta=14.769656459379492,
                     dtype=torch.float32,
                 ).to(self.device)
-            infered_audio = self.resample_kernel[upp_res](
-                infered_audio[:, : return_length * upp_res]
-            )
-        return infered_audio.squeeze()
+            need_in = return_length * upp_res
+            if infered_audio.shape[-1] < need_in:
+                infered_audio = F.pad(infered_audio, (0, need_in - infered_audio.shape[-1]))
+            infered_audio = self.resample_kernel[upp_res](infered_audio[:, :need_in])
+        out_1d = infered_audio.squeeze()
+        expected_len = int(return_length) * (int(self.tgt_sr) // 100)
+        if out_1d.shape[0] < expected_len:
+            out_1d = F.pad(out_1d, (0, expected_len - out_1d.shape[0]))
+        elif out_1d.shape[0] > expected_len:
+            out_1d = out_1d[:expected_len]
+        return out_1d

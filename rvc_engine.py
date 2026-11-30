@@ -50,7 +50,7 @@ class EngineConfig:
         self.index_rate = 0.0
         self.f0method = "rmvpe"
         self.sg_hostapi = ""
-        self.wasapi_exclusive = False
+        self.sg_wasapi_exclusive = False
         self.sg_input_device = ""
         self.sg_output_device = ""
 
@@ -480,7 +480,7 @@ class VoiceEngine:
                     + look_s
                 )
                 if getattr(self.cfg, "I_noise_reduce", False):
-                    delay += GTCRNDenoiser.ALGO_DELAY_S if self._use_ai_input_nr() else sola_s
+                    delay += (GTCRNDenoiser.ALGO_DELAY_S + 0.010) if self._use_ai_input_nr() else sola_s
             except Exception:
                 delay = 0.0
         rvc = getattr(self, "rvc", None)
@@ -1461,7 +1461,7 @@ class VoiceEngine:
         self.lookahead_frame_16k = 160 * self.lookahead_frame // self.zc
         self.input_wav = torch.zeros(
             self.extra_frame
-            + self.crossfade_frame
+            + self.sola_buffer_frame
             + self.sola_search_frame
             + self.block_frame
             + self.lookahead_frame,
@@ -1587,6 +1587,11 @@ class VoiceEngine:
             self.nr_buffer.zero_()
             self.rvc.cache_pitch.zero_()
             self.rvc.cache_pitchf.zero_()
+            if hasattr(self.rvc, "_conf_pitch_ref_semi"):
+                self.rvc._conf_pitch_ref_semi = None
+                self.rvc._conf_ref_stale_blocks = 0
+            if hasattr(self.rvc, "cache_noise_z") and self.rvc.cache_noise_z is not None:
+                self.rvc.cache_noise_z.normal_()
 
 
     def start_stream(self):
@@ -1880,7 +1885,8 @@ class VoiceEngine:
                 lambda audio: self.resampler(audio),
                 resample_input,
             )[160:]
-            new_16k = res_16k[-self.block_frame_16k :].detach().cpu().numpy()
+            # 取左右各有 10ms (160 点) Kaiser 过渡带的纯净中间段，避免右边界零填充振铃喂入 GTCRN 状态
+            new_16k = res_16k[: self.block_frame_16k].detach().cpu().numpy()
             clean_16k = self.ai_denoiser.process(new_16k)
             self.input_wav_res[-self.block_frame_16k :] = torch.from_numpy(clean_16k).to(
                 self.rvc_config.device
@@ -1948,12 +1954,16 @@ class VoiceEngine:
                     lambda audio: self.resampler2(audio),
                     infer_wav,
                 )
+            need_len = self.block_frame + self.sola_buffer_frame + self.sola_search_frame
+            if infer_wav.shape[0] < need_len:
+                infer_wav = F.pad(infer_wav, (0, need_len - infer_wav.shape[0]))
+            elif infer_wav.shape[0] > need_len:
+                infer_wav = infer_wav[:need_len]
         elif self.cfg.I_noise_reduce and not use_ai_nr:
-            end_im = self.extra_frame + self.block_frame + self.sola_buffer_frame + self.sola_search_frame
-            infer_wav = self.input_wav_denoise[self.extra_frame : end_im].clone()
+            # 原声直通取最新采样段，避免前瞻延迟与 SOLA 搜索导致的相位重影
+            infer_wav = self.input_wav_denoise[-self.block_frame - self.sola_buffer_frame :].clone()
         else:
-            end_im = self.extra_frame + self.block_frame + self.sola_buffer_frame + self.sola_search_frame
-            infer_wav = self.input_wav[self.extra_frame : end_im].clone()
+            infer_wav = self.input_wav[-self.block_frame - self.sola_buffer_frame :].clone()
         infer_ms = (time.perf_counter() - infer_started) * 1000.0
         # output noise reduction
         if self.cfg.O_noise_reduce and self.function == "vc" and not silence_bypass:
@@ -2017,8 +2027,8 @@ class VoiceEngine:
             and hasattr(self.rvc, "cache_pitchf")
         ):
             infer_wav = self._apply_breath_tamer(infer_wav)
-        # SOLA algorithm from https://github.com/yxlllc/DDSP-SVC（静音缓冲免瞎搜噪声峰）
-        if silence_bypass or float(torch.dot(self.sola_buffer, self.sola_buffer)) < 1e-6:
+        # SOLA algorithm from https://github.com/yxlllc/DDSP-SVC（静音缓冲与原声直通免搜相位偏移）
+        if silence_bypass or self.function != "vc" or float(torch.dot(self.sola_buffer, self.sola_buffer)) < 1e-6:
             sola_offset = 0
         else:
             conv_input = infer_wav[

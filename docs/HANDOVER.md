@@ -1,7 +1,7 @@
 # RVC Studio 项目简介与交接文档
 
 最后更新：2026-12-01
-当前主线版本：v3.0.6（界面标识；自 `v3.0.1` 起统一按 `+0.0.1` 逐版递增：`v3.0.2` → … → `v3.0.5` → `v3.0.6` …）
+当前主线版本：v3.0.7（界面标识；自 `v3.0.1` 起统一按 `+0.0.1` 逐版递增：`v3.0.2` → … → `v3.0.6` → `v3.0.7` …）
 
 ---
 
@@ -51,8 +51,8 @@ RVC 根目录/
 GitHub   https://github.com/Mavic-png/rvc-ui-
 上游     https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI
 分支     main
-代码基线 v2.7 beta（基于 2f9508d 之后的修复）
-Release  v2.7-beta（tag 指向 17dd775，落后 main 多个提交）
+当前版本 v3.0.7（严格按 +0.0.1 逐版递增并与 GitHub Release 同步）
+Release  v3.0.7
 ```
 
 ### 提交历史（近期基准）
@@ -219,11 +219,18 @@ e8ebb77  feat(engine): 回调/推理延迟统计、溢出计数与异常日志
 - **广播级重采样 + 20 ms 宽窗 SOLA + 前瞻上下文**：`rvc_engine.py` 与 `fast_rtrvc.py` 全部升级 `sinc_interp_kaiser (width=16, rolloff=0.975)`；`sola_search_frame = 2 * zc`（20 ms，覆盖低至 50 Hz）；新增 `lookahead_time`（`0–100 ms`）及「性能与日志」页 `极速 (0ms) | 均衡 (30ms) | 高音质 (60ms)` 预设
 - **句尾持续气口柔化 + 稳声优化**：`rvc_engine.py` 新增纯 GPU 110 ms 居中持续清音检测 `_apply_breath_tamer()`（仅对 ≥ 110 ms 低电平句尾换气下压 `-9.5 dB`，≤ 80 ms 字词清辅音零损失，受「智能稳声」联动控制）；输入 AGC 门槛调至 `-42 dBFS`、增益上限 `2.9×`
 
+### 4.11 v3.0.7 新增（源码深度审查 Bug 修复与边界加固）
+
+- **修复 GTCRN 输入重采样右边界振铃（`rvc_engine.py`）**：`use_ai_nr` 分支改取左右各保留 10 ms（160 点）Kaiser-Sinc 过渡带的纯净中间段 `res_16k[:self.block_frame_16k]`，消除重采样右边缘零填充衰减脉冲送入有状态 GTCRN 导致的周期性微抖动，并同步在 `status()` 准确补计 +10 ms 算法延迟
+- **加固无 F0 模型与负共振峰边界长度（`tools/fast_rtrvc.py` & `rvc_engine.py`）**：`_patch_net_g_hifi` 改用 `math.ceil` 计算 `n_res_dec` 并在解码后按 `o.shape[-1] // n_res_dec` 兜底推断 `upp`（彻底兼容无 `dec.upp` 属性的 nono 模型），同时在 `FastRVC.infer()` 末尾与 `resampler2` 输出后增加精确长度齐平保护，杜绝负共振峰 + 右前瞻偶发差 1–2 采样导致 SOLA 越界停流
+- **修复 `crossfade_time > 0.04s` 隐性滞后与原声直通相位重影（`rvc_engine.py`）**：`input_wav` 分配统一改用 `sola_buffer_frame`（消除默认 0.05 s crossfade 多出 10 ms 排队延迟）；`im` 原声直通改取最新采样段并跳过 SOLA 搜索，消除滞后与相位重影
+- **预热状态清理 + 模型预设解耦 + GPU 张量缓存**：`prewarm_cuda_graph` 结束时重置 `_conf_pitch_ref_semi` 与 `cache_noise_z`，避免 220 Hz 预热测试音污染首 2 秒 RMVPE 置信度参考；`model_presets` 仅保存声线类滑块（`VOICE_PRESET_KEYS`），运行中切换模型不再误改缓冲/增益并误弹重启提示；缓存 `FastRVC` 的 `_sid_tensor` / `_plen_cache` 并统一 `EngineConfig.sg_wasapi_exclusive` 命名
+
 ---
 
-## 5. 音质诊断的使用
+## 5. 音质诊断（历史模块归档）
 
-主界面 → 「音质诊断」。
+> 注：`v3.0.2` 起已移除主界面「音质诊断」旧弹窗与回调 `AudioDiagnostics.feed()` 负载，日常延迟/溢出/负载观测已统一收敛至左侧栏「性能与日志」页，试听自检改为「主控台 → 试听」内存直出耳机；`audio_diagnostics.py` 仅作为离线分析工具留存。
 
 ```
 1. 先在主界面点「开始音频转换」
@@ -371,14 +378,14 @@ Index Rate：0 / 0.25 / 0.5 / 0.75
 | 音量波动明显 | 输入 AGC |
 | 停顿底噪明显 | 带 Attack/Release/Hold 的噪声门 |
 
-### 8.3 暂不优先
+### 8.3 后续可选路线（暂不优先）
 
-- 完整输出 EQ、压缩器
-- A/B 盲听
-- 按进程自动切换
-- 系统托盘/全局快捷键
+- 完整多段输出 EQ、动态压缩器
+- 按进程自动切换模型预设
+- 独立拆分 `rvc_studio_qt.py`（`ui/` 子包）与自动化 `tests/` 流水线
+- CUDA Crash Guard 启动哨兵自动降级安全模式
 
-这些不解决当前的电音感根因，等诊断结论出来再排期。
+> 注：早期列入“暂不优先”的系统托盘（`TrayPopover`）与 Windows 原生全局快捷键（`RegisterHotKey`）已于 `v3.0.3`–`v3.0.4` 完整上线。
 
 ---
 
@@ -388,8 +395,8 @@ Index Rate：0 / 0.25 / 0.5 / 0.75
 
 仅修改仓库不会改变实际运行版本，每次改完代码后需同步以下文件到 RVC 根目录：
 
-- `rvc_engine.py`、`rvc_studio_qt.py`、`audio_diagnostics.py`
-- `run.bat`、`go-rvc-studio-qt-safe.bat`
+- `rvc_engine.py`、`rvc_studio_qt.py`、`run.bat`、`go-rvc-studio-qt-safe.bat`
+- `tools\fast_rtrvc.py`、`tools\gtcrn_denoiser.py`、`tools\denoise\gtcrn_simple.onnx`
 - `tools\cuda_graph.py`、`tools\file_io.py`、`tools\torchgate\`
 
 PowerShell 同步示例（将 `$inst` 替换为你的 RVC 根目录）：
@@ -397,7 +404,7 @@ PowerShell 同步示例（将 `$inst` 替换为你的 RVC 根目录）：
 ```powershell
 $repo = 'F:\rvc\rvc-studio'
 $inst = 'F:\rvc\RVC20260723Nvidia\RVC20260718Nvidia'
-Copy-Item "$repo\rvc_engine.py","$repo\rvc_studio_qt.py","$repo\audio_diagnostics.py","$repo\run.bat","$repo\go-rvc-studio-qt-safe.bat" -Destination $inst -Force
+Copy-Item "$repo\rvc_engine.py","$repo\rvc_studio_qt.py","$repo\run.bat","$repo\go-rvc-studio-qt-safe.bat" -Destination $inst -Force
 Copy-Item "$repo\tools\*" -Destination "$inst\tools" -Recurse -Force
 ```
 
@@ -415,16 +422,11 @@ runtime\pythonw.exe -X utf8 rvc_studio_qt.py
 
 ```powershell
 git status --short
-git add rvc_engine.py rvc_studio_qt.py audio_diagnostics.py README.md .gitignore docs/ tools/ run.bat go-rvc-studio-qt-safe.bat
+git add rvc_engine.py rvc_studio_qt.py README.md .gitignore docs/ tools/ screenshots/ run.bat go-rvc-studio-qt-safe.bat
 git commit -m "..."
 git push origin main
-```
-
-补发包含最新修复的测试版 tag（GitHub Release 目前仅 tag + 说明，不带二进制资产）：
-
-```powershell
-git tag -a v2.7-beta.1 -m "v2.7 beta.1"
-git push origin v2.7-beta.1
+git tag -a v3.0.7 -m "RVC Studio v3.0.7"
+git push origin v3.0.7
 ```
 
 ---
@@ -432,12 +434,11 @@ git push origin v2.7-beta.1
 ## 10. 接手快速检查清单
 
 - [ ] 确认运行的是 RVC 安装目录里的文件，而不是仓库副本
-- [ ] 确认 `audio_diagnostics.py`、`tools/` 与启动脚本已同步到 RVC 根目录
-- [ ] 启动后标题显示 `v2.7 beta`
-- [ ] 开始音频转换，确认状态卡片有 `P95/P99`
-- [ ] 打开音质诊断，确认采集块数增加
-- [ ] 录 5 秒，确认 `diagnostics/` 生成双声道 WAV + 完整 JSON
-- [ ] 拔掉麦克风，确认停止并提示
+- [ ] 确认 `tools\`（含 `fast_rtrvc.py`、`gtcrn_denoiser.py`、`denoise\gtcrn_simple.onnx`、`cuda_graph.py`）与启动脚本已同步到 RVC 根目录
+- [ ] 启动后标题显示 `RVC Studio v3.0.7`
+- [ ] 开始音频转换，确认「性能与日志」页显示 `P95/P99`、负载率与 `FP32 · GPU / 无索引` 状态
+- [ ] 运行中切回「原声」确认无回声重影，热切模型不误改缓冲参数且不弹重启警告
+- [ ] 拔掉麦克风，确认自动停流并提示
 - [ ] 关闭程序，确认 `rvc_studio_qt_settings.json` 有效且生成 `.bak`
 
 ---

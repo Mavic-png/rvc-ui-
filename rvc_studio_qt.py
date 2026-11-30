@@ -81,6 +81,10 @@ os.makedirs(LOGS_DIR, exist_ok=True)
 SETTINGS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                              "rvc_studio_qt_settings.json")
 BUFFER_KEYS = {"block_time", "crossfade_length", "extra_time", "lookahead_time"}
+VOICE_PRESET_KEYS = {
+    "pitch", "formant", "index_rate", "rms_mix_rate",
+    "protect", "deess", "eq_high", "voice_sim",
+}
 
 APP_LOG = os.path.join(LOGS_DIR, "rvc_studio_app.log")
 LOGGER = logging.getLogger("rvc_studio")
@@ -1993,7 +1997,7 @@ class Studio(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("RVC Studio v3.0.6")
+        self.setWindowTitle("RVC Studio v3.0.7")
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.resize(1004, 694)
@@ -2347,7 +2351,7 @@ class Studio(QMainWindow):
         brand.setSpacing(1)
         t = QLabel("RVC Studio")
         t.setObjectName("brandTitle")
-        s = QLabel("Voice Workbench · v3.0.6")
+        s = QLabel("Voice Workbench · v3.0.7")
         s.setObjectName("sectionHint")
         brand.addWidget(t)
         brand.addWidget(s)
@@ -3308,7 +3312,9 @@ class Studio(QMainWindow):
     def _capture_preset(self, name):
         if not name:
             return
-        self.model_presets[name] = {k: s.value() for k, s in self.sliders.items()}
+        self.model_presets[name] = {
+            k: s.value() for k, s in self.sliders.items() if k in VOICE_PRESET_KEYS
+        }
 
     def _apply_preset(self, name):
         preset = self.model_presets.get(name)
@@ -3318,6 +3324,8 @@ class Studio(QMainWindow):
         self._preset_guard = True
         try:
             for k, v in preset.items():
+                if k not in VOICE_PRESET_KEYS:
+                    continue
                 s = self.sliders.get(k)
                 if s is not None:
                     s.setValue(int(v))
@@ -3331,7 +3339,9 @@ class Studio(QMainWindow):
         name = getattr(self, "_current_model", "")
         if not name:
             return
-        self.model_presets[name] = {k: s.value() for k, s in self.sliders.items()}
+        self.model_presets[name] = {
+            k: s.value() for k, s in self.sliders.items() if k in VOICE_PRESET_KEYS
+        }
         self._update_preset_label(True)
 
     def _update_preset_label(self, saved):
@@ -3378,7 +3388,8 @@ class Studio(QMainWindow):
             self.engine.set_auto_gain(bool(checked))
 
     def _on_slider(self, key, raw):
-        self._remember_preset()
+        if key in VOICE_PRESET_KEYS:
+            self._remember_preset()
         if key == "voice_sim":
             if self.engine is not None:
                 self.engine.set_voice_sim(raw / 100.0)
@@ -3407,9 +3418,7 @@ class Studio(QMainWindow):
             self._formant_timer.start(150)
             return
         scale = {"formant": 100.0, "index_rate": 100.0, "rms_mix_rate": 100.0,
-                 "protect": 100.0, "deess": 100.0, "block_time": 100.0,
-                 "crossfade_length": 100.0, "extra_time": 100.0,
-                 "lookahead_time": 100.0}.get(key)
+                 "protect": 100.0, "deess": 100.0}.get(key)
         if scale:
             raw = raw / scale
         try:
@@ -3688,7 +3697,7 @@ class Studio(QMainWindow):
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
         tray = QSystemTrayIcon(app_icon, self)
-        tray.setToolTip("RVC Studio v3.0.6")
+        tray.setToolTip("RVC Studio v3.0.7")
         self._tray_popover = TrayPopover(self, app_icon)
         tray.activated.connect(self._on_tray_activated)
         tray.show()
