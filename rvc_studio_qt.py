@@ -1997,7 +1997,7 @@ class Studio(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("RVC Studio v3.0.7")
+        self.setWindowTitle("RVC Studio v3.0.8")
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.resize(1004, 694)
@@ -2026,6 +2026,7 @@ class Studio(QMainWindow):
         self.pinned_models = []
         self.model_aliases = {}
         self._all_models = []
+        self._active_route = None
         self.theme = "light"
         self._current_model = ""
         self._preset_guard = False
@@ -2351,7 +2352,7 @@ class Studio(QMainWindow):
         brand.setSpacing(1)
         t = QLabel("RVC Studio")
         t.setObjectName("brandTitle")
-        s = QLabel("Voice Workbench · v3.0.7")
+        s = QLabel("Voice Workbench · v3.0.8")
         s.setObjectName("sectionHint")
         brand.addWidget(t)
         brand.addWidget(s)
@@ -2831,7 +2832,16 @@ class Studio(QMainWindow):
         self.lbl_sr.setObjectName("hint")
         row.addWidget(self.lbl_sr)
         row.addStretch(1)
+        self.lbl_dev_restart = QLabel("设备设置已修改，重启变声后生效")
+        self.lbl_dev_restart.setObjectName("amberHint")
+        self.lbl_dev_restart.setVisible(False)
+        row.addWidget(self.lbl_dev_restart)
         card_lay.addLayout(row)
+        for cb in (self.host_combo, self.in_combo, self.out_combo):
+            cb.currentIndexChanged.connect(self._on_device_setting_changed)
+        self.chk_wasapi.toggled.connect(self._on_device_setting_changed)
+        self.rb_sr_model.toggled.connect(self._on_device_setting_changed)
+        self.rb_sr_dev.toggled.connect(self._on_device_setting_changed)
         lay.addWidget(f)
 
         hk_card, hk_lay = card("全局快捷键与系统托盘", "游戏全屏时生效 · 无键盘钩子不触反作弊")
@@ -3035,9 +3045,12 @@ class Studio(QMainWindow):
         nr_row.setSpacing(18)
         self.chk_in_nr = QCheckBox("输入 AI 降噪 (GTCRN)")
         self.chk_in_nr.setToolTip(
-            "16 kHz 因果轻量 AI 降噪（~32 dB 底噪抑制、无水声伪影；权重缺失时自动回退 TorchGate）"
+            "16 kHz 因果轻量 AI 降噪（~32 dB 底噪抑制、无水声伪影；运行中实时热生效，权重缺失时回退 TorchGate）"
         )
         self.chk_out_nr = QCheckBox("输出降噪 (TorchGate)")
+        self.chk_out_nr.setToolTip("后级频谱门限降噪（运行中实时热生效）")
+        self.chk_in_nr.toggled.connect(lambda on: self._on_nr_toggled(in_nr=on))
+        self.chk_out_nr.toggled.connect(lambda on: self._on_nr_toggled(out_nr=on))
         self.lbl_restart = QLabel("缓冲参数已修改，重启音频后生效")
         self.lbl_restart.setObjectName("amberHint")
         self.lbl_restart.setVisible(False)
@@ -3381,11 +3394,23 @@ class Studio(QMainWindow):
                 s.setValue(int(val))
         self._sync_latency_preset()
         if self.running:
+            self.lbl_restart.setText("缓冲参数已修改，重启音频后生效")
             self.lbl_restart.setVisible(True)
 
     def _on_auto_gain_toggled(self, checked):
         if self.engine is not None and hasattr(self.engine, "set_auto_gain"):
             self.engine.set_auto_gain(bool(checked))
+
+    def _on_nr_toggled(self, in_nr=None, out_nr=None):
+        if self.engine is not None and hasattr(self.engine, "set_noise_reduce"):
+            try:
+                self.engine.set_noise_reduce(in_nr=in_nr, out_nr=out_nr)
+            except Exception:
+                pass
+
+    def _on_device_setting_changed(self, *_args):
+        if self.running and hasattr(self, "lbl_dev_restart"):
+            self.lbl_dev_restart.setVisible(True)
 
     def _on_slider(self, key, raw):
         if key in VOICE_PRESET_KEYS:
@@ -3408,6 +3433,7 @@ class Studio(QMainWindow):
         if key in BUFFER_KEYS:
             self._sync_latency_preset()
             if self.running:
+                self.lbl_restart.setText("缓冲参数已修改，重启音频后生效")
                 self.lbl_restart.setVisible(True)
             return
         if not self.running:
@@ -3697,7 +3723,7 @@ class Studio(QMainWindow):
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
         tray = QSystemTrayIcon(app_icon, self)
-        tray.setToolTip("RVC Studio v3.0.7")
+        tray.setToolTip("RVC Studio v3.0.8")
         self._tray_popover = TrayPopover(self, app_icon)
         tray.activated.connect(self._on_tray_activated)
         tray.show()
@@ -4036,7 +4062,15 @@ class Studio(QMainWindow):
             eng.set_auto_gain(self.chk_auto_gain.isChecked())
         eng.set_gain(self.sliders["input_gain"].value() / 100.0,
                      self.sliders["output_gain"].value() / 100.0)
+        self._active_route = (
+            values["sg_hostapi"],
+            values["sg_input_device"],
+            values["sg_output_device"],
+        )
+        self.lbl_restart.setText("缓冲参数已修改，重启音频后生效")
         self.lbl_restart.setVisible(False)
+        if hasattr(self, "lbl_dev_restart"):
+            self.lbl_dev_restart.setVisible(False)
         self._save_settings()
         self.append_log("加载模型 %s …" % os.path.basename(values["pth_path"]))
         self.btn_start.setEnabled(False)
@@ -4066,6 +4100,7 @@ class Studio(QMainWindow):
 
     def _on_failed(self, message):
         self.running = False
+        self._active_route = None
         self._apply_run_ui(False, "● 启动失败")
         self.append_log("启动失败：%s" % message)
         QMessageBox.warning(self, "启动失败", message)
@@ -4087,6 +4122,9 @@ class Studio(QMainWindow):
         self.wave_out.clear()
         self.wave_in.clear()
         self.running = False
+        self._active_route = None
+        if hasattr(self, "lbl_dev_restart"):
+            self.lbl_dev_restart.setVisible(False)
         self._last_delay_ms = 0
         self.stat_sr.setText("— Hz")
         self.stat_delay.setText("0 ms")
@@ -4101,16 +4139,20 @@ class Studio(QMainWindow):
     def _check_devices(self):
         if not self.running or self.engine is None:
             return
+        route = getattr(self, "_active_route", None)
+        if not route:
+            return
+        host_name, in_dev, out_dev = route
         try:
             import sounddevice as sd
             apis = sd.query_hostapis()
-            hi = self.host_combo.currentIndex()
-            if hi < 0 or hi >= len(apis):
+            api = next((a for a in apis if a.get("name") == host_name), None)
+            if api is None:
                 return
             devs = sd.query_devices()
             input_names = set()
             output_names = set()
-            for di in apis[hi].get("devices", []):
+            for di in api.get("devices", []):
                 if di < 0 or di >= len(devs):
                     continue
                 device = devs[di]
@@ -4118,11 +4160,17 @@ class Studio(QMainWindow):
                     input_names.add(device["name"])
                 if int(device.get("max_output_channels", 0) or 0) > 0:
                     output_names.add(device["name"])
+
+            def _present(target, pool):
+                if target in pool:
+                    return True
+                return any(n.startswith(target) or target.startswith(n) for n in pool)
+
             missing = []
-            if self.in_combo.currentText() not in input_names:
-                missing.append("输入：" + self.in_combo.currentText())
-            if self.out_combo.currentText() not in output_names:
-                missing.append("输出：" + self.out_combo.currentText())
+            if in_dev and not _present(in_dev, input_names):
+                missing.append("输入：" + in_dev)
+            if out_dev and not _present(out_dev, output_names):
+                missing.append("输出：" + out_dev)
             if missing:
                 msg = "音频设备已断开（%s）" % "，".join(missing)
                 self.append_log(msg)
@@ -4133,6 +4181,7 @@ class Studio(QMainWindow):
                 self.lbl_restart.setText("音频设备已断开，请重新选择设备后启动")
                 self.lbl_restart.setVisible(True)
                 self.stop_engine()
+                self._apply_run_ui(False, "● 设备已断开")
                 self.refresh_devices()
         except Exception as exc:  # noqa: BLE001
             try:
@@ -4234,8 +4283,7 @@ class Studio(QMainWindow):
                 self.mini_bar.close()
             except Exception:
                 pass
-        if self.running:
-            self.stop_engine()
+        # 先等待后台启动/热切线程退出，再无条件停流，彻底杜绝预热期间关闭导致声卡流泄漏
         if self.worker is not None:
             try:
                 self.worker.wait(5000)
@@ -4244,6 +4292,13 @@ class Studio(QMainWindow):
         if getattr(self, "_hot_worker", None) is not None:
             try:
                 self._hot_worker.wait(3000)
+            except Exception:
+                pass
+        if self.running:
+            self.stop_engine()
+        elif self.engine is not None:
+            try:
+                self.engine.stop_stream()
             except Exception:
                 pass
         super().closeEvent(event)

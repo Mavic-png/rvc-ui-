@@ -216,6 +216,7 @@ class VoiceEngine:
         self.cfg = EngineConfig()
         self.rvc_config = Config()
         self.function = "vc"
+        self._last_fn = "vc"
         self.delay_time = 0.0
         self.stream = None
         self.rvc = None
@@ -516,6 +517,31 @@ class VoiceEngine:
 
     def set_function(self, fn):
         self.function = fn if fn in ("vc", "im") else "vc"
+
+    def set_noise_reduce(self, in_nr=None, out_nr=None):
+        """运行中实时热切输入/输出降噪，锁内原子重置状态，无需重启音频流。"""
+        with self._cb_lock:
+            if in_nr is not None:
+                new_in = bool(in_nr)
+                if new_in != bool(getattr(self.cfg, "I_noise_reduce", False)):
+                    self.cfg.I_noise_reduce = new_in
+                    if self.ai_denoiser is not None:
+                        self.ai_denoiser.reset()
+                    if self.nr_buffer is not None:
+                        self.nr_buffer.zero_()
+                    if self.input_wav_denoise is not None and self.input_wav is not None:
+                        self.input_wav_denoise.copy_(self.input_wav)
+            if out_nr is not None:
+                new_out = bool(out_nr)
+                if new_out != bool(getattr(self.cfg, "O_noise_reduce", False)):
+                    self.cfg.O_noise_reduce = new_out
+                    if self.output_buffer is not None:
+                        self.output_buffer.zero_()
+        if in_nr is not None:
+            mode_tag = "GTCRN AI" if self.ai_denoiser is not None else "TorchGate"
+            self._log("输入降噪已%s%s", "开启" if in_nr else "关闭", ("（%s）" % mode_tag) if in_nr else "")
+        if out_nr is not None:
+            self._log("输出降噪已%s", "开启（TorchGate）" if out_nr else "关闭")
 
     def set_muted(self, muted):
         """10 ms 平滑淡入淡出瞬时静音（不影响后台静音试听采集）。"""
@@ -1410,6 +1436,7 @@ class VoiceEngine:
         self._out_gate_gain = 1.0
         self._out_gate_hold = 0
         self._silent_samples = 0
+        self._last_fn = self.function
         self.deesser = DeEsser(self.cfg.samplerate)
         self.deesser.set_amount(self.deesser_amount)
         self.zc = self.cfg.samplerate // 100
@@ -1875,6 +1902,17 @@ class VoiceEngine:
         self.input_wav_res[: -self.block_frame_16k] = self.input_wav_res[
             self.block_frame_16k :
         ].clone()
+        # 模式切换（原声 im -> 变声 vc）时重置降噪流状态，避免陈旧缓存造成杂音与断层
+        cur_fn = self.function
+        if cur_fn != getattr(self, "_last_fn", cur_fn):
+            if cur_fn == "vc":
+                if self.ai_denoiser is not None:
+                    self.ai_denoiser.reset()
+                if self.nr_buffer is not None:
+                    self.nr_buffer.zero_()
+                if self.input_wav_denoise is not None and self.input_wav is not None:
+                    self.input_wav_denoise.copy_(self.input_wav)
+            self._last_fn = cur_fn
         # input noise reduction and resampling
         use_ai_nr = self._use_ai_input_nr()
         if use_ai_nr:
@@ -1891,7 +1929,7 @@ class VoiceEngine:
             self.input_wav_res[-self.block_frame_16k :] = torch.from_numpy(clean_16k).to(
                 self.rvc_config.device
             )
-        elif self.cfg.I_noise_reduce:
+        elif self.cfg.I_noise_reduce and cur_fn == "vc":
             self.input_wav_denoise[: -self.block_frame] = self.input_wav_denoise[
                 self.block_frame :
             ].clone()
@@ -1959,10 +1997,8 @@ class VoiceEngine:
                 infer_wav = F.pad(infer_wav, (0, need_len - infer_wav.shape[0]))
             elif infer_wav.shape[0] > need_len:
                 infer_wav = infer_wav[:need_len]
-        elif self.cfg.I_noise_reduce and not use_ai_nr:
-            # 原声直通取最新采样段，避免前瞻延迟与 SOLA 搜索导致的相位重影
-            infer_wav = self.input_wav_denoise[-self.block_frame - self.sola_buffer_frame :].clone()
         else:
+            # 原声直通（im）直接取最新输入采样，不经 TorchGate 残留缓冲与 SOLA 搜索
             infer_wav = self.input_wav[-self.block_frame - self.sola_buffer_frame :].clone()
         infer_ms = (time.perf_counter() - infer_started) * 1000.0
         # output noise reduction

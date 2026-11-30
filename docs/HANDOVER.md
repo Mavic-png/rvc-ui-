@@ -1,7 +1,7 @@
 # RVC Studio 项目简介与交接文档
 
 最后更新：2026-12-01
-当前主线版本：v3.0.7（界面标识；自 `v3.0.1` 起统一按 `+0.0.1` 逐版递增：`v3.0.2` → … → `v3.0.6` → `v3.0.7` …）
+当前主线版本：v3.0.8（界面标识；自 `v3.0.1` 起统一按 `+0.0.1` 逐版递增：`v3.0.2` → … → `v3.0.7` → `v3.0.8` …）
 
 ---
 
@@ -51,26 +51,11 @@ RVC 根目录/
 GitHub   https://github.com/Mavic-png/rvc-ui-
 上游     https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI
 分支     main
-当前版本 v3.0.7（严格按 +0.0.1 逐版递增并与 GitHub Release 同步）
-Release  v3.0.7
+当前版本 v3.0.8（严格按 +0.0.1 逐版递增并与 GitHub Release 同步）
+Release  v3.0.8
 ```
 
-### 提交历史（近期基准）
-
-```
-bde7b29  docs: 项目简介与 v2.7 beta 交接文档
-2f9508d  fix(diagnostics): RMS 改为整段平均
-a199b66  feat(ui): 诊断录制自动保存到 diagnostics 文件夹
-614b66a  fix(ui): 诊断录制前检查音频流，补充采集块数与录音时长
-40c79ea  feat(ui): 音质诊断加入朗读测试文本与复制按钮
-17dd775  v2.7 beta：音质诊断、设备监控与配置安全（Release tag）
-2377a28  feat(diagnostics): 音质诊断采集、F0 曲线与诊断对话框
-9e45289  feat(ui): 配置原子保存、设备热插拔监控、延迟统计显示与统一日志
-e8ebb77  feat(engine): 回调/推理延迟统计、溢出计数与异常日志
-44c5b02  v2.6（上一版基线）
-```
-
-注意：`v2.7-beta` 的 tag 仍停在 `17dd775`，未包含自动保存、RMS 平均与本轮诊断修复；若要对外发布新 beta，需要打新 tag（如 `v2.7-beta.1`）。本机安装路径与历史 `.bak` 备份见文末「[11. 本机环境速查](#11-本机环境速查)」。
+> 注：早期 `v2.6–v2.7 beta` 历史提交基准已归档保留于 Git 历史，本机安装路径与回滚说明见文末「[11. 本机环境速查](#11-本机环境速查)」。
 
 ---
 
@@ -78,9 +63,11 @@ e8ebb77  feat(engine): 回调/推理延迟统计、溢出计数与异常日志
 
 | 文件 / 路径 | 职责 |
 |---|---|
-| `rvc_studio_qt.py` | 全部界面、控件、状态卡片、诊断对话框、设置原子加载/保存 |
-| `rvc_engine.py` | 音频设备、音频回调、RVC 推理、SOLA、降噪、EQ、限幅、延迟统计 |
-| `audio_diagnostics.py` | 单声道峰值/RMS/削波/静音/F0 统计、录制双声道 WAV、导出 JSON |
+| `rvc_studio_qt.py` | 全部桌面界面、双主题与径向过渡、Mini 悬浮条、托盘卡片、全局热键、设置原子加载/保存 |
+| `rvc_engine.py` | 10 ms 异步环形缓冲回调、RVC 推理调度、20 ms SOLA、实时降噪热切、气口柔化、EQ、限幅、延迟统计 |
+| `tools/fast_rtrvc.py` | 子类化加速引擎（GPU FP16 索引、中文路径、RMVPE 置信度门控、清音保护、FP32/相位锁相运行时热补丁） |
+| `tools/gtcrn_denoiser.py` | 16 kHz 因果轻量 AI 输入降噪器（配合 `tools/denoise/gtcrn_simple.onnx`） |
+| `audio_diagnostics.py` | 历史离线单声道峰值/RMS/F0 分析模块（`v3.0.2` 起主界面不再调用） |
 | `tools/cuda_graph.py` | CUDA Graph 抓图上限（默认 16）、同步淘汰与失败退回 eager |
 | `tools/file_io.py` | 文本读取编码兼容辅助 |
 | `tools/torchgate/` | 实时降噪门限模块 |
@@ -225,6 +212,13 @@ e8ebb77  feat(engine): 回调/推理延迟统计、溢出计数与异常日志
 - **加固无 F0 模型与负共振峰边界长度（`tools/fast_rtrvc.py` & `rvc_engine.py`）**：`_patch_net_g_hifi` 改用 `math.ceil` 计算 `n_res_dec` 并在解码后按 `o.shape[-1] // n_res_dec` 兜底推断 `upp`（彻底兼容无 `dec.upp` 属性的 nono 模型），同时在 `FastRVC.infer()` 末尾与 `resampler2` 输出后增加精确长度齐平保护，杜绝负共振峰 + 右前瞻偶发差 1–2 采样导致 SOLA 越界停流
 - **修复 `crossfade_time > 0.04s` 隐性滞后与原声直通相位重影（`rvc_engine.py`）**：`input_wav` 分配统一改用 `sola_buffer_frame`（消除默认 0.05 s crossfade 多出 10 ms 排队延迟）；`im` 原声直通改取最新采样段并跳过 SOLA 搜索，消除滞后与相位重影
 - **预热状态清理 + 模型预设解耦 + GPU 张量缓存**：`prewarm_cuda_graph` 结束时重置 `_conf_pitch_ref_semi` 与 `cache_noise_z`，避免 220 Hz 预热测试音污染首 2 秒 RMVPE 置信度参考；`model_presets` 仅保存声线类滑块（`VOICE_PRESET_KEYS`），运行中切换模型不再误改缓冲/增益并误弹重启提示；缓存 `FastRVC` 的 `_sid_tensor` / `_plen_cache` 并统一 `EngineConfig.sg_wasapi_exclusive` 命名
+
+### 4.12 v3.0.8 新增（交互闭环与生命周期边界修复）
+
+- **输入/输出降噪零重启热切换**：`VoiceEngine.set_noise_reduce()` 在 `_cb_lock` 内原子更新开关并重置 `ai_denoiser` / `nr_buffer` / `input_wav_denoise` / `output_buffer`；UI 将 `chk_in_nr` / `chk_out_nr` 的 `toggled` 信号直接绑定至该方法，运行中勾选即刻生效
+- **修复开降噪下 `vc ↔ im` 秒切缓冲陈旧**：`im` 原声直通跳过 TorchGate 历史缓冲直接输出最新采样；`_process_block` 跟踪 `_last_fn`，检测到 `im → vc` 切换时自动重置 `ai_denoiser` 与 `nr_buffer`，消除切回变声时的旧状态杂音
+- **修复 `lbl_restart` 文案污染与设备监控耦合**：`start_engine()` 锁定 `self._active_route = (host, in_dev, out_dev)`，`_check_devices()` 仅监控实际运行路由并在断连时于主控台显示 `● 设备已断开`；调整缓冲滑块时显式恢复缓冲重启文案，「音频设备」页新增运行中修改路由的 `lbl_dev_restart` 提示
+- **修复预热期间关闭退出流泄漏竞态**：`closeEvent()` 改为先等待 `EngineWorker` 与热切线程退出，再无条件执行 `stop_engine()` / `engine.stop_stream()`，杜绝预热尚未结束时点关闭导致的声卡流遗留
 
 ---
 
@@ -435,7 +429,7 @@ git push origin v3.0.7
 
 - [ ] 确认运行的是 RVC 安装目录里的文件，而不是仓库副本
 - [ ] 确认 `tools\`（含 `fast_rtrvc.py`、`gtcrn_denoiser.py`、`denoise\gtcrn_simple.onnx`、`cuda_graph.py`）与启动脚本已同步到 RVC 根目录
-- [ ] 启动后标题显示 `RVC Studio v3.0.7`
+- [ ] 启动后标题显示 `RVC Studio v3.0.8`
 - [ ] 开始音频转换，确认「性能与日志」页显示 `P95/P99`、负载率与 `FP32 · GPU / 无索引` 状态
 - [ ] 运行中切回「原声」确认无回声重影，热切模型不误改缓冲参数且不弹重启警告
 - [ ] 拔掉麦克风，确认自动停流并提示
