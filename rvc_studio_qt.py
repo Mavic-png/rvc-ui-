@@ -80,7 +80,7 @@ os.makedirs(WEIGHTS_DIR, exist_ok=True)
 os.makedirs(LOGS_DIR, exist_ok=True)
 SETTINGS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                              "rvc_studio_qt_settings.json")
-BUFFER_KEYS = {"block_time", "crossfade_length", "extra_time"}
+BUFFER_KEYS = {"block_time", "crossfade_length", "extra_time", "lookahead_time"}
 
 APP_LOG = os.path.join(LOGS_DIR, "rvc_studio_app.log")
 LOGGER = logging.getLogger("rvc_studio")
@@ -1993,7 +1993,7 @@ class Studio(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("RVC Studio v3.0.5")
+        self.setWindowTitle("RVC Studio v3.0.6")
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.resize(1004, 694)
@@ -2347,7 +2347,7 @@ class Studio(QMainWindow):
         brand.setSpacing(1)
         t = QLabel("RVC Studio")
         t.setObjectName("brandTitle")
-        s = QLabel("Voice Workbench · v3.0.5")
+        s = QLabel("Voice Workbench · v3.0.6")
         s.setObjectName("sectionHint")
         brand.addWidget(t)
         brand.addWidget(s)
@@ -3001,9 +3001,9 @@ class Studio(QMainWindow):
         self._lat_presets = []
         buf_btns = []
         for label, vals, tip in (
-            ("极速", (10, 4, 100), "0.10s 采样 / 1.00s 上下文（配合 WASAPI 异步流约 ~200ms 延迟，适合开黑）"),
-            ("均衡", (16, 4, 140), "0.16s 采样 / 1.40s 上下文（日常推荐）"),
-            ("高稳", (25, 5, 200), "0.25s 采样 / 2.00s 上下文（极稳抗抖动）"),
+            ("极速", (10, 4, 100, 0), "0.10s 采样 / 1.00s 上下文 / 0 ms 前瞻（最低延迟开黑）"),
+            ("均衡", (16, 4, 160, 3), "0.16s 采样 / 1.60s 上下文 / 30 ms 前瞻（日常音质推荐）"),
+            ("高音质", (25, 5, 250, 6), "0.25s 采样 / 2.50s 上下文 / 60 ms 前瞻（唱歌/直播直逼离线音质）"),
         ):
             pb = QPushButton(label)
             pb.setToolTip(tip)
@@ -3019,9 +3019,12 @@ class Studio(QMainWindow):
         gb = QGridLayout()
         gb.setHorizontalSpacing(22)
         gb.setVerticalSpacing(12)
-        gb.addWidget(self.slider_tile("block_time", "采样长度", 2, 150, 30, lambda v: "%.2f" % (v / 100), " s"), 0, 0)
-        gb.addWidget(self.slider_tile("crossfade_length", "淡入淡出", 1, 15, 4, lambda v: "%.2f" % (v / 100), " s"), 0, 1)
-        gb.addWidget(self.slider_tile("extra_time", "额外推理", 5, 500, 250, lambda v: "%.2f" % (v / 100), " s"), 0, 2)
+        gb.addWidget(self.slider_tile("block_time", "采样长度", 2, 150, 25, lambda v: "%.2f" % (v / 100), " s"), 0, 0)
+        gb.addWidget(self.slider_tile("crossfade_length", "淡入淡出", 1, 15, 5, lambda v: "%.2f" % (v / 100), " s"), 0, 1)
+        gb.addWidget(self.slider_tile("extra_time", "额外推理", 5, 500, 250, lambda v: "%.2f" % (v / 100), " s"), 1, 0)
+        t_la = self.slider_tile("lookahead_time", "前瞻上下文 (音质)", 0, 10, 4, lambda v: str(v * 10), " ms")
+        t_la.setToolTip("右边界前瞻上下文：0 ms 最低延迟，30–60 ms 让 HuBERT/RMVPE/HiFiGAN 获得完整未来语境，显著提升咬字与连贯度")
+        gb.addWidget(t_la, 1, 1)
         l_buf.addLayout(gb)
 
         nr_row = QHBoxLayout()
@@ -3100,8 +3103,9 @@ class Studio(QMainWindow):
                 return
             num = float(m.group())
             scale = {"formant": 100.0, "index_rate": 100.0, "rms_mix_rate": 100.0,
-                     "deess": 100.0, "block_time": 100.0,
-                     "crossfade_length": 100.0, "extra_time": 100.0}.get(k, 1.0)
+                     "protect": 100.0, "deess": 100.0, "block_time": 100.0,
+                     "crossfade_length": 100.0, "extra_time": 100.0,
+                     "lookahead_time": 0.1}.get(k, 1.0)
             raw = max(lo, min(hi, int(round(num * scale))))
             if raw != sl.value():
                 sl.setValue(raw)
@@ -3253,12 +3257,15 @@ class Studio(QMainWindow):
         c1._head_layout.addWidget(f0_bar)
 
         g1 = QGridLayout()
-        g1.setHorizontalSpacing(26)
+        g1.setHorizontalSpacing(22)
         g1.setVerticalSpacing(14)
-        g1.addWidget(self.slider_tile("pitch", "音调 (Pitch)", -24, 24, 13, lambda v: "%+d" % v, " st", True), 0, 0)
-        g1.addWidget(self.slider_tile("formant", "声线粗细 (Formant)", -600, 600, 10, lambda v: "%+.2f" % (v / 100), "", True), 0, 1)
-        g1.addWidget(self.slider_tile("index_rate", "检索占比 (Index)", 0, 100, 0, lambda v: "%.2f" % (v / 100)), 1, 0)
-        g1.addWidget(self.slider_tile("rms_mix_rate", "响度融合 (RMS)", 0, 100, 26, lambda v: "%.2f" % (v / 100)), 1, 1)
+        g1.addWidget(self.slider_tile("pitch", "音调 (Pitch)", -24, 24, 13, lambda v: "%+d" % v, " st", True), 0, 0, 1, 3)
+        g1.addWidget(self.slider_tile("formant", "声线粗细 (Formant)", -600, 600, 10, lambda v: "%+.2f" % (v / 100), "", True), 0, 3, 1, 3)
+        g1.addWidget(self.slider_tile("index_rate", "检索占比 (Index)", 0, 100, 0, lambda v: "%.2f" % (v / 100)), 1, 0, 1, 2)
+        g1.addWidget(self.slider_tile("rms_mix_rate", "响度融合 (RMS)", 0, 100, 26, lambda v: "%.2f" % (v / 100)), 1, 2, 1, 2)
+        t_prot = self.slider_tile("protect", "清音保护 (Protect)", 0, 50, 33, lambda v: "%.2f" % (v / 100))
+        t_prot.setToolTip("离线同源清辅音/气口保护：开索引检索时保护 s/sh/f/t/k 与呼吸声不发糊，0.33 为推荐值，0.50 关闭")
+        g1.addWidget(t_prot, 1, 4, 1, 2)
         l1.addLayout(g1)
         lay.addWidget(c1)
 
@@ -3267,7 +3274,7 @@ class Studio(QMainWindow):
         self.chk_auto_gain = QCheckBox("智能稳声")
         self.chk_auto_gain.setChecked(True)
         self.chk_auto_gain.setStyleSheet("font-size: 11px;")
-        self.chk_auto_gain.setToolTip("自动稳住说话电平 + RMVPE 逐帧置信度防半频塌陷与八度劈叉")
+        self.chk_auto_gain.setToolTip("自动稳住说话电平 + RMVPE 置信度防半频塌陷 + 句尾持续气口柔化")
         self.chk_auto_gain.toggled.connect(self._on_auto_gain_toggled)
         c2._head_layout.addWidget(self.chk_auto_gain)
         c2._head_layout.addSpacing(10)
@@ -3345,17 +3352,19 @@ class Studio(QMainWindow):
             self.sliders["block_time"].value() if "block_time" in self.sliders else -1,
             self.sliders["crossfade_length"].value() if "crossfade_length" in self.sliders else -1,
             self.sliders["extra_time"].value() if "extra_time" in self.sliders else -1,
+            self.sliders["lookahead_time"].value() if "lookahead_time" in self.sliders else -1,
         )
         for pb, vals in self._lat_presets:
             pb.blockSignals(True)
             pb.setChecked(cur == vals)
             pb.blockSignals(False)
 
-    def _apply_latency_preset(self, block_cs, xfade_cs, extra_cs):
+    def _apply_latency_preset(self, block_cs, xfade_cs, extra_cs, lookahead_cs=4):
         for key, val in (
             ("block_time", block_cs),
             ("crossfade_length", xfade_cs),
             ("extra_time", extra_cs),
+            ("lookahead_time", lookahead_cs),
         ):
             s = self.sliders.get(key)
             if s is not None:
@@ -3398,8 +3407,9 @@ class Studio(QMainWindow):
             self._formant_timer.start(150)
             return
         scale = {"formant": 100.0, "index_rate": 100.0, "rms_mix_rate": 100.0,
-                 "deess": 100.0, "block_time": 100.0, "crossfade_length": 100.0,
-                 "extra_time": 100.0}.get(key)
+                 "protect": 100.0, "deess": 100.0, "block_time": 100.0,
+                 "crossfade_length": 100.0, "extra_time": 100.0,
+                 "lookahead_time": 100.0}.get(key)
         if scale:
             raw = raw / scale
         try:
@@ -3678,7 +3688,7 @@ class Studio(QMainWindow):
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
         tray = QSystemTrayIcon(app_icon, self)
-        tray.setToolTip("RVC Studio v3.0.5")
+        tray.setToolTip("RVC Studio v3.0.6")
         self._tray_popover = TrayPopover(self, app_icon)
         tray.activated.connect(self._on_tray_activated)
         tray.show()
@@ -3983,10 +3993,12 @@ class Studio(QMainWindow):
             "formant": self.sliders["formant"].value() / 100.0,
             "index_rate": self.sliders["index_rate"].value() / 100.0,
             "rms_mix_rate": self.sliders["rms_mix_rate"].value() / 100.0,
+            "protect": self.sliders["protect"].value() / 100.0 if "protect" in self.sliders else 0.33,
             "deess": self.sliders["deess"].value() / 100.0,
             "block_time": self.sliders["block_time"].value() / 100.0,
             "crossfade_length": self.sliders["crossfade_length"].value() / 100.0,
             "extra_time": self.sliders["extra_time"].value() / 100.0,
+            "lookahead_time": self.sliders["lookahead_time"].value() / 100.0 if "lookahead_time" in self.sliders else 0.04,
             "pm": self.rb_pm.isChecked(),
             "rmvpe": self.rb_rmvpe.isChecked(),
             "fcpe": self.rb_fcpe.isChecked(),
@@ -4142,8 +4154,9 @@ class Studio(QMainWindow):
             self.stat_overrun.setText("%d / %d" % (ov, uf))
             if hasattr(self, "stat_index"):
                 be = st.get("index_backend", "none")
+                fp = "FP32 · " if st.get("vocoder_fp32") else ""
                 self.stat_index.setText(
-                    "GPU FP16" if be == "gpu_fp16" else ("CPU FAISS" if be == "cpu_faiss" else "关闭")
+                    fp + ("GPU" if be == "gpu_fp16" else ("CPU" if be == "cpu_faiss" else "无索引"))
                 )
             self.lbl_side_stat.setText("运行 · %d ms · 溢出 %d" % (st["delay_ms"], ov + uf))
             self._sync_mini_meta()

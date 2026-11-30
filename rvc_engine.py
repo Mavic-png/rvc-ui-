@@ -42,6 +42,8 @@ class EngineConfig:
         self.threhold = -60
         self.crossfade_time = 0.05
         self.extra_time = 2.5
+        self.lookahead_time = 0.04
+        self.protect = 0.33
         self.I_noise_reduce = False
         self.O_noise_reduce = False
         self.rms_mix_rate = 0.0
@@ -303,6 +305,8 @@ class VoiceEngine:
         self.crossfade_frame = None
         self.deesser = None
         self.extra_frame = None
+        self.lookahead_frame = 0
+        self.lookahead_frame_16k = 0
         self.fade_in_window = None
         self.fade_out_window = None
         self.hostapis = None
@@ -466,12 +470,14 @@ class VoiceEngine:
                 sr = max(1, int(getattr(self.cfg, "samplerate", 48000) or 48000))
                 xfade = float(getattr(self.cfg, "crossfade_time", 0.0) or 0.0)
                 sola_s = min(xfade, 0.04)
+                look_s = float(getattr(self, "lookahead_frame", 0) or 0) / sr
                 cushion_s = float(getattr(self, "_out_cushion", 0)) / sr
                 delay = (
                     float(self.stream.latency[-1])
                     + float(getattr(self.cfg, "block_time", 0.0) or 0.0)
                     + cushion_s
                     + sola_s
+                    + look_s
                 )
                 if getattr(self.cfg, "I_noise_reduce", False):
                     delay += GTCRNDenoiser.ALGO_DELAY_S if self._use_ai_input_nr() else sola_s
@@ -489,6 +495,8 @@ class VoiceEngine:
             "error": self.last_error,
             "index_backend": getattr(rvc, "index_backend", "none") if rvc is not None else "none",
             "ai_nr_active": self._use_ai_input_nr(),
+            "vocoder_fp32": bool(getattr(rvc, "vocoder_fp32", False)) if rvc is not None else False,
+            "lookahead_ms": int(round(float(getattr(self.cfg, "lookahead_time", 0.0) or 0.0) * 1000)),
             **self.stats_snapshot(),
         }
 
@@ -882,6 +890,40 @@ class VoiceEngine:
         ).astype(np.float32)
         return indata * env
 
+    def _apply_breath_tamer(self, infer_wav):
+        """纯 GPU 句尾持续气口柔化：消除 RVC 合成长吸气声时的偏中频撕裂感，不动任何短清辅音。"""
+        try:
+            rl = int(self.return_length)
+            sh = int(self.skip_head)
+            p_len = int(self.input_wav_res.shape[0] // 160)
+            if rl <= 0 or p_len <= 0:
+                return infer_wav
+            cp = self.rvc.cache_pitchf[-p_len:]
+            half = 5  # 11 帧 = 110 ms 居中窗口（<=80 ms 正常清辅音权重保持 0）
+            lo_i = max(0, sh - half)
+            hi_i = min(p_len, sh + rl + half)
+            uv_f = (cp[lo_i:hi_i] < 1.0).float().reshape(1, 1, -1)
+            pad_l = half - (sh - lo_i)
+            pad_r = half - (hi_i - (sh + rl))
+            if pad_l > 0 or pad_r > 0:
+                uv_f = F.pad(uv_f, (max(0, pad_l), max(0, pad_r)), mode="replicate")
+            uv_sust = F.avg_pool1d(uv_f, kernel_size=2 * half + 1, stride=1, padding=0)[:, :, :rl]
+            breath_w = torch.clamp((uv_sust - 0.72) / 0.25, 0.0, 1.0)
+            s0 = sh * 160
+            x16 = self.input_wav_res[s0 : s0 + rl * 160].reshape(1, 1, -1)
+            rms16 = torch.sqrt(
+                F.avg_pool1d(x16 * x16, kernel_size=320, stride=160, padding=160, count_include_pad=False)[:, :, :rl]
+                + 1e-12
+            )
+            quiet_w = torch.clamp((0.085 - rms16) / 0.040, 0.0, 1.0)
+            eff_w = breath_w * quiet_w
+            duck_gain = 0.335  # 约 -9.5 dB 柔和下压，保留自然轻呼吸空气感
+            gain_fr = 1.0 - eff_w * (1.0 - duck_gain)
+            gain_smp = F.interpolate(gain_fr, size=infer_wav.shape[0], mode="linear", align_corners=True)[0, 0]
+            return infer_wav * gain_smp
+        except Exception:
+            return infer_wav
+
     def _apply_limiter(self, x):
         """平滑软拐点限幅：-2 dBFS 以下无损直通，上限 -0.5 dBFS，消除整块阶梯咔哒。"""
         if x.size == 0:
@@ -913,10 +955,10 @@ class VoiceEngine:
             return indata
         rms = float(np.sqrt(np.mean(indata * indata) + 1e-12))
         prev_g = float(getattr(self, "_agc_gain", 1.0))
-        if rms > 0.0045:  # 约 -47 dBFS 以上才视为有效人声
-            target_rms = 0.125  # -18 dBFS：HuBERT 与 RMVPE 最稳区间
-            want_g = max(0.55, min(3.0, target_rms / rms))
-            alpha = 0.35 if want_g < prev_g else 0.16
+        if rms > 0.0080:  # 约 -42 dBFS 以上才视为有效人声，避免抬升气口与细微呼吸
+            target_rms = 0.125  # -18 dBFS：HuBERT 与 RMVPE 最稳区间，保持近场贴耳电平
+            want_g = max(0.55, min(2.9, target_rms / rms))
+            alpha = 0.30 if want_g < prev_g else 0.15
             new_g = prev_g + (want_g - prev_g) * alpha
         else:
             new_g = prev_g
@@ -1109,6 +1151,8 @@ class VoiceEngine:
         self.cfg.block_time = values["block_time"]
         self.cfg.crossfade_time = values["crossfade_length"]
         self.cfg.extra_time = values["extra_time"]
+        self.cfg.lookahead_time = float(values.get("lookahead_time", 0.04))
+        self.cfg.protect = float(values.get("protect", 0.33))
         self.cfg.I_noise_reduce = values["I_noise_reduce"]
         self.cfg.O_noise_reduce = values["O_noise_reduce"]
         self.cfg.rms_mix_rate = values["rms_mix_rate"]
@@ -1141,10 +1185,28 @@ class VoiceEngine:
                     rvc.change_index_rate(v)
         elif key == "rms_mix_rate":
             self.cfg.rms_mix_rate = v
+        elif key == "protect":
+            self.cfg.protect = max(0.0, min(0.5, float(v)))
+            rvc = getattr(self, "rvc", None)
+            if rvc is not None and hasattr(rvc, "change_protect"):
+                rvc.change_protect(self.cfg.protect)
         elif key == "deess":
             self.deesser_amount = v
             if getattr(self, "deesser", None) is not None:
                 self.deesser.set_amount(v)
+
+    @staticmethod
+    def _make_kaiser_resampler(orig_freq, new_freq, device):
+        """广播级 Kaiser-Sinc 重采样器（width=16, rolloff=0.975），零混叠并保留近场高频空气感。"""
+        return tat.Resample(
+            orig_freq=int(orig_freq),
+            new_freq=int(new_freq),
+            resampling_method="sinc_interp_kaiser",
+            lowpass_filter_width=16,
+            rolloff=0.975,
+            beta=14.769656459379492,
+            dtype=torch.float32,
+        ).to(device)
 
     def _wrap_rvc_f0(self, rvc_obj):
         """包装上游 RVC.get_f0：开启智能稳声时同步 RMVPE 置信度门控并抑制孤立 1–2 帧八度劈叉。"""
@@ -1243,12 +1305,12 @@ class VoiceEngine:
                 use_pitch, use_formant, pth_path, index_path, use_rate,
                 self.rvc_config, cur_rvc,
             )
+            if hasattr(new_rvc, "change_protect"):
+                new_rvc.change_protect(getattr(self.cfg, "protect", 0.33))
             self._wrap_rvc_f0(new_rvc)
             sr = int(getattr(self.cfg, "samplerate", 0) or new_rvc.tgt_sr)
             new_resampler2 = (
-                tat.Resample(orig_freq=new_rvc.tgt_sr, new_freq=sr, dtype=torch.float32).to(
-                    self.rvc_config.device
-                )
+                self._make_kaiser_resampler(new_rvc.tgt_sr, sr, self.rvc_config.device)
                 if new_rvc.tgt_sr != sr
                 else None
             )
@@ -1303,12 +1365,20 @@ class VoiceEngine:
             self.rvc_config,
             self.rvc if hasattr(self, "rvc") else None,
         )
+        if hasattr(self.rvc, "change_protect"):
+            self.rvc.change_protect(getattr(self.cfg, "protect", 0.33))
         self._wrap_rvc_f0(self.rvc)
         idx_be = getattr(self.rvc, "index_backend", "none")
         if idx_be == "gpu_fp16":
             self._log("已启用 GPU FP16 矩阵索引检索（零 CPU 同步）")
         elif idx_be == "cpu_faiss":
             self._log("已启用 CPU FAISS 索引检索（索引较大自动回退）")
+        if getattr(self.rvc, "vocoder_fp32", False):
+            self._log(
+                "高音质引擎就绪：FP32 声码器 · 谐波锁相 · 清音保护 %.2f · 前瞻 %d ms",
+                float(getattr(self.cfg, "protect", 0.33)),
+                int(round(float(getattr(self.cfg, "lookahead_time", 0.04)) * 1000)),
+            )
         self.cfg.channels = self.get_device_channels()
         dev_sr = self.get_device_samplerate()
         want_sr = (
@@ -1367,7 +1437,7 @@ class VoiceEngine:
             * self.zc
         )
         self.sola_buffer_frame = min(self.crossfade_frame, 4 * self.zc)
-        self.sola_search_frame = self.zc
+        self.sola_search_frame = 2 * self.zc  # 20 ms 宽窗 SOLA，完整覆盖至 50 Hz 低音基频周期
         self.extra_frame = (
             int(
                 np.round(
@@ -1378,11 +1448,23 @@ class VoiceEngine:
             )
             * self.zc
         )
+        self.lookahead_frame = (
+            int(
+                np.round(
+                    max(0.0, float(getattr(self.cfg, "lookahead_time", 0.04)))
+                    * self.cfg.samplerate
+                    / self.zc
+                )
+            )
+            * self.zc
+        )
+        self.lookahead_frame_16k = 160 * self.lookahead_frame // self.zc
         self.input_wav = torch.zeros(
             self.extra_frame
             + self.crossfade_frame
             + self.sola_search_frame
-            + self.block_frame,
+            + self.block_frame
+            + self.lookahead_frame,
             device=self.rvc_config.device,
             dtype=torch.float32,
         )
@@ -1423,17 +1505,13 @@ class VoiceEngine:
             ** 2
         )
         self.fade_out_window = 1 - self.fade_in_window
-        self.resampler = tat.Resample(
-            orig_freq=self.cfg.samplerate,
-            new_freq=16000,
-            dtype=torch.float32,
-        ).to(self.rvc_config.device)
+        self.resampler = self._make_kaiser_resampler(
+            self.cfg.samplerate, 16000, self.rvc_config.device
+        )
         if self.rvc.tgt_sr != self.cfg.samplerate:
-            self.resampler2 = tat.Resample(
-                orig_freq=self.rvc.tgt_sr,
-                new_freq=self.cfg.samplerate,
-                dtype=torch.float32,
-            ).to(self.rvc_config.device)
+            self.resampler2 = self._make_kaiser_resampler(
+                self.rvc.tgt_sr, self.cfg.samplerate, self.rvc_config.device
+            )
         else:
             self.resampler2 = None
         # Bundled torch.istft is not CUDA Graph-capturable, so TorchGate
@@ -1485,6 +1563,7 @@ class VoiceEngine:
                 self.skip_head,
                 self.return_length,
                 self.cfg.f0method,
+                lookahead_16k=self.lookahead_frame_16k,
             )
             if self.resampler2 is not None:
                 inferred = run_cuda_graph(
@@ -1860,6 +1939,7 @@ class VoiceEngine:
                 self.skip_head,
                 self.return_length,
                 self.cfg.f0method,
+                lookahead_16k=self.lookahead_frame_16k,
             )
             if self.resampler2 is not None:
                 infer_wav = run_cuda_graph(
@@ -1868,10 +1948,12 @@ class VoiceEngine:
                     lambda audio: self.resampler2(audio),
                     infer_wav,
                 )
-        elif self.cfg.I_noise_reduce:
-            infer_wav = self.input_wav_denoise[self.extra_frame :].clone()
+        elif self.cfg.I_noise_reduce and not use_ai_nr:
+            end_im = self.extra_frame + self.block_frame + self.sola_buffer_frame + self.sola_search_frame
+            infer_wav = self.input_wav_denoise[self.extra_frame : end_im].clone()
         else:
-            infer_wav = self.input_wav[self.extra_frame :].clone()
+            end_im = self.extra_frame + self.block_frame + self.sola_buffer_frame + self.sola_search_frame
+            infer_wav = self.input_wav[self.extra_frame : end_im].clone()
         infer_ms = (time.perf_counter() - infer_started) * 1000.0
         # output noise reduction
         if self.cfg.O_noise_reduce and self.function == "vc" and not silence_bypass:
@@ -1926,6 +2008,15 @@ class VoiceEngine:
             )[0, 0, :-1]
             ratio = torch.clamp(rms1 / torch.clamp(rms2, min=1e-3), 0.0, 2.5)
             infer_wav = infer_wav * torch.pow(ratio, 1.0 - self.cfg.rms_mix_rate)
+        # 句尾持续气口柔化（仅对 >=110ms 持续清音 + 低电平句尾换气平滑下压 -9.5 dB，保护 <=80ms 正常字词清辅音）
+        if (
+            self.function == "vc"
+            and not silence_bypass
+            and getattr(self, "f0_smooth", True)
+            and getattr(self.rvc, "if_f0", 0) == 1
+            and hasattr(self.rvc, "cache_pitchf")
+        ):
+            infer_wav = self._apply_breath_tamer(infer_wav)
         # SOLA algorithm from https://github.com/yxlllc/DDSP-SVC（静音缓冲免瞎搜噪声峰）
         if silence_bypass or float(torch.dot(self.sola_buffer, self.sola_buffer)) < 1e-6:
             sola_offset = 0
@@ -1958,9 +2049,10 @@ class VoiceEngine:
         y = infer_wav[: self.block_frame].detach().cpu().numpy().astype(np.float32, copy=False)
         if self.function == "vc":
             sr_cur = max(1, int(getattr(self.cfg, "samplerate", 48000) or 48000))
+            look_s = float(getattr(self, "lookahead_frame", 0) or 0) / float(sr_cur)
             prev_og = float(getattr(self, "_out_gate_gain", 1.0))
             if not is_silent_block:
-                self._out_gate_hold = int(0.24 * sr_cur)
+                self._out_gate_hold = int((0.24 + look_s) * sr_cur)
                 self._out_gate_gain = 1.0
                 if prev_og < 0.999:
                     fade_n = min(y.shape[0], max(1, int(0.012 * sr_cur)))

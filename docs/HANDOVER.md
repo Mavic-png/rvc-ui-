@@ -1,7 +1,7 @@
 # RVC Studio 项目简介与交接文档
 
 最后更新：2026-12-01
-当前主线版本：v3.0.5（界面标识；自 `v3.0.1` 起统一按 `+0.0.1` 逐版递增：`v3.0.2` → `v3.0.3` → `v3.0.4` → `v3.0.5` …）
+当前主线版本：v3.0.6（界面标识；自 `v3.0.1` 起统一按 `+0.0.1` 逐版递增：`v3.0.2` → … → `v3.0.5` → `v3.0.6` …）
 
 ---
 
@@ -208,6 +208,16 @@ e8ebb77  feat(engine): 回调/推理延迟统计、溢出计数与异常日志
   - `_AudioRingBuffer` 新增原地读取 `read_into(out_buf)`（保留锁以确保与推理线程 `trim_to()` 并发安全）；`audio_callback` 复用预分配 `_cb_in_buf` / `_cb_out_buf` / `_fade_in_64` / `_fade_out_64` 与 `np.dot` RMS，5000 次并发压测零异常、100 次稳态回调零 NumPy 数组分配
 - **16 kHz 因果轻量 AI 输入降噪（`tools/gtcrn_denoiser.py` + `tools/denoise/gtcrn_simple.onnx`）**：
   - 内置 523 KB MIT 协议 GTCRN 流式 ONNX 模型（运行于既有 `onnxruntime` CPU 单线程，零显存占用、零 CUDA Graph 干扰），任意块长拼接误差 `0.00e+00`，实测底噪抑制 **32–33.8 dB**、干净人声相关性 **0.9998**，消除 `TorchGate` 音乐噪声/水声伪影；`rms_mix_rate` 直接对齐降噪后 16 kHz 特征；权重缺失或直通监听模式下自动无缝回退 `TorchGate`
+
+### 4.10 v3.0.6 新增（Hi-Fi 音质引擎 · 零侵入运行时注入）
+
+- **运行时无侵入热补丁 `net_g`（`tools/fast_rtrvc.py` `_patch_net_g_hifi` / `_patch_sinegen_hifi`）**：不修改上游 `infer/module/models.py`，加载模型时幂等挂载：
+  - `net_g` 默认全精度 **FP32** 声码器（动态范围 60 dB → 140 dB，RTX 4070 SUPER 实测单块 ~22.0 ms / P95 23.9 ms）
+  - `SineGen` 泛音相位锁相（取消每块 `rand_ini` 随机跳相）+ 10 ms 线性平滑 U/V 切换
+  - `Flow` 滑动一致隐变量噪声缓冲 `cache_noise_z` + `HiFiGAN` 右前瞻上下文解码（`dec_right_pad` ≤ 4 帧，精确裁回 `return_length2 * upp`）
+- **真实清音 `f0 = 0` + 离线同源 `Protect`**：`FastRVC._bridge_short_unvoiced()` 仅桥接浊音内部 ≤ 30 ms 微断层，真实清辅音与气口保留 `f0 = 0`；`infer()` 先提 F0 再执行 GPU 索引与 `protect`（默认 `0.33`），UI 主控台新增 `清音保护 (Protect)` 实时滑块
+- **广播级重采样 + 20 ms 宽窗 SOLA + 前瞻上下文**：`rvc_engine.py` 与 `fast_rtrvc.py` 全部升级 `sinc_interp_kaiser (width=16, rolloff=0.975)`；`sola_search_frame = 2 * zc`（20 ms，覆盖低至 50 Hz）；新增 `lookahead_time`（`0–100 ms`）及「性能与日志」页 `极速 (0ms) | 均衡 (30ms) | 高音质 (60ms)` 预设
+- **句尾持续气口柔化 + 稳声优化**：`rvc_engine.py` 新增纯 GPU 110 ms 居中持续清音检测 `_apply_breath_tamer()`（仅对 ≥ 110 ms 低电平句尾换气下压 `-9.5 dB`，≤ 80 ms 字词清辅音零损失，受「智能稳声」联动控制）；输入 AGC 门槛调至 `-42 dBFS`、增益上限 `2.9×`
 
 ---
 
