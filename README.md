@@ -1,8 +1,14 @@
-# RVC Studio v3.0.12
+# RVC Studio v3.0.13
 
 实时变声的桌面客户端，基于 [RVC](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) 的推理引擎，界面用 PySide6 彻底重构。
 
-> 本仓库**只包含界面与实时推理引擎**，不附带 RVC 本体、预训练模型或任何声音模型。
+> 本仓库**只包含界面与实时推理引擎**，不附带 RVC 本体、预训练模型或任何声音模型。**直接合并覆盖进原版 RVC 根目录安全无冲突**：仓库不含 `configs/`、`infer/`、`assets/weights/`，且 `tools/` 内全部为 RVC Studio 专属模块（不覆盖原版 `uvr5/` / `pymss` 等文件）。
+
+## v3.0.13 更新（修复 PySide6 新版启动闪退、`_pNN` 自动音调与目录洁净度）
+
+- **修复 PySide6 6.8+ 启动闪退（`QListWidget.update()` `TypeError`）**：新增 `_safe_update_widget()` 统一通过 `QWidget.update(w)` + `viewport` 重绘，彻底解决新版 PySide6 中 `QAbstractItemView.update(QModelIndex)` 遮蔽无参 `update()` 导致的开屏崩溃
+- **内置 `_pNN` 文件名自动音调 + 忽略后缀自动匹配索引**：未保存自定义预设的模型若文件名带 `_p12` / `_p+12` / `_p-4`（兼容 `_eNN_sNNN` 训练后缀），切换时自动设置对应音调，并在自动匹配 `.index` 时自动忽略 `_pNN` 后缀（若存在带后缀的精确索引则优先匹配）
+- **清理仓库目录冲突风险**：移除冗余的 `configs/.gitkeep` 与 `assets/weights/.gitkeep`，直接覆盖进原版 RVC 根目录不再触碰 `configs/` 目录
 
 ## v3.0.12 更新（内置自动更新、历史版本号选择与一键备份回滚）
 

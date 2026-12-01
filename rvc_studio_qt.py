@@ -30,6 +30,7 @@ from PySide6.QtGui import (
     QPalette, QPen, QPixmap, QPolygonF, QRadialGradient,
 )
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QButtonGroup,
     QCheckBox,
@@ -621,6 +622,29 @@ def set_widget_prop(widget, prop, val):
     widget.setProperty(prop, val)
     widget.style().unpolish(widget)
     widget.style().polish(widget)
+
+
+def _safe_update_widget(widget):
+    """兼容 PySide6 6.8+：QAbstractItemView.update(QModelIndex) 遮蔽了无参 QWidget.update()。"""
+    if isinstance(widget, QAbstractItemView):
+        vp = widget.viewport()
+        if vp is not None:
+            QWidget.update(vp)
+    QWidget.update(widget)
+
+
+_RE_FILENAME_PITCH = re.compile(r"(?:^|_)p([+-]?\d+)(?:$|(?=_e\d+_s\d+$))", re.IGNORECASE)
+
+
+def _parse_filename_pitch(model_name):
+    stem = os.path.splitext(os.path.basename(model_name or ""))[0]
+    m = _RE_FILENAME_PITCH.search(stem)
+    if not m:
+        return None
+    try:
+        return max(-24, min(24, int(m.group(1))))
+    except ValueError:
+        return None
 
 
 class DesignSlider(QSlider):
@@ -1526,8 +1550,8 @@ class TrayPopover(QWidget):
             self._btn_theme.set_dark(dark)
             self._btn_theme.setToolTip("切换到暖纸浅色" if dark else "切换到炭黑夜间")
         for w in self.findChildren(QWidget):
-            w.update()
-        self.update()
+            _safe_update_widget(w)
+        _safe_update_widget(self)
 
     def _clear_layout(self, layout):
         while layout.count():
@@ -2029,10 +2053,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.0.12")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.0.13")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.0.12"
+    APP_VERSION = "v3.0.13"
 
 
 class UpdateCheckWorker(QThread):
@@ -2401,11 +2425,11 @@ class Studio(QMainWindow):
             self.btn_theme.setToolTip("切换到暖纸浅色模式" if name == "dark" else "切换到炭黑夜间模式")
         self._update_pin_button(self.pth_combo.currentText() if hasattr(self, "pth_combo") else "")
         for w in self.findChildren(QWidget):
-            w.update()
+            _safe_update_widget(w)
         if hasattr(self, "mini_bar") and self.mini_bar is not None:
             for w in self.mini_bar.findChildren(QWidget):
-                w.update()
-            self.mini_bar.update()
+                _safe_update_widget(w)
+            _safe_update_widget(self.mini_bar)
         if pop is not None and pop.isVisible():
             pop.refresh_theme()
 
@@ -2795,25 +2819,29 @@ class Studio(QMainWindow):
 
     def _find_matching_index(self, model_name):
         stem = os.path.splitext(os.path.basename(model_name or ""))[0].lower()
-        exp = re.sub(r"_e\d+_s\d+$", "", stem)
-        if not exp:
+        raw_exp = re.sub(r"_e\d+_s\d+$", "", stem)
+        exp = re.sub(r"_e\d+_s\d+$", "", re.sub(r"_p[+-]?\d+$", "", raw_exp))
+        cands = [c for c in dict.fromkeys((raw_exp, exp)) if c]
+        if not cands:
             return "（不使用索引）"
         best = None
         for i in range(1, self.index_combo.count()):
             item = self.index_combo.itemText(i)
             low = item.lower()
             base = os.path.basename(low)
-            matched = (
-                base.startswith(exp + "_added_")
-                or base == exp + ".index"
-                or ("/" + exp + "/added_") in low
-                or ("_" + exp + "_v2.index") in base
-                or ("_" + exp + "_v1.index") in base
-            )
-            if matched:
-                score = (0 if low.startswith("assets/indices/") else 1, low)
-                if best is None or score < best[0]:
-                    best = (score, item)
+            for pri, c in enumerate(cands):
+                matched = (
+                    base.startswith(c + "_added_")
+                    or base == c + ".index"
+                    or ("/" + c + "/added_") in low
+                    or ("_" + c + "_v2.index") in base
+                    or ("_" + c + "_v1.index") in base
+                )
+                if matched:
+                    score = (pri, 0 if low.startswith("assets/indices/") else 1, low)
+                    if best is None or score < best[0]:
+                        best = (score, item)
+                    break
         return best[1] if best else "（不使用索引）"
 
     def _enqueue_hot_task(self, fn, label, status_hint=None):
@@ -3559,7 +3587,16 @@ class Studio(QMainWindow):
     def _apply_preset(self, name):
         preset = self.model_presets.get(name)
         if not preset:
-            self._update_preset_label(False)
+            auto_pitch = _parse_filename_pitch(name)
+            if auto_pitch is not None and "pitch" in self.sliders:
+                self._preset_guard = True
+                try:
+                    self.sliders["pitch"].setValue(int(auto_pitch))
+                finally:
+                    self._preset_guard = False
+                self._update_preset_label(False, auto_pitch=auto_pitch, model_name=name)
+                return
+            self._update_preset_label(False, model_name=name)
             return
         self._preset_guard = True
         try:
@@ -3571,7 +3608,7 @@ class Studio(QMainWindow):
                     s.setValue(int(v))
         finally:
             self._preset_guard = False
-        self._update_preset_label(True)
+        self._update_preset_label(True, model_name=name)
 
     def _remember_preset(self):
         if getattr(self, "_preset_guard", False):
@@ -3582,16 +3619,18 @@ class Studio(QMainWindow):
         self.model_presets[name] = {
             k: s.value() for k, s in self.sliders.items() if k in VOICE_PRESET_KEYS
         }
-        self._update_preset_label(True)
+        self._update_preset_label(True, model_name=name)
 
-    def _update_preset_label(self, saved):
+    def _update_preset_label(self, saved, auto_pitch=None, model_name=None):
         if not hasattr(self, "lbl_preset"):
             return
-        name = getattr(self, "_current_model", "")
+        name = model_name if model_name is not None else getattr(self, "_current_model", "")
         if not name:
             self.lbl_preset.setText("参数预设：自动保存")
         elif saved:
             self.lbl_preset.setText("参数预设：已保存 %d 项（切换模型自动恢复）" % len(self.model_presets.get(name, {})))
+        elif auto_pitch is not None:
+            self.lbl_preset.setText("参数预设：文件名自动音调 %+d st（调整后自动保存）" % int(auto_pitch))
         else:
             self.lbl_preset.setText("参数预设：无，调整任意参数后自动保存")
 
