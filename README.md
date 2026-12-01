@@ -1,8 +1,16 @@
-# RVC Studio v3.0.13
+# RVC Studio v3.0.14
 
 实时变声的桌面客户端，基于 [RVC](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) 的推理引擎，界面用 PySide6 彻底重构。
 
 > 本仓库**只包含界面与实时推理引擎**，不附带 RVC 本体、预训练模型或任何声音模型。**直接合并覆盖进原版 RVC 根目录安全无冲突**：仓库不含 `configs/`、`infer/`、`assets/weights/`，且 `tools/` 内全部为 RVC Studio 专属模块（不覆盖原版 `uvr5/` / `pymss` 等文件）。
+
+## v3.0.14 更新（彻底根治「双击 run.bat 没反应 / PySide6 装错环境」启动问题）
+
+- **启动脚本 `run.bat` / `go-rvc-studio-qt-safe.bat` 全面防呆升级**：
+  - 自动检测 RVC 根目录结构（兼容误多套一层子文件夹）与内置 `runtime\python.exe`
+  - 启动前自动检测当前 RVC 内置环境是否已安装 `PySide6`；**若缺失自动通过 `runtime\python.exe -m pip install PySide6` 安装**（清华源优先，自动回退官方源），避免用户误跑全局 `pip install PySide6` 装进系统 Python 导致打不开
+  - 安全模式脚本 `go-rvc-studio-qt-safe.bat` 改用控制台模式启动并保留报错窗口，排查问题不再闪退
+- **启动前崩溃弹窗与全周期日志兜底**：将崩溃日志与 Windows 原生中文报错弹窗（`MessageBoxW`）前移至 `import PySide6` 之前，并在 `pythonw.exe` 无黑框运行遇到任何异常时强制弹窗提示精确原因与日志路径，彻底告别无声闪退
 
 ## v3.0.13 更新（修复 PySide6 新版启动闪退、`_pNN` 自动音调与目录洁净度）
 
@@ -176,12 +184,16 @@
 ## 环境要求
 
 - Windows
-- 已安装好的 RVC 运行环境（Python 3.10+，含 torch、librosa、sounddevice、faiss）
-- PySide6：`pip install PySide6`
+- 已安装好的原版 RVC 运行环境（Python 3.9/3.10+，含 torch、librosa、sounddevice、faiss）
+- PySide6：**直接双击 `run.bat` 会自动检测并安装到 RVC 内置 `runtime\python.exe`**；如需手动安装，请务必在 RVC 根目录运行：
+  ```bat
+  runtime\python.exe -m pip install PySide6
+  ```
+  > ⚠️ **注意**：不要直接运行全局 `pip install PySide6`，否则会装进系统 Python，RVC 内置 `runtime` 环境读取不到。
 
 ## 安装
 
-把本仓库文件放进已安装好的 RVC 根目录（和 `assets/`、`configs/`、`runtime/` 同级，覆盖或补充 `tools/` 下的同名文件）：
+把本仓库全部文件**直接平铺覆盖**放进已安装好的原版 RVC 根目录（和 `assets/`、`configs/`、`runtime/` 同级，**不要多套一层子文件夹**，覆盖或补充 `tools/` 下的同名文件）：
 
 ```
 RVC根目录/
@@ -189,21 +201,20 @@ RVC根目录/
 ├─ configs/                  ← 已存在
 ├─ infer/                    ← 已存在（上游）
 ├─ runtime/                  ← RVC 自带
-├─ tools/                    ← 本仓库覆盖/新增 fast_rtrvc.py、gtcrn_denoiser.py、denoise/、cuda_graph.py、file_io.py、torchgate/
+├─ tools/                    ← 本仓库覆盖/新增 fast_rtrvc.py、gtcrn_denoiser.py、denoise/、cuda_graph.py、file_io.py、updater.py、torchgate/
 ├─ rvc_studio_qt.py          ← 本仓库
 ├─ rvc_engine.py             ← 本仓库
 ├─ audio_diagnostics.py      ← 本仓库
-├─ run.bat                   ← 本仓库（常规启动）
-└─ go-rvc-studio-qt-safe.bat ← 本仓库（安全模式：关闭 CUDA Graph）
+├─ run.bat                   ← 本仓库（常规启动，缺 PySide6 自动安装）
+└─ go-rvc-studio-qt-safe.bat ← 本仓库（安全/诊断模式：关闭 CUDA Graph 并保留报错黑框）
 ```
 
-然后运行：
+然后直接双击 **`run.bat`** 即可启动！
 
-```bat
-runtime\pythonw.exe -X utf8 rvc_studio_qt.py
-```
-
-或者双击 `run.bat`（排查 CUDA Graph 问题可双击 `go-rvc-studio-qt-safe.bat`）。
+> **双击 `run.bat` 没反应或报错怎么办？**
+> 1. 确认文件已平铺在原版 RVC 根目录（同级存在 `runtime/`、`configs/`、`assets/`）。
+> 2. 双击 **`go-rvc-studio-qt-safe.bat`** 会保留终端窗口并打印完整报错，同时根目录会生成 `rvc_studio_qt_error.log`。
+> 3. 若自动安装 PySide6 网络超时，可在 RVC 根目录手动执行：`runtime\python.exe -m pip install PySide6 -i https://pypi.tuna.tsinghua.edu.cn/simple`。
 
 ## 使用
 

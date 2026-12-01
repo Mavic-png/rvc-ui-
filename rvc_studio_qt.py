@@ -9,57 +9,106 @@ import glob
 import json
 import logging
 import math
-import shutil
-
-import numpy as np
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import traceback
 
 from logging.handlers import RotatingFileHandler
 
-from PySide6.QtCore import (
-    QAbstractNativeEventFilter, QEasingCurve, QPointF, QPropertyAnimation, QRectF, Qt,
-    QThread, QTimer, QUrl, QVariantAnimation, Signal,
-)
-from PySide6.QtGui import (
-    QColor, QCursor, QDesktopServices, QFont, QIcon, QImage, QKeySequence, QPainter, QPainterPath,
-    QPalette, QPen, QPixmap, QPolygonF, QRadialGradient,
-)
-from PySide6.QtWidgets import (
-    QAbstractItemView,
-    QApplication,
-    QButtonGroup,
-    QCheckBox,
-    QComboBox,
-    QDialog,
-    QFileDialog,
-    QFrame,
-    QGraphicsDropShadowEffect,
-    QGridLayout,
-    QHBoxLayout,
-    QInputDialog,
-    QLabel,
-    QLineEdit,
-    QListWidget,
-    QListWidgetItem,
-    QMainWindow,
-    QMenu,
-    QMessageBox,
-    QPlainTextEdit,
-    QPushButton,
-    QRadioButton,
-    QScrollArea,
-    QSizeGrip,
-    QSlider,
-    QStackedWidget,
-    QSystemTrayIcon,
-    QVBoxLayout,
-    QWidget,
-)
+ERROR_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "rvc_studio_qt_error.log")
+
+
+def _show_fatal_dialog(title, message):
+    """在 pythonw 无黑框环境下弹出中文报错提示，避免无声闪退。"""
+    try:
+        if sys.stderr is not None:
+            sys.stderr.write("%s\n%s\n" % (title, message))
+    except Exception:
+        pass
+    if os.environ.get("RVC_NO_CRASH_POPUP") == "1":
+        return
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(0, str(message), str(title), 0x10)
+        except Exception:
+            pass
+
+
+try:
+    import numpy as np
+    from PySide6.QtCore import (
+        QAbstractNativeEventFilter, QEasingCurve, QPointF, QPropertyAnimation, QRectF, Qt,
+        QThread, QTimer, QUrl, QVariantAnimation, Signal,
+    )
+    from PySide6.QtGui import (
+        QColor, QCursor, QDesktopServices, QFont, QIcon, QImage, QKeySequence, QPainter, QPainterPath,
+        QPalette, QPen, QPixmap, QPolygonF, QRadialGradient,
+    )
+    from PySide6.QtWidgets import (
+        QAbstractItemView,
+        QApplication,
+        QButtonGroup,
+        QCheckBox,
+        QComboBox,
+        QDialog,
+        QFileDialog,
+        QFrame,
+        QGraphicsDropShadowEffect,
+        QGridLayout,
+        QHBoxLayout,
+        QInputDialog,
+        QLabel,
+        QLineEdit,
+        QListWidget,
+        QListWidgetItem,
+        QMainWindow,
+        QMenu,
+        QMessageBox,
+        QPlainTextEdit,
+        QPushButton,
+        QRadioButton,
+        QScrollArea,
+        QSizeGrip,
+        QSlider,
+        QStackedWidget,
+        QSystemTrayIcon,
+        QVBoxLayout,
+        QWidget,
+    )
+except Exception as _boot_exc:
+    _tb = traceback.format_exc()
+    try:
+        with open(ERROR_LOG, "a", encoding="utf-8") as _ef:
+            _ef.write("\n=== %s (BOOT IMPORT) ===\n%s" % (time.strftime("%Y-%m-%d %H:%M:%S"), _tb))
+    except Exception:
+        pass
+    _py_exe = sys.executable or r"runtime\python.exe"
+    if isinstance(_boot_exc, ModuleNotFoundError) and "PySide6" in str(_boot_exc):
+        _hint = (
+            "当前 RVC 内置 Python 环境尚未安装 PySide6，无法打开界面。\n\n"
+            "当前解释器：%s\n\n"
+            "请在 RVC 根目录打开命令行执行：\n"
+            "\"%s\" -m pip install PySide6\n\n"
+            "（注意：直接运行全局 pip install PySide6 会装到系统 Python，RVC 内置环境读不到。）"
+            % (_py_exe, _py_exe)
+        )
+    else:
+        _hint = (
+            "启动依赖加载失败：%s\n\n"
+            "当前解释器：%s\n"
+            "详细日志已写入：%s\n\n"
+            "可双击 go-rvc-studio-qt-safe.bat 查看完整报错。"
+            % (_boot_exc, _py_exe, ERROR_LOG)
+        )
+    _show_fatal_dialog("RVC Studio 启动失败", _hint)
+    sys.exit(1)
 
 def _detect_rvc_dir():
     """优先 RVC_DIR 环境变量，其次脚本所在目录/上一级（需含 assets 与 configs）。"""
@@ -2053,10 +2102,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.0.13")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.0.14")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.0.13"
+    APP_VERSION = "v3.0.14"
 
 
 class UpdateCheckWorker(QThread):
@@ -4919,13 +4968,8 @@ class Studio(QMainWindow):
             app.quit()
 
 
-ERROR_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                         "rvc_studio_qt_error.log")
-
-
 def _install_crash_log():
     import faulthandler
-    import traceback
 
     try:
         fh = open(ERROR_LOG, "a", encoding="utf-8")
@@ -4940,6 +4984,15 @@ def _install_crash_log():
                 traceback.print_exception(exc_type, exc, tb, file=f)
         except Exception:
             pass
+        is_windowless = (sys.stderr is None) or (
+            os.path.basename(sys.executable or "").lower() == "pythonw.exe"
+        )
+        if is_windowless and not issubclass(exc_type, KeyboardInterrupt):
+            _show_fatal_dialog(
+                "RVC Studio 启动或运行异常",
+                "%s: %s\n\n完整报错日志已写入：\n%s\n\n可双击 go-rvc-studio-qt-safe.bat 排查。"
+                % (exc_type.__name__, exc, ERROR_LOG),
+            )
         sys.__excepthook__(exc_type, exc, tb)
 
     sys.excepthook = hook
