@@ -26,7 +26,7 @@ from scipy.signal import butter, lfilter, sosfilt
 from configs.config import Config
 from infer import rtrvc as rvc_for_realtime
 from tools.cuda_graph import clear_cuda_graph_cache, cuda_graph_enabled, run_cuda_graph
-from tools.fast_rtrvc import FastRVC, load_index_bundle
+from tools.fast_rtrvc import FastRVC, create_rmvpe_model, load_index_bundle
 from tools.file_io import read_text
 from tools.gtcrn_denoiser import GTCRNDenoiser, create_gtcrn_denoiser
 from tools.torchgate import TorchGate
@@ -508,6 +508,7 @@ class VoiceEngine:
             "index_backend": getattr(rvc, "index_backend", "none") if rvc is not None else "none",
             "ai_nr_active": self._use_ai_input_nr(),
             "vocoder_fp32": bool(getattr(rvc, "vocoder_fp32", False)) if rvc is not None else False,
+            "full_fp32": bool(getattr(rvc, "full_fp32", False)) if rvc is not None else False,
             "lookahead_ms": int(round(float(getattr(self.cfg, "lookahead_time", 0.0) or 0.0) * 1000)),
             **self.stats_snapshot(),
         }
@@ -1288,9 +1289,9 @@ class VoiceEngine:
             rvc = getattr(self, "rvc", None)
             if rvc is not None:
                 if method == "rmvpe" and not hasattr(rvc, "model_rmvpe"):
-                    from infer.rmvpe import RMVPE
-
-                    m = RMVPE("assets/rmvpe/rmvpe.pt", is_half=rvc.is_half, device=rvc.device)
+                    m = create_rmvpe_model(
+                        "assets/rmvpe/rmvpe.pt", is_half=rvc.is_half, device=rvc.device,
+                    )
                     with self._cb_lock:
                         if self.rvc is rvc:
                             rvc.model_rmvpe = m
@@ -1473,8 +1474,10 @@ class VoiceEngine:
         elif idx_be == "cpu_faiss":
             self._log("已启用 CPU FAISS 索引检索（索引较大自动回退）")
         if getattr(self.rvc, "vocoder_fp32", False):
+            fp_tag = "全链路 FP32" if getattr(self.rvc, "full_fp32", False) else "FP32 声码器"
             self._log(
-                "高音质引擎就绪：FP32 声码器 · 谐波锁相 · 清音保护 %.2f · 前瞻 %d ms",
+                "高音质引擎就绪：%s · 对称上下文 · 谐波锁相 · 清音保护 %.2f · 前瞻 %d ms",
+                fp_tag,
                 float(getattr(self.cfg, "protect", 0.33)),
                 int(round(float(getattr(self.cfg, "lookahead_time", 0.04)) * 1000)),
             )

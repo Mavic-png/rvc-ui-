@@ -2033,7 +2033,7 @@ class Studio(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("RVC Studio v3.0.10")
+        self.setWindowTitle("RVC Studio v3.0.11")
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.resize(1004, 694)
@@ -2394,7 +2394,7 @@ class Studio(QMainWindow):
         brand.setSpacing(1)
         t = QLabel("RVC Studio")
         t.setObjectName("brandTitle")
-        s = QLabel("Voice Workbench · v3.0.10")
+        s = QLabel("Voice Workbench · v3.0.11")
         s.setObjectName("sectionHint")
         brand.addWidget(t)
         brand.addWidget(s)
@@ -3806,7 +3806,7 @@ class Studio(QMainWindow):
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
         tray = QSystemTrayIcon(app_icon, self)
-        tray.setToolTip("RVC Studio v3.0.10")
+        tray.setToolTip("RVC Studio v3.0.11")
         self._tray_popover = TrayPopover(self, app_icon)
         tray.activated.connect(self._on_tray_activated)
         tray.show()

@@ -1,7 +1,7 @@
 # RVC Studio 项目简介与交接文档
 
 最后更新：2026-12-01
-当前主线版本：v3.0.10（界面标识；自 `v3.0.1` 起统一按 `+0.0.1` 逐版递增：`v3.0.2` → … → `v3.0.9` → `v3.0.10` …）
+当前主线版本：v3.0.11（界面标识；自 `v3.0.1` 起统一按 `+0.0.1` 逐版递增：`v3.0.2` → … → `v3.0.10` → `v3.0.11` …）
 
 ---
 
@@ -51,8 +51,8 @@ RVC 根目录/
 GitHub   https://github.com/Mavic-png/rvc-ui-
 上游     https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI
 分支     main
-当前版本 v3.0.10（严格按 +0.0.1 逐版递增并与 GitHub Release 同步）
-Release  v3.0.10
+当前版本 v3.0.11（严格按 +0.0.1 逐版递增并与 GitHub Release 同步）
+Release  v3.0.11
 ```
 
 > 注：早期 `v2.6–v2.7 beta` 历史提交基准已归档保留于 Git 历史，本机安装路径与回滚说明见文末「[11. 本机环境速查](#11-本机环境速查)」。
@@ -85,6 +85,7 @@ Release  v3.0.10
 | `RVC_DIR` | 自动探测脚本目录/上级 | 显式指定含 `assets/` 与 `configs/` 的 RVC 根目录 |
 | `RVC_CUDA_GRAPH` | `1` | 设为 `0` 时关闭 CUDA Graph（对应 `go-rvc-studio-qt-safe.bat`） |
 | `RVC_CUDA_GRAPH_MAX_CAPTURES` | `16` | CUDA Graph 最大抓图数量上限，防止滑杆拖动爆显存/卡顿 |
+| `RVC_FULL_FP32` | 自动（≥ 6 GB 显存启用） | 设为 `1`/`0` 可显式开关全链路 FP32（HuBERT + RMVPE + `net_g`） |
 
 ### 修改红线（工程约束）
 
@@ -232,6 +233,11 @@ Release  v3.0.10
 - **消除推理热路径隐性 GPU↔CPU 同步（`tools/fast_rtrvc.py` & `rvc_engine.py`）**：移除已废弃的 `last_pitchf` 每块回传；将八度劈叉清洗前置至 `FastRVC.get_f0_post()` CPU numpy 阶段（`FastRVC` 不再包一层回传闭环）；按 shape 缓存 GPU `padding_mask`；SOLA 用 `_sola_has_energy` 替代 `torch.dot` 前置同步；长静音且 SOLA 归零后直接返回预分配零块跳过后端 DSP
 - **UI 主线程高频 GIL 降负与托盘休眠（`rvc_studio_qt.py`）**：`set_widget_prop()` 与 `MiniFloatingBar.sync_meta()` 全部幂等判重，消除每秒 33–66 次冗余 QSS `unpolish/polish`；主窗与 Mini 条均不可见时自动暂停 `show_scope` 拷贝与 33 Hz 波形轮询；`SmoothWavePill` 改用 `math.sin` 并在静默归平时跳过重绘；`log_view` 设 500 行上限
 - **并发竞态修复与热插拔补强（`rvc_engine.py` & `rvc_studio_qt.py`）**：运行中将 `Index` 滑块从 0 拖高时自动走异步 `HotTaskWorker` 加载索引（不卡 UI 且在 `_cb_lock` 内原子切换）；修复 `_worker_loop` 多卡 `torch.cuda.set_device` 字符串判定、`FastRVC.infer` 单块 `formant/pitch` 快照、`DeEsser` 懒重置、跨版本索引维度不匹配精准提示、`im` 延迟统计虚高、`_handle_engine_error` 漏停定时器；待机「重载设备列表」先刷新 PortAudio 支持新插 USB 设备，运行中 `_check_devices` 补检 `stream.active`
+
+### 4.15 v3.0.11 新增（对称声码器上下文、0-cent 音准修正与全链路 FP32）
+
+- **HiFiGAN 左右对称 40 ms 上下文 + `0-cent` 精准音准补偿（`tools/fast_rtrvc.py`）**：利用 `flow` 已算好的左侧上下文向 `GeneratorNSF` 前导送入 `dec_left_pad = 4` 帧（与 `dec_right_pad` 构成对称双向 40 ms 感受野，**0 ms 额外音频延迟**），解码后精确裁切左/右扩展段；同时修复开 `formant` + 开 `lookahead` 时 `n_res` 整数取整导致的 ~55 cents 歌唱偏音问题，通过精确 `pitch_corr = (n_res_dec / dec_len) * (length / rl2)` 将中位音准误差从 `-54.9 cents` 归零至 `-0.5 cents`（F0 与 nono 模型同步支持）
+- **自适应全链路 FP32（HuBERT + RMVPE + `net_g`）+ RMVPE ≥ 630 ms 历史窗 + `padding_mask=None`**：显存 ≥ 6 GB 的 CUDA 显卡默认全链路运行于原生 FP32（低显存卡自动回落 HuBERT/RMVPE FP16 同时保留原生 FP32 `net_g`，亦支持 `RVC_FULL_FP32=0/1` 覆盖）；短块低延迟档位下 RMVPE 保底提供 ≥ 630 ms（10080 点）历史上下文避免 BiGRU 短窗整八度掉帧；向 `extract_hubert_features` 直接传 `padding_mask=None` 彻底省去上游 `torch.any().item()` 隐性 GPU→CPU 同步；实测唱歌与离线金标 Log-Mel 距离降低 **28.5%**，RTX 4070 SUPER 单块仅 ~21.8 ms
 
 ---
 
@@ -432,8 +438,8 @@ git status --short
 git add rvc_engine.py rvc_studio_qt.py README.md .gitignore docs/ tools/ screenshots/ run.bat go-rvc-studio-qt-safe.bat
 git commit -m "..."
 git push origin main
-git tag -a v3.0.10 -m "RVC Studio v3.0.10"
-git push origin v3.0.10
+git tag -a v3.0.11 -m "RVC Studio v3.0.11"
+git push origin v3.0.11
 ```
 
 ---
@@ -442,7 +448,7 @@ git push origin v3.0.10
 
 - [ ] 确认运行的是 RVC 安装目录里的文件，而不是仓库副本
 - [ ] 确认 `tools\`（含 `fast_rtrvc.py`、`gtcrn_denoiser.py`、`denoise\gtcrn_simple.onnx`、`cuda_graph.py`）与启动脚本已同步到 RVC 根目录
-- [ ] 启动后标题显示 `RVC Studio v3.0.10`
+- [ ] 启动后标题显示 `RVC Studio v3.0.11`
 - [ ] 开始音频转换，确认「性能与日志」页显示 `P95/P99`、负载率与 `FP32 · GPU / 无索引` 状态
 - [ ] 运行中切回「原声」确认无回声重影，热切模型不误改缓冲参数且不弹重启警告
 - [ ] 拔掉麦克风，确认自动停流并提示

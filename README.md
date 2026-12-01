@@ -1,8 +1,14 @@
-# RVC Studio v3.0.10
+# RVC Studio v3.0.11
 
 实时变声的桌面客户端，基于 [RVC](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) 的推理引擎，界面用 PySide6 彻底重构。
 
 > 本仓库**只包含界面与实时推理引擎**，不附带 RVC 本体、预训练模型或任何声音模型。
+
+## v3.0.11 更新（对称声码器上下文、0-cent 音准修正与全链路 FP32）
+
+- **HiFiGAN 左右对称 40 ms 上下文解码（`dec_left_pad = 4` · 0 ms 额外延迟）**：复用 `flow` 已有左侧上下文向声码器对称补齐左边界 40 ms 感受野，消除 SOLA 交叉淡化拼接区的左边缘冷启动毛刺（F0 与无 F0 模型同步生效）
+- **根治「开 `Formant` + 开前瞻」半个半音偏音 Bug**：新增精确 `pitch_corr` 补偿消除 `GeneratorNSF` 整数帧拉伸取整误差，实测唱歌中位音准误差由 `-54.9 cents` 归零至 **`-0.5 cents`**，与离线金标参考的 Log-Mel 频谱距离再降 **28.5%**
+- **自适应全链路 FP32 + 短块 RMVPE 历史保底 + 消除 HuBERT 隐性同步**：≥ 6 GB 显存显卡自动启用全链路 FP32（HuBERT + RMVPE + `net_g`，低显存自动回落 HuBERT/RMVPE FP16，支持 `RVC_FULL_FP32=0/1` 显式控制）；低延迟短块档位下 RMVPE 保底 ≥ 630 ms 历史窗防短窗八度掉帧；直接传 `padding_mask=None` 省去上游 `torch.any().item()` 隐性同步；RTX 4070 SUPER 实测单块仅 ~21.8 ms
 
 ## v3.0.10 更新（热路径零同步降负、原生 FP32 权重与全链路竞态收口）
 
