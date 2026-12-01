@@ -1997,7 +1997,7 @@ class Studio(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("RVC Studio v3.0.8")
+        self.setWindowTitle("RVC Studio v3.0.9")
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.resize(1004, 694)
@@ -2352,7 +2352,7 @@ class Studio(QMainWindow):
         brand.setSpacing(1)
         t = QLabel("RVC Studio")
         t.setObjectName("brandTitle")
-        s = QLabel("Voice Workbench · v3.0.8")
+        s = QLabel("Voice Workbench · v3.0.9")
         s.setObjectName("sectionHint")
         brand.addWidget(t)
         brand.addWidget(s)
@@ -2613,8 +2613,11 @@ class Studio(QMainWindow):
         weights = sorted(os.path.basename(p) for p in glob.glob(os.path.join(WEIGHTS_DIR, "*.pth")))
         if not self.chk_ckpt.isChecked():
             weights = [w for w in weights if not re.search(r"_e\d+_s\d+\.pth$", w)]
+        current = self.pth_combo.currentText().strip()
+        for ext in [current] + list(self.pinned_models):
+            if ext and ext not in weights and os.path.isabs(ext) and os.path.isfile(ext):
+                weights.append(ext)
         self._all_models = list(weights)
-        current = self.pth_combo.currentText()
         self.pth_combo.blockSignals(True)
         self.pth_combo.clear()
         self.pth_combo.addItems(weights)
@@ -2625,7 +2628,7 @@ class Studio(QMainWindow):
         self.pth_combo.blockSignals(False)
         self._rebuild_model_list()
 
-        cur_idx = self.index_combo.currentText()
+        cur_idx = self.index_combo.currentText().strip()
         idx_paths = (
             glob.glob(os.path.join(RVC_DIR, "assets", "indices", "*.index"))
             + glob.glob(os.path.join(LOGS_DIR, "*", "added_*.index"))
@@ -2635,6 +2638,10 @@ class Studio(QMainWindow):
             for p in idx_paths
             if "trained_" not in os.path.basename(p).lower()
         })
+        if cur_idx and cur_idx != "（不使用索引）" and cur_idx not in indexes:
+            cand_idx = cur_idx if os.path.isabs(cur_idx) else os.path.join(RVC_DIR, cur_idx.replace("/", os.sep))
+            if os.path.isfile(cand_idx):
+                indexes.append(cur_idx)
         self.index_combo.blockSignals(True)
         self.index_combo.clear()
         self.index_combo.addItem("（不使用索引）")
@@ -2772,6 +2779,8 @@ class Studio(QMainWindow):
         )
         self._sync_mini_meta()
         if switched and self.running and self.engine is not None:
+            self._formant_timer.stop()
+            self._pending_formant = None
             self._hot_model_timer.start(240)
 
     def _page_device(self):
@@ -3723,7 +3732,7 @@ class Studio(QMainWindow):
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
         tray = QSystemTrayIcon(app_icon, self)
-        tray.setToolTip("RVC Studio v3.0.8")
+        tray.setToolTip("RVC Studio v3.0.9")
         self._tray_popover = TrayPopover(self, app_icon)
         tray.activated.connect(self._on_tray_activated)
         tray.show()

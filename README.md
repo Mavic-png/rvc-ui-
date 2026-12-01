@@ -1,8 +1,14 @@
-# RVC Studio v3.0.8
+# RVC Studio v3.0.9
 
 实时变声的桌面客户端，基于 [RVC](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) 的推理引擎，界面用 PySide6 彻底重构。
 
 > 本仓库**只包含界面与实时推理引擎**，不附带 RVC 本体、预训练模型或任何声音模型。
+
+## v3.0.9 更新（显存释放、竞态防护与热切细节加固）
+
+- **热切与重启模型显式释放旧 CUDA Graph 与循环引用**：新增 `_release_old_rvc()`，在 `_cb_lock` 锁内同步销毁旧 `net_g` / `resampler` / `resampler2` 的 CUDA Graph 缓存池并解除 `MethodType` 闭环引用，防止长时间频繁热切模型缓慢累积显存（同时兼容停流早退与同模型复用场景）
+- **单块推理全程锁定 `cur_fn` 快照**：`_process_block()` 内全部模式分支统一使用块首快照 `cur_fn`，杜绝 `Ctrl+Shift+V` 热键在单块推理中途翻转导致 `im` 短切片误入 `vc` 的 SOLA 搜索引发越界
+- **保留外部浏览模型/索引 + 取消旧模型冗余抓图**：刷新列表或切换「显示训练检查点」时不再冲掉外部绝对路径导入的 `.pth` / `.index`；运行中切模型恢复预设时立即取消旧模型的 `formant` 防抖定时器，避免热切前白抓一张多余 CUDA Graph；修正待机态勾选输入降噪时的日志误报
 
 ## v3.0.8 更新（实时交互闭环与生命周期加固）
 

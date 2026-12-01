@@ -25,7 +25,7 @@ from scipy.signal import butter, lfilter, sosfilt
 
 from configs.config import Config
 from infer import rtrvc as rvc_for_realtime
-from tools.cuda_graph import cuda_graph_enabled, run_cuda_graph
+from tools.cuda_graph import clear_cuda_graph_cache, cuda_graph_enabled, run_cuda_graph
 from tools.fast_rtrvc import FastRVC, load_index_bundle
 from tools.file_io import read_text
 from tools.gtcrn_denoiser import GTCRNDenoiser, create_gtcrn_denoiser
@@ -457,11 +457,12 @@ class VoiceEngine:
             "underflows": underflows,
         }
 
-    def _use_ai_input_nr(self):
+    def _use_ai_input_nr(self, fn=None):
+        use_fn = self.function if fn is None else fn
         return bool(
             getattr(self.cfg, "I_noise_reduce", False)
             and self.ai_denoiser is not None
-            and self.function == "vc"
+            and use_fn == "vc"
         )
 
     def status(self):
@@ -538,8 +539,11 @@ class VoiceEngine:
                     if self.output_buffer is not None:
                         self.output_buffer.zero_()
         if in_nr is not None:
-            mode_tag = "GTCRN AI" if self.ai_denoiser is not None else "TorchGate"
-            self._log("输入降噪已%s%s", "开启" if in_nr else "关闭", ("（%s）" % mode_tag) if in_nr else "")
+            if self._running:
+                mode_tag = "GTCRN AI" if self.ai_denoiser is not None else "TorchGate"
+                self._log("输入降噪已%s%s", "开启" if in_nr else "关闭", ("（%s）" % mode_tag) if in_nr else "")
+            else:
+                self._log("输入降噪已%s", "开启" if in_nr else "关闭")
         if out_nr is not None:
             self._log("输出降噪已%s", "开启（TorchGate）" if out_nr else "关闭")
 
@@ -1312,6 +1316,26 @@ class VoiceEngine:
         self._log("索引已更新：%s", tag)
         return True
 
+    @staticmethod
+    def _release_old_rvc(old_rvc, new_rvc=None):
+        """清理旧 RVC 闭包与 net_g 热补丁自引用环，同步释放旧 CUDA Graph 私有显存池。"""
+        if old_rvc is None or old_rvc is new_rvc:
+            return
+        getattr(old_rvc, "__dict__", {}).pop("get_f0", None)
+        old_net_g = getattr(old_rvc, "net_g", None)
+        new_net_g = getattr(new_rvc, "net_g", None) if new_rvc is not None else None
+        if old_net_g is not None and old_net_g is not new_net_g:
+            clear_cuda_graph_cache(old_net_g)
+            sin_gen = getattr(
+                getattr(getattr(old_net_g, "dec", None), "m_source", None),
+                "l_sin_gen",
+                None,
+            )
+            if sin_gen is not None:
+                getattr(sin_gen, "__dict__", {}).pop("forward", None)
+            getattr(old_net_g, "__dict__", {}).pop("infer", None)
+            old_rvc.net_g = None
+
     def hot_switch_model(self, pth_path, index_path="", pitch=None, formant=None, index_rate=None):
         """运行中热切声音模型（复用已加载的 HuBERT / F0 模型，支持中文路径，无需重启声卡流）。"""
         pth_path = (pth_path or "").strip()
@@ -1342,7 +1366,12 @@ class VoiceEngine:
             )
             with self._cb_lock:
                 if not self._running:
+                    self._release_old_rvc(new_rvc)
+                    if new_resampler2 is not None:
+                        clear_cuda_graph_cache(new_resampler2)
                     return False
+                old_rvc = self.rvc
+                old_resampler2 = self.resampler2
                 self.cfg.pth_path = pth_path
                 self.cfg.index_path = index_path
                 self.cfg.pitch = use_pitch
@@ -1353,6 +1382,9 @@ class VoiceEngine:
                 if self.sola_buffer is not None:
                     self.sola_buffer.zero_()
                 self._agc_gain = 1.0
+                self._release_old_rvc(old_rvc, new_rvc)
+                if old_resampler2 is not None and old_resampler2 is not new_resampler2:
+                    clear_cuda_graph_cache(old_resampler2)
         idx_be = getattr(new_rvc, "index_backend", "none")
         idx_note = " · 索引 %s" % ("GPU FP16" if idx_be == "gpu_fp16" else "CPU") if idx_be != "none" else ""
         self._log("已热切换模型：%s（%d Hz%s）", os.path.basename(pth_path), int(new_rvc.tgt_sr), idx_note)
@@ -1368,6 +1400,15 @@ class VoiceEngine:
         self.reset_stats()
         self.in_rms_last = 0.0
         self.out_rms_last = 0.0
+        old_rvc = getattr(self, "rvc", None)
+        if getattr(self, "resampler", None) is not None:
+            clear_cuda_graph_cache(self.resampler)
+            self.resampler = None
+        if getattr(self, "resampler2", None) is not None:
+            clear_cuda_graph_cache(self.resampler2)
+            self.resampler2 = None
+        if old_rvc is not None and getattr(old_rvc, "net_g", None) is not None:
+            clear_cuda_graph_cache(old_rvc.net_g)
         try:
             from tools.cuda_graph import empty_cuda_cache_safely
 
@@ -1382,15 +1423,17 @@ class VoiceEngine:
             if (self.cfg.index_path and os.path.isfile(self.cfg.index_path))
             else 0.0
         )
-        self.rvc = FastRVC(
+        new_rvc = FastRVC(
             self.cfg.pitch,
             self.cfg.formant,
             self.cfg.pth_path,
             self.cfg.index_path,
             init_idx_rate,
             self.rvc_config,
-            self.rvc if hasattr(self, "rvc") else None,
+            old_rvc,
         )
+        self._release_old_rvc(old_rvc, new_rvc)
+        self.rvc = new_rvc
         if hasattr(self.rvc, "change_protect"):
             self.rvc.change_protect(getattr(self.cfg, "protect", 0.33))
         self._wrap_rvc_f0(self.rvc)
@@ -1914,7 +1957,7 @@ class VoiceEngine:
                     self.input_wav_denoise.copy_(self.input_wav)
             self._last_fn = cur_fn
         # input noise reduction and resampling
-        use_ai_nr = self._use_ai_input_nr()
+        use_ai_nr = self._use_ai_input_nr(cur_fn)
         if use_ai_nr:
             resample_input = self.input_wav[-indata.shape[0] - 2 * self.zc :]
             res_16k = run_cuda_graph(
@@ -1965,7 +2008,7 @@ class VoiceEngine:
         # infer（长静音快通路：输入窗口已全静默且尾音已淡出时直接跳过声码器推理，彻底消除底噪并降温）
         infer_started = time.perf_counter()
         silence_bypass = (
-            self.function == "vc"
+            cur_fn == "vc"
             and is_silent_block
             and self._out_gate_gain <= 1e-4
             and self._silent_samples >= self.input_wav.shape[0]
@@ -1976,7 +2019,7 @@ class VoiceEngine:
                 device=self.rvc_config.device,
                 dtype=torch.float32,
             )
-        elif self.function == "vc":
+        elif cur_fn == "vc":
             infer_wav = self.rvc.infer(
                 self.input_wav_res,
                 self.block_frame_16k,
@@ -2002,7 +2045,7 @@ class VoiceEngine:
             infer_wav = self.input_wav[-self.block_frame - self.sola_buffer_frame :].clone()
         infer_ms = (time.perf_counter() - infer_started) * 1000.0
         # output noise reduction
-        if self.cfg.O_noise_reduce and self.function == "vc" and not silence_bypass:
+        if self.cfg.O_noise_reduce and cur_fn == "vc" and not silence_bypass:
             self.output_buffer[: -self.block_frame] = self.output_buffer[
                 self.block_frame :
             ].clone()
@@ -2011,7 +2054,7 @@ class VoiceEngine:
                 infer_wav.unsqueeze(0), self.output_buffer.unsqueeze(0)
             ).squeeze(0)
         # volume envelop mixing (纯 GPU avg_pool1d，避免回调内 GPU↔CPU 同步与瞬态增益爆炸)
-        if self.cfg.rms_mix_rate < 1 and self.function == "vc" and not silence_bypass:
+        if self.cfg.rms_mix_rate < 1 and cur_fn == "vc" and not silence_bypass:
             n_rms = infer_wav.shape[0]
             win = 4 * self.zc
             pad = 2 * self.zc
@@ -2056,7 +2099,7 @@ class VoiceEngine:
             infer_wav = infer_wav * torch.pow(ratio, 1.0 - self.cfg.rms_mix_rate)
         # 句尾持续气口柔化（仅对 >=110ms 持续清音 + 低电平句尾换气平滑下压 -9.5 dB，保护 <=80ms 正常字词清辅音）
         if (
-            self.function == "vc"
+            cur_fn == "vc"
             and not silence_bypass
             and getattr(self, "f0_smooth", True)
             and getattr(self.rvc, "if_f0", 0) == 1
@@ -2064,7 +2107,7 @@ class VoiceEngine:
         ):
             infer_wav = self._apply_breath_tamer(infer_wav)
         # SOLA algorithm from https://github.com/yxlllc/DDSP-SVC（静音缓冲与原声直通免搜相位偏移）
-        if silence_bypass or self.function != "vc" or float(torch.dot(self.sola_buffer, self.sola_buffer)) < 1e-6:
+        if silence_bypass or cur_fn != "vc" or float(torch.dot(self.sola_buffer, self.sola_buffer)) < 1e-6:
             sola_offset = 0
         else:
             conv_input = infer_wav[
@@ -2093,7 +2136,7 @@ class VoiceEngine:
         ]
         # 单声道 1D 全链路后处理（相比双声道重复滤波减半 CPU 开销）
         y = infer_wav[: self.block_frame].detach().cpu().numpy().astype(np.float32, copy=False)
-        if self.function == "vc":
+        if cur_fn == "vc":
             sr_cur = max(1, int(getattr(self.cfg, "samplerate", 48000) or 48000))
             look_s = float(getattr(self, "lookahead_frame", 0) or 0) / float(sr_cur)
             prev_og = float(getattr(self, "_out_gate_gain", 1.0))
