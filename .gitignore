@@ -27,7 +27,9 @@ logs/
 configs/config.json
 rvc_studio_qt_settings.json
 diagnostics/
+backups/
 *.bak
+*.upd_tmp
 
 # 打包
 build/

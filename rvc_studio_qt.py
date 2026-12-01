@@ -14,6 +14,7 @@ import shutil
 import numpy as np
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -22,10 +23,10 @@ from logging.handlers import RotatingFileHandler
 
 from PySide6.QtCore import (
     QAbstractNativeEventFilter, QEasingCurve, QPointF, QPropertyAnimation, QRectF, Qt,
-    QThread, QTimer, QVariantAnimation, Signal,
+    QThread, QTimer, QUrl, QVariantAnimation, Signal,
 )
 from PySide6.QtGui import (
-    QColor, QCursor, QFont, QIcon, QImage, QKeySequence, QPainter, QPainterPath,
+    QColor, QCursor, QDesktopServices, QFont, QIcon, QImage, QKeySequence, QPainter, QPainterPath,
     QPalette, QPen, QPixmap, QPolygonF, QRadialGradient,
 )
 from PySide6.QtWidgets import (
@@ -2026,6 +2027,85 @@ class EngineWorker(QThread):
             self.failed.emit("%s: %s" % (type(exc).__name__, exc))
 
 
+try:
+    from tools import updater as _UPDATER_MOD
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.0.12")
+except Exception:
+    _UPDATER_MOD = None
+    APP_VERSION = "v3.0.12"
+
+
+class UpdateCheckWorker(QThread):
+    loaded = Signal(list)
+    failed = Signal(str)
+
+    def __init__(self, mirror_prefix=""):
+        super().__init__()
+        self.mirror_prefix = mirror_prefix
+
+    def run(self):
+        try:
+            if _UPDATER_MOD is None:
+                raise RuntimeError("未找到 tools/updater.py 更新模块")
+            items = _UPDATER_MOD.fetch_releases(mirror_prefix=self.mirror_prefix)
+            self.loaded.emit(items)
+        except Exception as exc:  # noqa: BLE001
+            self.failed.emit(str(exc))
+
+
+class UpdateInstallWorker(QThread):
+    stage = Signal(str)
+    progress = Signal(int, int)
+    done = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, tag, install_dir, current_version, mirror_prefix="", zip_url=None):
+        super().__init__()
+        self.tag = tag
+        self.install_dir = install_dir
+        self.current_version = current_version
+        self.mirror_prefix = mirror_prefix
+        self.zip_url = zip_url
+
+    def run(self):
+        try:
+            if _UPDATER_MOD is None:
+                raise RuntimeError("未找到 tools/updater.py 更新模块")
+            res = _UPDATER_MOD.install_release(
+                self.tag, self.install_dir,
+                current_version=self.current_version,
+                mirror_prefix=self.mirror_prefix,
+                zip_url=self.zip_url,
+                on_progress=lambda d, t: self.progress.emit(int(d), int(t)),
+                on_stage=lambda s: self.stage.emit(str(s)),
+            )
+            self.done.emit(res)
+        except Exception as exc:  # noqa: BLE001
+            self.failed.emit(str(exc))
+
+
+class BackupRestoreWorker(QThread):
+    done = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, install_dir, backup_name, current_version):
+        super().__init__()
+        self.install_dir = install_dir
+        self.backup_name = backup_name
+        self.current_version = current_version
+
+    def run(self):
+        try:
+            if _UPDATER_MOD is None:
+                raise RuntimeError("未找到 tools/updater.py 更新模块")
+            res = _UPDATER_MOD.restore_backup(
+                self.install_dir, self.backup_name, current_version=self.current_version,
+            )
+            self.done.emit(res)
+        except Exception as exc:  # noqa: BLE001
+            self.failed.emit(str(exc))
+
+
 class Studio(QMainWindow):
     engine_log = Signal(str)
     engine_error = Signal(str, bool)
@@ -2033,7 +2113,7 @@ class Studio(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("RVC Studio v3.0.11")
+        self.setWindowTitle("RVC Studio %s" % APP_VERSION)
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.resize(1004, 694)
@@ -2047,6 +2127,10 @@ class Studio(QMainWindow):
         self._audition_state = "idle"
         self._mini_pos = None
         self._mini_opacity = 0.96
+        self._releases = []
+        self._upd_worker = None
+        self._upd_busy = False
+        self._update_mirror = ""
         self._hotkey_specs = {"mute": "Ctrl+Shift+M", "raw": "Ctrl+Shift+V"}
         self._registered_hotkeys = {}
         self._hotkey_filter = None
@@ -2153,6 +2237,8 @@ class Studio(QMainWindow):
         self.engine_loader.ready.connect(self._on_engine_ready)
         self.engine_loader.failed.connect(self._on_engine_failed)
         self.engine_loader.start()
+        self._refresh_backups()
+        QTimer.singleShot(2800, self._maybe_auto_check_update)
 
     def _on_engine_ready(self, engine):
         self.engine = engine
@@ -2392,11 +2478,25 @@ class Studio(QMainWindow):
         ico.setFixedSize(30, 30)
         brand = QVBoxLayout()
         brand.setSpacing(1)
+        title_line = QHBoxLayout()
+        title_line.setContentsMargins(0, 0, 0, 0)
+        title_line.setSpacing(6)
         t = QLabel("RVC Studio")
         t.setObjectName("brandTitle")
-        s = QLabel("Voice Workbench · v3.0.11")
+        self.btn_upd_badge = QPushButton("")
+        self.btn_upd_badge.setObjectName("statusPill")
+        set_widget_prop(self.btn_upd_badge, "state", "active")
+        self.btn_upd_badge.setStyleSheet("padding: 1px 6px; font-size: 10px; border-radius: 8px;")
+        self.btn_upd_badge.setCursor(Qt.PointingHandCursor)
+        self.btn_upd_badge.setToolTip("点击前往查看更新与切换版本")
+        self.btn_upd_badge.setVisible(False)
+        self.btn_upd_badge.clicked.connect(self._jump_to_update_card)
+        title_line.addWidget(t)
+        title_line.addWidget(self.btn_upd_badge)
+        title_line.addStretch(1)
+        s = QLabel("Voice Workbench · %s" % APP_VERSION)
         s.setObjectName("sectionHint")
-        brand.addWidget(t)
+        brand.addLayout(title_line)
         brand.addWidget(s)
         brand_row.addWidget(ico)
         brand_row.addLayout(brand, 1)
@@ -2937,6 +3037,74 @@ class Studio(QMainWindow):
         tlab.setWordWrap(True)
         hk_lay.addWidget(tlab)
         lay.addWidget(hk_card)
+
+        upd_card, upd_lay = card("版本与自动更新", "当前 %s · 仅更新客户端模块，保留模型与配置" % APP_VERSION)
+        self.chk_auto_update = QCheckBox("启动时自动检查更新")
+        self.chk_auto_update.setChecked(True)
+        self.chk_auto_update.toggled.connect(lambda _on: self._save_settings())
+        upd_card._head_layout.addWidget(self.chk_auto_update)
+
+        ver_row = QHBoxLayout()
+        ver_row.setSpacing(8)
+        self.ver_combo = QComboBox()
+        self.ver_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.ver_combo.setMinimumContentsLength(14)
+        self.ver_combo.addItem("%s（当前）" % APP_VERSION, APP_VERSION)
+        self.ver_combo.currentIndexChanged.connect(self._on_ver_selected)
+        self.btn_check_upd = QPushButton("检查更新")
+        self.btn_check_upd.setObjectName("ghost")
+        self.btn_check_upd.setCursor(Qt.PointingHandCursor)
+        self.btn_check_upd.clicked.connect(lambda: self._start_check_updates(silent=False))
+        self.btn_apply_upd = QPushButton("切换到此版本")
+        self.btn_apply_upd.setObjectName("ghost")
+        self.btn_apply_upd.setCursor(Qt.PointingHandCursor)
+        self.btn_apply_upd.setEnabled(False)
+        self.btn_apply_upd.clicked.connect(self._apply_selected_version)
+        self.btn_open_rel = QPushButton("发布页")
+        self.btn_open_rel.setObjectName("ghost")
+        self.btn_open_rel.setCursor(Qt.PointingHandCursor)
+        self.btn_open_rel.clicked.connect(self._open_releases_page)
+        ver_row.addLayout(field_row("目标版本", self.ver_combo, label_w=64), 1)
+        ver_row.addWidget(self.btn_check_upd)
+        ver_row.addWidget(self.btn_apply_upd)
+        ver_row.addWidget(self.btn_open_rel)
+        upd_lay.addLayout(ver_row)
+
+        bak_row = QHBoxLayout()
+        bak_row.setSpacing(8)
+        self.backup_combo = QComboBox()
+        self.backup_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.backup_combo.setMinimumContentsLength(12)
+        self.btn_restore_bak = QPushButton("恢复备份")
+        self.btn_restore_bak.setObjectName("ghost")
+        self.btn_restore_bak.setCursor(Qt.PointingHandCursor)
+        self.btn_restore_bak.setEnabled(False)
+        self.btn_restore_bak.clicked.connect(self._restore_selected_backup)
+        self.edit_mirror = QLineEdit()
+        self.edit_mirror.setPlaceholderText("可选下载镜像，如 https://gh-proxy.com/（留空直连）")
+        self.edit_mirror.setToolTip("国内直连 GitHub 缓慢时可填镜像前缀，留空自动使用系统代理直连")
+        self.edit_mirror.editingFinished.connect(self._on_mirror_edited)
+        bak_row.addLayout(field_row("本地备份", self.backup_combo, label_w=64), 1)
+        bak_row.addWidget(self.btn_restore_bak)
+        bak_row.addSpacing(6)
+        bak_row.addLayout(field_row("加速镜像", self.edit_mirror, label_w=60), 1)
+        upd_lay.addLayout(bak_row)
+
+        self.lbl_upd_status = QLabel("点击「检查更新」拉取全部历史版本（支持任意升级 / 回退并自动备份）")
+        self.lbl_upd_status.setObjectName("hint")
+        self.lbl_upd_status.setWordWrap(True)
+        upd_lay.addWidget(self.lbl_upd_status)
+
+        self.upd_notes = QPlainTextEdit()
+        self.upd_notes.setReadOnly(True)
+        self.upd_notes.setMaximumHeight(92)
+        self.upd_notes.setPlaceholderText("选择版本后可在此预览对应 Release 更新日志…")
+        self.upd_notes.setVisible(False)
+        upd_lay.addWidget(self.upd_notes)
+
+        self._update_card = upd_card
+        self._device_scroll = scroll
+        lay.addWidget(upd_card)
         lay.addStretch(1)
         scroll.setWidget(inner)
         return scroll
@@ -3806,7 +3974,7 @@ class Studio(QMainWindow):
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
         tray = QSystemTrayIcon(app_icon, self)
-        tray.setToolTip("RVC Studio v3.0.11")
+        tray.setToolTip("RVC Studio %s" % APP_VERSION)
         self._tray_popover = TrayPopover(self, app_icon)
         tray.activated.connect(self._on_tray_activated)
         tray.show()
@@ -4019,6 +4187,13 @@ class Studio(QMainWindow):
         self._set_close_action(act if act in ("ask", "tray", "quit") else "ask", save=False)
         if hasattr(self, "chk_auto_start"):
             self.chk_auto_start.setChecked(bool(data.get("auto_start", False)))
+        if hasattr(self, "chk_auto_update"):
+            self.chk_auto_update.blockSignals(True)
+            self.chk_auto_update.setChecked(bool(data.get("auto_update", True)))
+            self.chk_auto_update.blockSignals(False)
+        self._update_mirror = str(data.get("update_mirror") or "").strip()
+        if hasattr(self, "edit_mirror"):
+            self.edit_mirror.setText(self._update_mirror)
         if "hotkey_mute" in data:
             self._hotkey_specs["mute"] = str(data.get("hotkey_mute") or "")
         if "hotkey_raw" in data:
@@ -4059,6 +4234,8 @@ class Studio(QMainWindow):
             "auto_gain": self.chk_auto_gain.isChecked() if hasattr(self, "chk_auto_gain") else True,
             "close_action": self._close_action,
             "auto_start": self.chk_auto_start.isChecked() if hasattr(self, "chk_auto_start") else False,
+            "auto_update": self.chk_auto_update.isChecked() if hasattr(self, "chk_auto_update") else True,
+            "update_mirror": self.edit_mirror.text().strip() if hasattr(self, "edit_mirror") else self._update_mirror,
             "hotkey_mute": self._hotkey_specs.get("mute", ""),
             "hotkey_raw": self._hotkey_specs.get("raw", ""),
             "mini_pos": self._mini_pos,
@@ -4316,6 +4493,298 @@ class Studio(QMainWindow):
             self.lbl_side_stat.setText("运行 · %d ms · 溢出 %d" % (st["delay_ms"], ov + uf))
             self._sync_mini_meta()
 
+    # ---------- 自动更新、历史版本切换与本地备份回滚 ----------
+    @staticmethod
+    def _app_install_dir():
+        return os.path.dirname(os.path.abspath(__file__))
+
+    def _on_mirror_edited(self):
+        self._update_mirror = self.edit_mirror.text().strip() if hasattr(self, "edit_mirror") else ""
+        self._save_settings()
+
+    def _jump_to_update_card(self):
+        self._switch_page(1)
+        if hasattr(self, "_device_scroll") and hasattr(self, "_update_card"):
+            QTimer.singleShot(40, lambda: self._device_scroll.ensureWidgetVisible(self._update_card, 0, 24))
+
+    def _open_releases_page(self):
+        url = getattr(_UPDATER_MOD, "RELEASES_WEB_URL", "https://github.com/Mavic-png/rvc-ui-/releases")
+        QDesktopServices.openUrl(QUrl(url))
+
+    def _refresh_backups(self):
+        if not hasattr(self, "backup_combo"):
+            return
+        items = _UPDATER_MOD.list_backups(self._app_install_dir()) if _UPDATER_MOD is not None else []
+        self.backup_combo.blockSignals(True)
+        self.backup_combo.clear()
+        if not items:
+            self.backup_combo.addItem("（暂无本地备份）", "")
+        else:
+            for b in items:
+                ver = b.get("version") or "未知"
+                ts = b.get("created_at") or b.get("name", "")
+                tgt = b.get("target_version") or ""
+                lbl = "%s · %s%s" % (ver, ts, ("（切向 %s 前）" % tgt) if tgt else "")
+                self.backup_combo.addItem(lbl, b["name"])
+        self.backup_combo.blockSignals(False)
+        if hasattr(self, "btn_restore_bak"):
+            self.btn_restore_bak.setEnabled(bool(items) and not self._upd_busy)
+
+    def _set_upd_busy(self, busy):
+        self._upd_busy = bool(busy)
+        for attr in ("btn_check_upd", "ver_combo", "backup_combo"):
+            w = getattr(self, attr, None)
+            if w is not None:
+                w.setEnabled(not busy)
+        if hasattr(self, "btn_apply_upd"):
+            tag = str(self.ver_combo.currentData() or "") if hasattr(self, "ver_combo") else ""
+            self.btn_apply_upd.setEnabled((not busy) and bool(tag) and tag != APP_VERSION)
+        if hasattr(self, "btn_restore_bak"):
+            has_bak = bool(self.backup_combo.currentData()) if hasattr(self, "backup_combo") else False
+            self.btn_restore_bak.setEnabled((not busy) and has_bak)
+
+    def _maybe_auto_check_update(self):
+        if _UPDATER_MOD is None or self._upd_busy:
+            return
+        if hasattr(self, "chk_auto_update") and not self.chk_auto_update.isChecked():
+            return
+        self._start_check_updates(silent=True)
+
+    def _start_check_updates(self, silent=False):
+        if _UPDATER_MOD is None or self._upd_busy:
+            return
+        mirror = self.edit_mirror.text().strip() if hasattr(self, "edit_mirror") else self._update_mirror
+        self._set_upd_busy(True)
+        if not silent and hasattr(self, "lbl_upd_status"):
+            self.lbl_upd_status.setText("正在连接 GitHub 拉取发布版本列表…")
+        w = UpdateCheckWorker(mirror_prefix=mirror)
+        w.loaded.connect(lambda items, s=silent: self._on_releases_loaded(items, s))
+        w.failed.connect(lambda err, s=silent: self._on_releases_failed(err, s))
+        self._upd_worker = w
+        w.start()
+
+    def _on_releases_loaded(self, items, silent):
+        w, self._upd_worker = self._upd_worker, None
+        if w is not None:
+            w.wait(1000)
+        self._releases = list(items or [])
+        self._set_upd_busy(False)
+        if not self._releases:
+            if not silent and hasattr(self, "lbl_upd_status"):
+                self.lbl_upd_status.setText("未获取到已发布版本，请稍后再试或检查网络")
+            return
+        latest = self._releases[0]["tag"]
+        has_new = _UPDATER_MOD is not None and _UPDATER_MOD.is_newer(latest, APP_VERSION)
+        if hasattr(self, "btn_upd_badge"):
+            self.btn_upd_badge.setText("↑ %s" % latest)
+            self.btn_upd_badge.setVisible(bool(has_new))
+        if hasattr(self, "ver_combo"):
+            self.ver_combo.blockSignals(True)
+            self.ver_combo.clear()
+            for idx, r in enumerate(self._releases):
+                tag = r["tag"]
+                dt = r.get("published_at") or ""
+                tags = []
+                if idx == 0:
+                    tags.append("最新")
+                if tag == APP_VERSION:
+                    tags.append("当前")
+                suffix = ("（%s）" % " · ".join(tags)) if tags else ""
+                lbl = "%s%s%s" % (tag, suffix, (" · " + dt) if dt else "")
+                self.ver_combo.addItem(lbl, tag)
+            self.ver_combo.setCurrentIndex(0)
+            self.ver_combo.blockSignals(False)
+            self._on_ver_selected()
+        if hasattr(self, "lbl_upd_status"):
+            if has_new:
+                self.lbl_upd_status.setText("发现新版本 %s（当前 %s），可一键更新或下拉选择任意历史版本" % (latest, APP_VERSION))
+            else:
+                self.lbl_upd_status.setText("已是最新版本 %s（共拉取 %d 个可切换版本）" % (APP_VERSION, len(self._releases)))
+        if has_new:
+            self.append_log("检测到新版本 %s（当前 %s），可在「音频设备 → 版本与自动更新」一键升级" % (latest, APP_VERSION))
+
+    def _on_releases_failed(self, err, silent):
+        w, self._upd_worker = self._upd_worker, None
+        if w is not None:
+            w.wait(1000)
+        self._set_upd_busy(False)
+        if not silent:
+            if hasattr(self, "lbl_upd_status"):
+                self.lbl_upd_status.setText("检查更新失败：%s（可填写加速镜像或点「发布页」手动查看）" % err)
+            self.append_log("检查更新失败：%s" % err)
+
+    def _on_ver_selected(self):
+        if not hasattr(self, "ver_combo"):
+            return
+        tag = str(self.ver_combo.currentData() or "")
+        rel = next((r for r in self._releases if r.get("tag") == tag), None)
+        if hasattr(self, "upd_notes"):
+            body = (rel.get("body") or "").strip() if rel else ""
+            if body:
+                self.upd_notes.setPlainText(body)
+                self.upd_notes.setVisible(True)
+            else:
+                self.upd_notes.setVisible(False)
+        if hasattr(self, "btn_apply_upd"):
+            can_apply = (not self._upd_busy) and bool(tag) and tag != APP_VERSION
+            self.btn_apply_upd.setEnabled(can_apply)
+            if tag == APP_VERSION:
+                self.btn_apply_upd.setText("当前版本")
+            elif _UPDATER_MOD is not None and _UPDATER_MOD.is_newer(tag, APP_VERSION):
+                self.btn_apply_upd.setText("立即更新")
+            else:
+                self.btn_apply_upd.setText("切换至此版本")
+
+    def _apply_selected_version(self):
+        if _UPDATER_MOD is None or self._upd_busy:
+            return
+        tag = str(self.ver_combo.currentData() or "")
+        if not tag or tag == APP_VERSION:
+            return
+        rel = next((r for r in self._releases if r.get("tag") == tag), None)
+        is_up = _UPDATER_MOD.is_newer(tag, APP_VERSION)
+        extra = ""
+        if _UPDATER_MOD.parse_version(tag) < (3, 0, 12):
+            extra = "\n\n注意：v3.0.12 之前的历史版本不含内置更新器界面；如需切回最新版，可直接用 backups/ 备份或覆盖新版文件。"
+        ret = QMessageBox.question(
+            self,
+            "确认%s版本" % ("更新" if is_up else "切换"),
+            "即将将客户端从 %s %s为 %s。\n\n"
+            "· 仅替换本仓库客户端模块，保留模型、索引与全部设置\n"
+            "· 替换前会自动将当前版本备份到 backups/ 目录%s\n\n是否继续？"
+            % (APP_VERSION, "升级" if is_up else "切换", tag, extra),
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        )
+        if ret != QMessageBox.Yes:
+            return
+        if self.running:
+            self.stop_engine()
+        self._save_settings()
+        mirror = self.edit_mirror.text().strip() if hasattr(self, "edit_mirror") else self._update_mirror
+        self._set_upd_busy(True)
+        self.lbl_upd_status.setText("正在准备下载 %s …" % tag)
+        w = UpdateInstallWorker(
+            tag, self._app_install_dir(), APP_VERSION,
+            mirror_prefix=mirror, zip_url=(rel.get("zip_url") if rel else None),
+        )
+        w.stage.connect(lambda s: hasattr(self, "lbl_upd_status") and self.lbl_upd_status.setText(s))
+        w.progress.connect(self._on_update_progress)
+        w.done.connect(self._on_update_installed)
+        w.failed.connect(self._on_update_install_failed)
+        self._upd_worker = w
+        w.start()
+
+    def _on_update_progress(self, done, total):
+        if not hasattr(self, "lbl_upd_status"):
+            return
+        if total > 0:
+            pct = min(100, int(done * 100 / total))
+            self.lbl_upd_status.setText("正在下载更新包… %d%%（%.1f / %.1f KB）" % (pct, done / 1024.0, total / 1024.0))
+        else:
+            self.lbl_upd_status.setText("正在下载更新包… %.1f KB" % (done / 1024.0))
+
+    def _on_update_installed(self, res):
+        w, self._upd_worker = self._upd_worker, None
+        if w is not None:
+            w.wait(1000)
+        self._set_upd_busy(False)
+        self._refresh_backups()
+        tag = res.get("tag", "")
+        n_files = len(res.get("applied") or [])
+        self.lbl_upd_status.setText("已安装 %s（更新 %d 个文件，已自动备份），重启客户端生效" % (tag, n_files))
+        self.append_log("版本已切换至 %s（%d 个文件，备份：%s）" % (tag, n_files, res.get("backup_name", "")))
+        ret = QMessageBox.question(
+            self, "更新完成",
+            "已成功将客户端切换至 %s（原版本已自动备份）。\n\n是否立即重启 RVC Studio 使新版本生效？" % tag,
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        )
+        if ret == QMessageBox.Yes:
+            self._restart_self()
+
+    def _on_update_install_failed(self, err):
+        w, self._upd_worker = self._upd_worker, None
+        if w is not None:
+            w.wait(1000)
+        self._set_upd_busy(False)
+        self.lbl_upd_status.setText("版本切换失败：%s" % err)
+        self.append_log("版本切换失败：%s" % err)
+        QMessageBox.warning(self, "版本切换失败", "%s\n\n原版本未受影响。" % err)
+
+    def _restore_selected_backup(self):
+        if _UPDATER_MOD is None or self._upd_busy or not hasattr(self, "backup_combo"):
+            return
+        bname = str(self.backup_combo.currentData() or "")
+        if not bname:
+            return
+        ret = QMessageBox.question(
+            self, "确认恢复本地备份",
+            "即将从本地备份 %s 恢复客户端文件（保留当前模型与用户设置）。是否继续？" % bname,
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        )
+        if ret != QMessageBox.Yes:
+            return
+        if self.running:
+            self.stop_engine()
+        self._save_settings()
+        self._set_upd_busy(True)
+        self.lbl_upd_status.setText("正在校验并恢复备份 %s …" % bname)
+        w = BackupRestoreWorker(self._app_install_dir(), bname, APP_VERSION)
+        w.done.connect(self._on_backup_restored)
+        w.failed.connect(self._on_update_install_failed)
+        self._upd_worker = w
+        w.start()
+
+    def _on_backup_restored(self, res):
+        w, self._upd_worker = self._upd_worker, None
+        if w is not None:
+            w.wait(1000)
+        self._set_upd_busy(False)
+        ver = res.get("version") or res.get("backup_name", "")
+        self.lbl_upd_status.setText("已恢复备份 %s，重启客户端生效" % ver)
+        self.append_log("已恢复本地备份：%s" % ver)
+        ret = QMessageBox.question(
+            self, "恢复完成",
+            "已成功恢复本地备份（%s）。是否立即重启 RVC Studio？" % ver,
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        )
+        if ret == QMessageBox.Yes:
+            self._restart_self()
+
+    def _restart_self(self):
+        """安全释放单实例锁与音频流后原地拉起新版进程并退出当前实例。"""
+        self._unregister_hotkeys()
+        self._save_settings()
+        if self.running:
+            self.stop_engine()
+        elif self.engine is not None:
+            try:
+                self.engine.stop_stream()
+            except Exception:
+                pass
+        global _INSTANCE_LOCK
+        if _INSTANCE_LOCK is not None:
+            try:
+                _INSTANCE_LOCK.unlock()
+            except Exception:
+                pass
+            _INSTANCE_LOCK = None
+        try:
+            script = os.path.abspath(__file__)
+            subprocess.Popen(
+                [sys.executable, "-X", "utf8", script],
+                cwd=os.path.dirname(script),
+                close_fds=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "重启失败", "自动拉起新进程失败：%s\n请手动重新打开客户端。" % exc)
+            return
+        self._force_quit = True
+        self.close()
+
     def _set_close_action(self, action, save=True):
         self._close_action = action if action in ("ask", "tray", "quit") else "ask"
         mapping = {
@@ -4393,6 +4862,11 @@ class Studio(QMainWindow):
                 self._hot_worker.wait(3000)
             except Exception:
                 pass
+        if getattr(self, "_upd_worker", None) is not None:
+            try:
+                self._upd_worker.wait(3000)
+            except Exception:
+                pass
         if self.running:
             self.stop_engine()
         elif self.engine is not None:
@@ -4450,7 +4924,7 @@ def main():
     from PySide6.QtCore import QLockFile
     lock = QLockFile(os.path.join(tempfile.gettempdir(), "rvc_studio_qt.lock"))
     lock.setStaleLockTime(0)
-    if not lock.tryLock(150):
+    if not lock.tryLock(600):
         QMessageBox.warning(None, "RVC Studio", "已经有一个 RVC Studio 在运行，请勿重复打开。")
         return
     global _INSTANCE_LOCK

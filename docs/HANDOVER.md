@@ -1,7 +1,7 @@
 # RVC Studio 项目简介与交接文档
 
 最后更新：2026-12-01
-当前主线版本：v3.0.11（界面标识；自 `v3.0.1` 起统一按 `+0.0.1` 逐版递增：`v3.0.2` → … → `v3.0.10` → `v3.0.11` …）
+当前主线版本：v3.0.12（界面标识；自 `v3.0.1` 起统一按 `+0.0.1` 逐版递增：`v3.0.2` → … → `v3.0.11` → `v3.0.12` …）
 
 ---
 
@@ -51,8 +51,8 @@ RVC 根目录/
 GitHub   https://github.com/Mavic-png/rvc-ui-
 上游     https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI
 分支     main
-当前版本 v3.0.11（严格按 +0.0.1 逐版递增并与 GitHub Release 同步）
-Release  v3.0.11
+当前版本 v3.0.12（严格按 +0.0.1 逐版递增并与 GitHub Release 同步）
+Release  v3.0.12
 ```
 
 > 注：早期 `v2.6–v2.7 beta` 历史提交基准已归档保留于 Git 历史，本机安装路径与回滚说明见文末「[11. 本机环境速查](#11-本机环境速查)」。
@@ -67,6 +67,7 @@ Release  v3.0.11
 | `rvc_engine.py` | 10 ms 异步环形缓冲回调、RVC 推理调度、20 ms SOLA、实时降噪热切、气口柔化、EQ、限幅、延迟统计 |
 | `tools/fast_rtrvc.py` | 子类化加速引擎（GPU FP16 索引、中文路径、RMVPE 置信度门控、清音保护、FP32/相位锁相运行时热补丁） |
 | `tools/gtcrn_denoiser.py` | 16 kHz 因果轻量 AI 输入降噪器（配合 `tools/denoise/gtcrn_simple.onnx`） |
+| `tools/updater.py` | 内置自动更新、GitHub 全历史版本号切换、白名单原子覆盖与 `backups/` 本地回滚引擎（零第三方依赖） |
 | `audio_diagnostics.py` | 历史离线单声道峰值/RMS/F0 分析模块（`v3.0.2` 起主界面不再调用） |
 | `tools/cuda_graph.py` | CUDA Graph 抓图上限（默认 16）、同步淘汰与失败退回 eager |
 | `tools/file_io.py` | 文本读取编码兼容辅助 |
@@ -238,6 +239,11 @@ Release  v3.0.11
 
 - **HiFiGAN 左右对称 40 ms 上下文 + `0-cent` 精准音准补偿（`tools/fast_rtrvc.py`）**：利用 `flow` 已算好的左侧上下文向 `GeneratorNSF` 前导送入 `dec_left_pad = 4` 帧（与 `dec_right_pad` 构成对称双向 40 ms 感受野，**0 ms 额外音频延迟**），解码后精确裁切左/右扩展段；同时修复开 `formant` + 开 `lookahead` 时 `n_res` 整数取整导致的 ~55 cents 歌唱偏音问题，通过精确 `pitch_corr = (n_res_dec / dec_len) * (length / rl2)` 将中位音准误差从 `-54.9 cents` 归零至 `-0.5 cents`（F0 与 nono 模型同步支持）
 - **自适应全链路 FP32（HuBERT + RMVPE + `net_g`）+ RMVPE ≥ 630 ms 历史窗 + `padding_mask=None`**：显存 ≥ 6 GB 的 CUDA 显卡默认全链路运行于原生 FP32（低显存卡自动回落 HuBERT/RMVPE FP16 同时保留原生 FP32 `net_g`，亦支持 `RVC_FULL_FP32=0/1` 覆盖）；短块低延迟档位下 RMVPE 保底提供 ≥ 630 ms（10080 点）历史上下文避免 BiGRU 短窗整八度掉帧；向 `extract_hubert_features` 直接传 `padding_mask=None` 彻底省去上游 `torch.any().item()` 隐性 GPU→CPU 同步；实测唱歌与离线金标 Log-Mel 距离降低 **28.5%**，RTX 4070 SUPER 单块仅 ~21.8 ms
+
+### 4.16 v3.0.12 新增（内置自动更新、历史版本号选择与本地备份回滚）
+
+- **零依赖更新与回滚引擎（`tools/updater.py`）**：语义化版本比较（`v3.0.12 > v3.0.11 > v3.0.9`）、GitHub Releases API + Atom Feed 双路拉取（自动继承系统代理，可选加速镜像前缀）；下载 tag 归档后严格按白名单（含 Zip-Slip 防护）解压至临时目录并对全部 `.py` 执行 `py_compile` 预校验，校验通过后自动备份至 `backups/`（保留最近 5 份）并原子 `os.replace` 替换，出错自动回滚，绝不触碰用户配置、声音模型与上游 `infer/`
+- **客户端更新与版本选择器（`rvc_studio_qt.py`）**：启动延迟 2.8 s 静默检查新版本（可在设置关闭），发现新版时在侧栏版本标识旁展示可点击 `↑ vX.X.X` 胶囊；「音频设备」页新增「版本与自动更新」卡片，支持下拉选择任意历史 Release、预览更新日志、一键升级/降级、断网一键恢复本地备份，以及先释放单实例 `QLockFile` 锁再原地自重启
 
 ---
 
@@ -438,8 +444,8 @@ git status --short
 git add rvc_engine.py rvc_studio_qt.py README.md .gitignore docs/ tools/ screenshots/ run.bat go-rvc-studio-qt-safe.bat
 git commit -m "..."
 git push origin main
-git tag -a v3.0.11 -m "RVC Studio v3.0.11"
-git push origin v3.0.11
+git tag -a v3.0.12 -m "RVC Studio v3.0.12"
+git push origin v3.0.12
 ```
 
 ---
@@ -447,8 +453,8 @@ git push origin v3.0.11
 ## 10. 接手快速检查清单
 
 - [ ] 确认运行的是 RVC 安装目录里的文件，而不是仓库副本
-- [ ] 确认 `tools\`（含 `fast_rtrvc.py`、`gtcrn_denoiser.py`、`denoise\gtcrn_simple.onnx`、`cuda_graph.py`）与启动脚本已同步到 RVC 根目录
-- [ ] 启动后标题显示 `RVC Studio v3.0.11`
+- [ ] 确认 `tools\`（含 `fast_rtrvc.py`、`gtcrn_denoiser.py`、`updater.py`、`denoise\gtcrn_simple.onnx`、`cuda_graph.py`）与启动脚本已同步到 RVC 根目录
+- [ ] 启动后标题显示 `RVC Studio v3.0.12`
 - [ ] 开始音频转换，确认「性能与日志」页显示 `P95/P99`、负载率与 `FP32 · GPU / 无索引` 状态
 - [ ] 运行中切回「原声」确认无回声重影，热切模型不误改缓冲参数且不弹重启警告
 - [ ] 拔掉麦克风，确认自动停流并提示
