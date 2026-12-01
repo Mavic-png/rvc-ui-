@@ -1,8 +1,15 @@
-# RVC Studio v3.0.9
+# RVC Studio v3.0.10
 
 实时变声的桌面客户端，基于 [RVC](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) 的推理引擎，界面用 PySide6 彻底重构。
 
 > 本仓库**只包含界面与实时推理引擎**，不附带 RVC 本体、预训练模型或任何声音模型。
+
+## v3.0.10 更新（热路径零同步降负、原生 FP32 权重与全链路竞态收口）
+
+- **真正 23-bit 原生 FP32 声码器权重**：零修改上游 `infer/`，加载 `net_g` 时避开上游 `.half() → .float()` 截断（HuBERT / RMVPE 维持 FP16 加速），完整保留 `remove_weight_norm()` 融合后的原生 FP32 精度，并对损坏 `.pth` 显式报错
+- **清理推理热路径 4 处隐性 GPU↔CPU 同步**：移除废弃 `last_pitchf` 回传、F0 八度劈叉清洗前置到 CPU numpy 阶段、按 shape 缓存 GPU `padding_mask`、SOLA 改用能量状态标志免去前置 `torch.dot` 同步；长静音归零后直接跳过后端无效 DSP
+- **UI 线程深度减负与托盘休眠**：`set_widget_prop()` 与 Mini 悬浮条元数据全部幂等判重，消除每秒 33–66 次冗余 QSS `unpolish/polish`；最小化到托盘或隐藏窗口时自动暂停 `show_scope` 拷贝与 33 Hz 波形轮询；波形胶囊改用 `math.sin` 并在静默时免重绘；运行日志设 500 行上限
+- **并发安全与热插拔体验修复**：运行中将「检索占比 (Index)」从 `0` 拖高时自动走后台异步加载（不卡主界面、锁内原子切换）；修复多卡 `torch.cuda.set_device` 字符串判定、`formant/pitch` 单块快照、`DeEsser` 懒重置、跨版本索引维度不匹配精准提示、`im` 原声延迟统计虚高、回调异常漏停定时器；待机「重载设备列表」真正刷新 PortAudio 发现新插 USB 麦/耳机，运行中补检 `stream.active` 加速拔麦感知
 
 ## v3.0.9 更新（显存释放、竞态防护与热切细节加固）
 

@@ -1,7 +1,7 @@
 # RVC Studio 项目简介与交接文档
 
 最后更新：2026-12-01
-当前主线版本：v3.0.9（界面标识；自 `v3.0.1` 起统一按 `+0.0.1` 逐版递增：`v3.0.2` → … → `v3.0.8` → `v3.0.9` …）
+当前主线版本：v3.0.10（界面标识；自 `v3.0.1` 起统一按 `+0.0.1` 逐版递增：`v3.0.2` → … → `v3.0.9` → `v3.0.10` …）
 
 ---
 
@@ -51,8 +51,8 @@ RVC 根目录/
 GitHub   https://github.com/Mavic-png/rvc-ui-
 上游     https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI
 分支     main
-当前版本 v3.0.9（严格按 +0.0.1 逐版递增并与 GitHub Release 同步）
-Release  v3.0.9
+当前版本 v3.0.10（严格按 +0.0.1 逐版递增并与 GitHub Release 同步）
+Release  v3.0.10
 ```
 
 > 注：早期 `v2.6–v2.7 beta` 历史提交基准已归档保留于 Git 历史，本机安装路径与回滚说明见文末「[11. 本机环境速查](#11-本机环境速查)」。
@@ -225,6 +225,13 @@ Release  v3.0.9
 - **热切/重启模型显式销毁旧 CUDA Graph 并破除自引用环（`rvc_engine.py`）**：新增 `VoiceEngine._release_old_rvc(old_rvc, new_rvc)`，解除 `get_f0`、`l_sin_gen.forward` 与 `net_g.infer` 的 `MethodType` 闭环引用，并在 `_cb_lock` 锁内同步调用 `clear_cuda_graph_cache()` 释放旧 `net_g` / `resampler` / `resampler2` 的 CUDA Graph 私有显存池（兼容 `start_vc()` 同 `.pth` 复用 `net_g` 与 `hot_switch_model()` 停流早退分支）
 - **`_process_block()` 全程统一 `cur_fn` 快照（`rvc_engine.py`）**：将 `_use_ai_input_nr(cur_fn)`、静音快通路、输出降噪、音量包络、气口柔化、SOLA 跳过与输出门控全部对齐至块首捕获的 `cur_fn`，杜绝热键在单块推理中途切模式导致 `im` 短块误入 `vc` 的 SOLA 搜索引发越界
 - **待机降噪日志与 UI 热切体验打磨（`rvc_engine.py` & `rvc_studio_qt.py`）**：待机态切换输入降噪时不再误报 `（TorchGate）`；`_fill_models()` 刷新时保留外部浏览导入的 `.pth` / `.index` 绝对路径；运行中切换模型在启动 `_hot_model_timer` 前主动取消 `_formant_timer` 与 `_pending_formant`，避免旧模型在被替换前白抓一张多余的 CUDA Graph
+
+### 4.14 v3.0.10 新增（全链路热路径降负、原生 FP32 权重与竞态彻底收口）
+
+- **真正 23-bit 原生 FP32 声码器权重（`tools/fast_rtrvc.py`）**：`FastRVC.__init__` 加载 `net_g` 时通过 `is_half=False` 代理配置避开上游 `RVC.__init__` 的 `.half() → .float()` 截断（HuBERT / RMVPE 仍保持 FP16），完整保留 `remove_weight_norm()` 融合后的原生 FP32 权重精度；并对损坏 `.pth` 导致的 `net_g is None` 显式抛错
+- **消除推理热路径隐性 GPU↔CPU 同步（`tools/fast_rtrvc.py` & `rvc_engine.py`）**：移除已废弃的 `last_pitchf` 每块回传；将八度劈叉清洗前置至 `FastRVC.get_f0_post()` CPU numpy 阶段（`FastRVC` 不再包一层回传闭环）；按 shape 缓存 GPU `padding_mask`；SOLA 用 `_sola_has_energy` 替代 `torch.dot` 前置同步；长静音且 SOLA 归零后直接返回预分配零块跳过后端 DSP
+- **UI 主线程高频 GIL 降负与托盘休眠（`rvc_studio_qt.py`）**：`set_widget_prop()` 与 `MiniFloatingBar.sync_meta()` 全部幂等判重，消除每秒 33–66 次冗余 QSS `unpolish/polish`；主窗与 Mini 条均不可见时自动暂停 `show_scope` 拷贝与 33 Hz 波形轮询；`SmoothWavePill` 改用 `math.sin` 并在静默归平时跳过重绘；`log_view` 设 500 行上限
+- **并发竞态修复与热插拔补强（`rvc_engine.py` & `rvc_studio_qt.py`）**：运行中将 `Index` 滑块从 0 拖高时自动走异步 `HotTaskWorker` 加载索引（不卡 UI 且在 `_cb_lock` 内原子切换）；修复 `_worker_loop` 多卡 `torch.cuda.set_device` 字符串判定、`FastRVC.infer` 单块 `formant/pitch` 快照、`DeEsser` 懒重置、跨版本索引维度不匹配精准提示、`im` 延迟统计虚高、`_handle_engine_error` 漏停定时器；待机「重载设备列表」先刷新 PortAudio 支持新插 USB 设备，运行中 `_check_devices` 补检 `stream.active`
 
 ---
 
@@ -425,8 +432,8 @@ git status --short
 git add rvc_engine.py rvc_studio_qt.py README.md .gitignore docs/ tools/ screenshots/ run.bat go-rvc-studio-qt-safe.bat
 git commit -m "..."
 git push origin main
-git tag -a v3.0.9 -m "RVC Studio v3.0.9"
-git push origin v3.0.9
+git tag -a v3.0.10 -m "RVC Studio v3.0.10"
+git push origin v3.0.10
 ```
 
 ---
@@ -435,7 +442,7 @@ git push origin v3.0.9
 
 - [ ] 确认运行的是 RVC 安装目录里的文件，而不是仓库副本
 - [ ] 确认 `tools\`（含 `fast_rtrvc.py`、`gtcrn_denoiser.py`、`denoise\gtcrn_simple.onnx`、`cuda_graph.py`）与启动脚本已同步到 RVC 根目录
-- [ ] 启动后标题显示 `RVC Studio v3.0.9`
+- [ ] 启动后标题显示 `RVC Studio v3.0.10`
 - [ ] 开始音频转换，确认「性能与日志」页显示 `P95/P99`、负载率与 `FP32 · GPU / 无索引` 状态
 - [ ] 运行中切回「原声」确认无回声重影，热切模型不误改缓冲参数且不弹重启警告
 - [ ] 拔掉麦克风，确认自动停流并提示

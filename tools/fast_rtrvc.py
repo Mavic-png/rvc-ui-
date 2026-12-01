@@ -21,7 +21,7 @@ import torch.nn.functional as F
 from torchaudio.transforms import Resample
 
 from infer import rtrvc as rvc_for_realtime
-from infer.hubert import extract_hubert_features
+from infer.hubert import extract_hubert_features, load_hubert_model
 from tools.cuda_graph import run_cuda_graph
 
 # 默认 FP16 显存上限（256 MB ≈ 17.5 万条 768 维特征，约对应 512 MB 磁盘 .index）
@@ -249,12 +249,28 @@ class FastRVC(rvc_for_realtime.RVC):
     def __init__(
         self, key, formant, pth_path, index_path, index_rate, config, last_rvc=None,
     ):
-        super().__init__(key, formant, pth_path, index_path, 0.0, config, last_rvc)
+        orig_is_half = bool(getattr(config, "is_half", False))
+        # 保留真正 23-bit 原生 FP32 声码器权重（避开上游 super().__init__ 的 .half()->.float() 精度截断），
+        # 同时维持 HuBERT 与 RMVPE 为 FP16 以兼顾显存与推理速度（零修改上游 infer/rtrvc.py）。
+        if orig_is_half:
+            seed_rvc = last_rvc
+            if seed_rvc is None:
+                hubert_model = load_hubert_model(config.device, True)
+                seed_rvc = types.SimpleNamespace(model=hubert_model, pth_path="")
+            fp32_cfg = types.SimpleNamespace(device=config.device, is_half=False)
+            super().__init__(key, formant, pth_path, index_path, 0.0, fp32_cfg, seed_rvc)
+            self.config = config
+            self.is_half = True
+        else:
+            super().__init__(key, formant, pth_path, index_path, 0.0, config, last_rvc)
+        if getattr(self, "net_g", None) is None:
+            raise RuntimeError("模型加载失败，请检查 .pth 文件是否完整：%s" % (pth_path or ""))
         self.index_path = index_path
         self.index_rate = 0.0
         self._index_bundle = None
         self.index_backend = "none"
         self.f0_conf_gate = True
+        self.f0_smooth = True
         self.preserve_unvoiced = True
         self.protect = 0.33
         self.vocoder_fp32 = True
@@ -265,10 +281,9 @@ class FastRVC(rvc_for_realtime.RVC):
         self.last_f0_conf_mean = 0.0
         self.last_f0_gated_frames = 0
 
-        if getattr(self, "net_g", None) is not None:
-            if self.vocoder_fp32:
-                self.net_g = self.net_g.float()
-            _patch_net_g_hifi(self.net_g, getattr(self, "if_f0", 1))
+        if self.vocoder_fp32:
+            self.net_g = self.net_g.float()
+        _patch_net_g_hifi(self.net_g, getattr(self, "if_f0", 1))
 
         inter_ch = int(getattr(getattr(self.net_g, "enc_p", None), "out_channels", 192))
         prev_nz = getattr(last_rvc, "cache_noise_z", None) if last_rvc is not None else None
@@ -276,9 +291,10 @@ class FastRVC(rvc_for_realtime.RVC):
             self.cache_noise_z = prev_nz.to(device=self.device, dtype=torch.float32)
         else:
             self.cache_noise_z = torch.randn((1, inter_ch, 1024), device=self.device, dtype=torch.float32)
-        # 缓存常驻 GPU 单元素张量，消除每块 CPU->GPU 拷贝与隐式同步
+        # 缓存常驻 GPU 常量张量，消除每块 CPU->GPU 拷贝与隐式同步
         self._sid_tensor = torch.zeros(1, device=self.device, dtype=torch.long)
         self._plen_cache = {}
+        self._mask_cache = {}
 
         rate = float(index_rate or 0.0)
         if rate != 0.0 and index_path and os.path.isfile(index_path):
@@ -410,6 +426,47 @@ class FastRVC(rvc_for_realtime.RVC):
             i = j
         return out
 
+    @staticmethod
+    def _clean_f0_spikes(f0):
+        """在 CPU numpy 侧直接抑制 1–2 帧孤立八度劈叉，避免上传 GPU 后二次回传同步。"""
+        n = f0.shape[0]
+        if n < 5:
+            return f0
+        out = f0.astype(np.float32, copy=True)
+        valid = out > 20.0
+        if int(np.count_nonzero(valid)) < 5:
+            return out
+        semi = np.where(valid, 12.0 * np.log2(np.maximum(out, 1.0)), 0.0)
+        for i in range(2, n - 2):
+            if not (valid[i - 1] and valid[i] and valid[i + 1]):
+                continue
+            left = 0.5 * (semi[i - 2] + semi[i - 1]) if valid[i - 2] else semi[i - 1]
+            right = 0.5 * (semi[i + 1] + semi[i + 2]) if valid[i + 2] else semi[i + 1]
+            if abs(left - right) <= 3.5:
+                ref = 0.5 * (left + right)
+                if abs(semi[i] - ref) >= 5.5:
+                    semi[i] = ref
+                    out[i] = float(2.0 ** (ref / 12.0))
+        for i in range(1, n - 3):
+            if not (valid[i - 1] and valid[i] and valid[i + 1] and valid[i + 2]):
+                continue
+            if abs(semi[i - 1] - semi[i + 2]) <= 3.5:
+                ref = 0.5 * (semi[i - 1] + semi[i + 2])
+                if abs(semi[i] - ref) >= 6.0 and abs(semi[i + 1] - ref) >= 6.0:
+                    s1 = semi[i - 1] + (semi[i + 2] - semi[i - 1]) / 3.0
+                    s2 = semi[i - 1] + 2.0 * (semi[i + 2] - semi[i - 1]) / 3.0
+                    semi[i], semi[i + 1] = s1, s2
+                    out[i] = float(2.0 ** (s1 / 12.0))
+                    out[i + 1] = float(2.0 ** (s2 / 12.0))
+        return out
+
+    def get_f0_post(self, f0):
+        if getattr(self, "f0_smooth", True) and not torch.is_tensor(f0):
+            arr = np.asarray(f0, dtype=np.float32).reshape(-1)
+            if arr.size >= 5:
+                f0 = self._clean_f0_spikes(arr)
+        return super().get_f0_post(f0)
+
     def _finalize_f0(self, f0, f0_up_key):
         if getattr(self, "preserve_unvoiced", True):
             f0 = self._bridge_short_unvoiced(f0, max_gap=3)
@@ -491,13 +548,22 @@ class FastRVC(rvc_for_realtime.RVC):
     ):
         self.infer_count += 1
         p_len = input_wav.shape[0] // 160
-        factor = pow(2, self.formant_shift / 12)
+        # 单块快照音调与共振峰，防止滑块线程并发修改导致单块内音高与时长失配
+        formant_shift = float(self.formant_shift)
+        f0_up_key = float(self.f0_up_key)
+        factor = pow(2, formant_shift / 12)
         return_length2 = int(np.ceil(return_length * factor))
         shift = max(1, int(block_frame_16k // 160))
 
         with torch.no_grad():
             feats = input_wav.half().view(1, -1) if self.config.is_half else input_wav.float().view(1, -1)
-            padding_mask = torch.BoolTensor(feats.shape).to(self.device).fill_(False)
+            mask_key = tuple(feats.shape)
+            padding_mask = self._mask_cache.get(mask_key)
+            if padding_mask is None:
+                if len(self._mask_cache) >= 8:
+                    self._mask_cache.clear()
+                padding_mask = torch.zeros(feats.shape, dtype=torch.bool, device=self.device)
+                self._mask_cache[mask_key] = padding_mask
             feats = extract_hubert_features(self.model, feats, self.version, padding_mask=padding_mask)
             feats = torch.cat((feats, feats[:, -1:, :]), 1)
 
@@ -509,12 +575,8 @@ class FastRVC(rvc_for_realtime.RVC):
                 f0_extractor_frame = 5120 * ((f0_extractor_frame - 1) // 5120 + 1) - 160
             f0_extractor_frame = min(int(input_wav.shape[0]), f0_extractor_frame)
             pitch, pitchf = self.get_f0(
-                input_wav[-f0_extractor_frame:], self.f0_up_key - self.formant_shift, f0method,
+                input_wav[-f0_extractor_frame:], f0_up_key - formant_shift, f0method,
             )
-            try:
-                self.last_pitchf = pitchf.detach().cpu().numpy().copy()
-            except Exception:
-                self.last_pitchf = None
             self.cache_pitch[:-shift] = self.cache_pitch[shift:].clone()
             self.cache_pitchf[:-shift] = self.cache_pitchf[shift:].clone()
             n_write = pitch.shape[0] - 4

@@ -73,6 +73,7 @@ class DeEsser:
         self.alpha_broad = 1.0 - math.exp(-1.0 / (0.025 * self.sr))
         self.alpha_g = 1.0 - math.exp(-1.0 / (0.045 * self.sr))
         self.gain_zi[0] = 1.0 - self.alpha_g
+        self._need_reset = False
 
     def _reset(self):
         self.zi_bp[:] = 0.0
@@ -83,11 +84,17 @@ class DeEsser:
     def set_amount(self, a):
         self.amount = max(0.0, min(1.0, float(a)))
         if self.amount <= 0.001:
-            self._reset()
+            self._need_reset = True
 
     def process(self, x):
         if self.amount <= 0.001 or x.size == 0:
+            if self._need_reset:
+                self._reset()
+                self._need_reset = False
             return x
+        if self._need_reset:
+            self._reset()
+            self._need_reset = False
         x64 = np.asarray(x, dtype=np.float64)
         sib, self.zi_bp = sosfilt(self.bp, x64, zi=self.zi_bp)
         sib_env, self.sib_env_zi = lfilter(
@@ -329,6 +336,8 @@ class VoiceEngine:
         self.sola_buffer_frame = None
         self.sola_den_kernel = None
         self.sola_search_frame = None
+        self._sola_has_energy = False
+        self._zero_block = None
         self.update_devices()
 
     # ---------- 日志 ----------
@@ -479,10 +488,11 @@ class VoiceEngine:
                     + float(getattr(self.cfg, "block_time", 0.0) or 0.0)
                     + cushion_s
                     + sola_s
-                    + look_s
                 )
-                if getattr(self.cfg, "I_noise_reduce", False):
-                    delay += (GTCRNDenoiser.ALGO_DELAY_S + 0.010) if self._use_ai_input_nr() else sola_s
+                if self.function == "vc":
+                    delay += look_s
+                    if getattr(self.cfg, "I_noise_reduce", False):
+                        delay += (GTCRNDenoiser.ALGO_DELAY_S + 0.010) if self._use_ai_input_nr("vc") else sola_s
             except Exception:
                 delay = 0.0
         rvc = getattr(self, "rvc", None)
@@ -974,8 +984,11 @@ class VoiceEngine:
         self.auto_gain = bool(enabled)
         self.f0_smooth = bool(enabled)
         rvc = getattr(self, "rvc", None)
-        if rvc is not None and hasattr(rvc, "f0_conf_gate"):
-            rvc.f0_conf_gate = self.f0_smooth
+        if rvc is not None:
+            if hasattr(rvc, "f0_conf_gate"):
+                rvc.f0_conf_gate = self.f0_smooth
+            if hasattr(rvc, "f0_smooth"):
+                rvc.f0_smooth = self.f0_smooth
         if not self.auto_gain:
             self._agc_gain = 1.0
 
@@ -1239,10 +1252,15 @@ class VoiceEngine:
         ).to(device)
 
     def _wrap_rvc_f0(self, rvc_obj):
-        """包装上游 RVC.get_f0：开启智能稳声时同步 RMVPE 置信度门控并抑制孤立 1–2 帧八度劈叉。"""
+        """同步智能稳声配置；FastRVC 已在 CPU numpy 侧原地清洗八度劈叉（零 GPU↔CPU 往返）。"""
         try:
+            smooth = bool(getattr(self, "f0_smooth", True))
             if hasattr(rvc_obj, "f0_conf_gate"):
-                rvc_obj.f0_conf_gate = bool(getattr(self, "f0_smooth", True))
+                rvc_obj.f0_conf_gate = smooth
+            if hasattr(rvc_obj, "f0_smooth"):
+                rvc_obj.f0_smooth = smooth
+            if isinstance(rvc_obj, FastRVC):
+                return
             _orig_get_f0 = rvc_obj.get_f0
 
             def _wrapped_get_f0(*args, **kwargs):
@@ -1300,18 +1318,29 @@ class VoiceEngine:
             rate = float(index_rate)
             if index_path and os.path.isfile(index_path) and rate > 0:
                 bundle = load_index_bundle(index_path, rvc.device)
+            applied_be = "none"
+            expected_dim = 0
             with self._cb_lock:
                 if self.rvc is rvc:
                     self.cfg.index_path = index_path
-                    self.cfg.index_rate = rate if bundle is not None else 0.0
                     if hasattr(rvc, "apply_index_bundle"):
                         rvc.apply_index_bundle(bundle, index_path, rate)
+                        self.cfg.index_rate = float(getattr(rvc, "index_rate", 0.0))
+                        applied_be = getattr(rvc, "index_backend", "none")
+                        expected_dim = 256 if getattr(rvc, "version", "v2") == "v1" else 768
                     else:
+                        self.cfg.index_rate = 0.0
                         rvc.index_path = index_path
                         rvc.index_rate = 0.0
+        if bundle is not None and rate > 0 and applied_be == "none" and expected_dim and bundle.dim != expected_dim:
+            self._log(
+                "索引维度不匹配（模型需 %d 维，索引为 %d 维），已自动跳过：%s",
+                expected_dim, bundle.dim, os.path.basename(index_path),
+            )
+            return False
         tag = "关闭"
-        if bundle is not None and rate > 0:
-            be = "GPU FP16" if bundle.backend == "gpu_fp16" else "CPU FAISS"
+        if applied_be != "none" and rate > 0:
+            be = "GPU FP16" if applied_be == "gpu_fp16" else "CPU FAISS"
             tag = "%s（%s）" % (os.path.basename(index_path), be)
         self._log("索引已更新：%s", tag)
         return True
@@ -1381,6 +1410,7 @@ class VoiceEngine:
                 self.resampler2 = new_resampler2
                 if self.sola_buffer is not None:
                     self.sola_buffer.zero_()
+                self._sola_has_energy = False
                 self._agc_gain = 1.0
                 self._release_old_rvc(old_rvc, new_rvc)
                 if old_resampler2 is not None and old_resampler2 is not new_resampler2:
@@ -1494,6 +1524,8 @@ class VoiceEngine:
             * self.zc
         )
         self.block_frame_16k = 160 * self.block_frame // self.zc
+        self._zero_block = np.zeros(self.block_frame, dtype=np.float32)
+        self._sola_has_energy = False
         self.scope_in = np.zeros(self.block_frame, dtype=np.float32)
         self.scope_out = np.zeros(self.block_frame, dtype=np.float32)
         self.crossfade_frame = (
@@ -1654,6 +1686,7 @@ class VoiceEngine:
             self.input_wav_res.zero_()
             self.output_buffer.zero_()
             self.sola_buffer.zero_()
+            self._sola_has_energy = False
             self.nr_buffer.zero_()
             self.rvc.cache_pitch.zero_()
             self.rvc.cache_pitchf.zero_()
@@ -1879,8 +1912,9 @@ class VoiceEngine:
         except Exception:
             pass
         try:
-            if torch.cuda.is_available() and getattr(self.rvc_config.device, "type", "") == "cuda":
-                torch.cuda.set_device(self.rvc_config.device)
+            dev = self.rvc_config.device
+            if torch.cuda.is_available() and str(getattr(dev, "type", dev) or "").lower().startswith("cuda"):
+                torch.cuda.set_device(dev)
         except Exception:
             pass
 
@@ -2013,6 +2047,19 @@ class VoiceEngine:
             and self._out_gate_gain <= 1e-4
             and self._silent_samples >= self.input_wav.shape[0]
         )
+        if silence_bypass and not getattr(self, "_sola_has_energy", True):
+            # 长静音且 SOLA 尾音缓冲已归零：零 GPU 分配、零 D2H 拷贝、跳过全部无意义后处理
+            zb = getattr(self, "_zero_block", None)
+            if zb is None or zb.shape[0] != self.block_frame:
+                zb = np.zeros(self.block_frame, dtype=np.float32)
+                self._zero_block = zb
+            total_time = time.perf_counter() - start_time
+            if self._running:
+                self.stat_infer = 0
+                with self._lat_lock:
+                    self._lat_cb.append(total_time * 1000.0)
+                    self._lat_infer.append(0.0)
+            return zb
         if silence_bypass:
             infer_wav = torch.zeros(
                 self.block_frame + self.sola_buffer_frame + self.sola_search_frame,
@@ -2106,8 +2153,8 @@ class VoiceEngine:
             and hasattr(self.rvc, "cache_pitchf")
         ):
             infer_wav = self._apply_breath_tamer(infer_wav)
-        # SOLA algorithm from https://github.com/yxlllc/DDSP-SVC（静音缓冲与原声直通免搜相位偏移）
-        if silence_bypass or cur_fn != "vc" or float(torch.dot(self.sola_buffer, self.sola_buffer)) < 1e-6:
+        # SOLA algorithm from https://github.com/yxlllc/DDSP-SVC（静音缓冲与原声直通免搜相位偏移，零前置 GPU 同步）
+        if silence_bypass or cur_fn != "vc" or not getattr(self, "_sola_has_energy", True):
             sola_offset = 0
         else:
             conv_input = infer_wav[
@@ -2134,6 +2181,7 @@ class VoiceEngine:
         self.sola_buffer[:] = infer_wav[
             self.block_frame : self.block_frame + self.sola_buffer_frame
         ]
+        self._sola_has_energy = not silence_bypass
         # 单声道 1D 全链路后处理（相比双声道重复滤波减半 CPU 开销）
         y = infer_wav[: self.block_frame].detach().cpu().numpy().astype(np.float32, copy=False)
         if cur_fn == "vc":

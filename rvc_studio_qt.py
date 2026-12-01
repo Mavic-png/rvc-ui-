@@ -615,6 +615,8 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
 
 
 def set_widget_prop(widget, prop, val):
+    if widget.property(prop) == val:
+        return
     widget.setProperty(prop, val)
     widget.style().unpolish(widget)
     widget.style().polish(widget)
@@ -1016,10 +1018,15 @@ class LevelMeterBar(QWidget):
         self.setFixedHeight(height)
 
     def set_rms(self, rms):
-        db = 20.0 * float(np.log10(max(float(rms), 1e-6)))
+        prev = self.level
+        db = 20.0 * math.log10(max(float(rms), 1e-6))
         norm = max(0.0, min(1.0, (db + 55.0) / 48.0))
-        self.level = norm if norm > self.level else self.level * 0.72 + norm * 0.28
-        self.update()
+        nxt = norm if norm > prev else prev * 0.72 + norm * 0.28
+        if nxt < 0.005:
+            nxt = 0.0
+        self.level = nxt
+        if abs(nxt - prev) > 0.004 or (nxt == 0.0 and prev > 0.0):
+            self.update()
 
     def clear(self):
         self.level = 0.0
@@ -1048,24 +1055,40 @@ class SmoothWavePill(QWidget):
         self.env = 0.0
         self.phase = 0.0
         self.active = False
+        self._idle_drawn = False
         self.setFixedHeight(height)
 
     def feed_rms(self, rms, running=True):
         if not running:
+            if self.env == 0.0 and not self.active and self._idle_drawn:
+                return
             self.env = 0.0
             self.active = False
+            self._idle_drawn = True
             self.update()
             return
-        db = 20.0 * float(np.log10(max(float(rms), 1e-6)))
+        db = 20.0 * math.log10(max(float(rms), 1e-6))
         target = max(0.0, min(1.0, (db + 48.0) / 36.0))
-        self.env = target if target > self.env else self.env * 0.68 + target * 0.32
-        self.active = self.env > 0.08
+        nxt = target if target > self.env else self.env * 0.68 + target * 0.32
+        if nxt < 0.004:
+            nxt = 0.0
+        prev_active = self.active
+        self.env = nxt
+        self.active = nxt > 0.08
+        if not self.active and nxt == 0.0:
+            if not prev_active and self._idle_drawn:
+                return
+            self._idle_drawn = True
+            self.update()
+            return
+        self._idle_drawn = False
         self.phase += 0.34 if self.active else 0.08
         self.update()
 
     def clear(self):
         self.env = 0.0
         self.active = False
+        self._idle_drawn = False
         self.update()
 
     def paintEvent(self, _event):
@@ -1085,27 +1108,34 @@ class SmoothWavePill(QWidget):
         span = max(4.0, w - pad_x * 2)
         mid = h / 2.0
         amp = (h * 0.36) * self.env
-        path = QPainterPath()
-        steps = max(36, int(span / 2.5))
-        for i in range(steps + 1):
-            u = i / steps
-            x = pad_x + u * span
-            window = np.sin(np.pi * u) ** 1.35
-            wave = (
-                np.sin(u * np.pi * 5.0 + self.phase) * 0.65
-                + np.sin(u * np.pi * 9.0 - self.phase * 1.4) * 0.35
-            )
-            y = mid + wave * amp * window
-            if i == 0:
-                path.moveTo(x, y)
-            else:
-                path.lineTo(x, y)
         col = QColor(T["GREEN"] if self.active else T["WAVE_IDLE"])
         pen = QPen(col, 2.2 if self.active else 1.6)
         pen.setCapStyle(Qt.RoundCap)
         pen.setJoinStyle(Qt.RoundJoin)
         p.setBrush(Qt.NoBrush)
         p.setPen(pen)
+        if amp < 0.25:
+            p.drawLine(QPointF(pad_x, mid), QPointF(pad_x + span, mid))
+            return
+        path = QPainterPath()
+        steps = max(36, int(span / 2.5))
+        pi = math.pi
+        ph = self.phase
+        ph14 = ph * 1.4
+        inv_steps = 1.0 / steps
+        for i in range(steps + 1):
+            u = i * inv_steps
+            x = pad_x + u * span
+            window = math.sin(pi * u) ** 1.35
+            wave = (
+                math.sin(u * pi * 5.0 + ph) * 0.65
+                + math.sin(u * pi * 9.0 - ph14) * 0.35
+            )
+            y = mid + wave * amp * window
+            if i == 0:
+                path.moveTo(x, y)
+            else:
+                path.lineTo(x, y)
         p.drawPath(path)
 
 
@@ -1332,28 +1362,34 @@ class MiniFloatingBar(QWidget):
         self.bar_out.set_rms(0.0 if muted else (out_rms if running else 0.0))
         self.wave_pill.feed_rms(0.0 if muted else out_rms, running=running and not muted)
         if muted:
-            self.lbl_ptt.setText("⊘ 已静音")
-            set_widget_prop(self.lbl_ptt, "state", "muted")
+            txt, st = "⊘ 已静音", "muted"
         elif not running:
-            self.lbl_ptt.setText("○ 待机")
-            set_widget_prop(self.lbl_ptt, "state", "standby")
+            txt, st = "○ 待机", "standby"
         elif raw_mode:
-            self.lbl_ptt.setText("● 原声" if self.wave_pill.active else "○ 原声")
-            set_widget_prop(self.lbl_ptt, "state", "raw")
+            txt, st = ("● 原声" if self.wave_pill.active else "○ 原声"), "raw"
         elif self.wave_pill.active:
-            self.lbl_ptt.setText("● 输出中")
-            set_widget_prop(self.lbl_ptt, "state", "active")
+            txt, st = "● 输出中", "active"
         else:
-            self.lbl_ptt.setText("○ 可松麦")
-            set_widget_prop(self.lbl_ptt, "state", "idle")
+            txt, st = "○ 可松麦", "idle"
+        if self.lbl_ptt.text() != txt:
+            self.lbl_ptt.setText(txt)
+        set_widget_prop(self.lbl_ptt, "state", st)
 
     def sync_meta(self, model_name, pitch, running, delay_ms=0):
-        self.lbl_pitch.setText("%+d" % int(pitch))
-        self.btn_toggle.setText("■" if running else "▶")
-        self.btn_toggle.setObjectName("primaryRunning" if running else "primary")
-        self.btn_toggle.style().unpolish(self.btn_toggle)
-        self.btn_toggle.style().polish(self.btn_toggle)
-        self.setToolTip("%s · 延迟 %d ms · 右键切模型/调透明" % (model_name or "RVC Studio", int(delay_ms)))
+        p_txt = "%+d" % int(pitch)
+        if self.lbl_pitch.text() != p_txt:
+            self.lbl_pitch.setText(p_txt)
+        b_txt = "■" if running else "▶"
+        if self.btn_toggle.text() != b_txt:
+            self.btn_toggle.setText(b_txt)
+        want_name = "primaryRunning" if running else "primary"
+        if self.btn_toggle.objectName() != want_name:
+            self.btn_toggle.setObjectName(want_name)
+            self.btn_toggle.style().unpolish(self.btn_toggle)
+            self.btn_toggle.style().polish(self.btn_toggle)
+        tip = "%s · 延迟 %d ms · 右键切模型/调透明" % (model_name or "RVC Studio", int(delay_ms))
+        if self.toolTip() != tip:
+            self.setToolTip(tip)
 
     def set_bar_opacity(self, opacity):
         val = max(0.55, min(1.0, float(opacity)))
@@ -1997,7 +2033,7 @@ class Studio(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("RVC Studio v3.0.9")
+        self.setWindowTitle("RVC Studio v3.0.10")
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.resize(1004, 694)
@@ -2138,8 +2174,14 @@ class Studio(QMainWindow):
 
     def _handle_engine_error(self, message, is_cuda):
         self.running = False
+        self._active_route = None
         self.status_timer.stop()
+        self.device_timer.stop()
         self.wave_timer.stop()
+        self._formant_timer.stop()
+        self._hot_model_timer.stop()
+        self._pending_formant = None
+        self._hot_pending = None
         self._apply_run_ui(False, "●  已停止")
         self.append_log("音频回调异常：%s" % message)
         crash_log = os.path.join(RVC_DIR, "logs", "realtime_crash.log")
@@ -2352,7 +2394,7 @@ class Studio(QMainWindow):
         brand.setSpacing(1)
         t = QLabel("RVC Studio")
         t.setObjectName("brandTitle")
-        s = QLabel("Voice Workbench · v3.0.9")
+        s = QLabel("Voice Workbench · v3.0.10")
         s.setObjectName("sectionHint")
         brand.addWidget(t)
         brand.addWidget(s)
@@ -2902,6 +2944,13 @@ class Studio(QMainWindow):
     def refresh_devices(self):
         import sounddevice as sd
 
+        if not self.running and self.worker is None and self.engine is not None:
+            try:
+                if hasattr(self.engine, "stop_audition_playback"):
+                    self.engine.stop_audition_playback()
+                self.engine.update_devices(hostapi_name=self.host_combo.currentText() or None)
+            except Exception:
+                pass
         apis = sd.query_hostapis()
         cur = self.host_combo.currentText()
         self.host_combo.blockSignals(True)
@@ -3095,6 +3144,7 @@ class Studio(QMainWindow):
         c_log, l_log = card("运行日志")
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(500)
         self.log_view.setMinimumHeight(130)
         l_log.addWidget(self.log_view)
         lay.addWidget(c_log, 1)
@@ -3452,6 +3502,18 @@ class Studio(QMainWindow):
             self._pending_formant = raw / 100.0
             self._formant_timer.start(150)
             return
+        if key == "index_rate" and raw > 0 and self.engine is not None:
+            rvc_obj = getattr(self.engine, "rvc", None)
+            if rvc_obj is not None and getattr(rvc_obj, "_index_bundle", None) is None:
+                idx_path = self._abs_index()
+                if idx_path and os.path.isfile(idx_path):
+                    eng = self.engine
+                    self._enqueue_hot_task(
+                        lambda: eng.hot_switch_index(idx_path, self.sliders["index_rate"].value() / 100.0),
+                        "加载索引",
+                        "● 加载索引中…",
+                    )
+                    return
         scale = {"formant": 100.0, "index_rate": 100.0, "rms_mix_rate": 100.0,
                  "protect": 100.0, "deess": 100.0}.get(key)
         if scale:
@@ -3487,10 +3549,22 @@ class Studio(QMainWindow):
             for i in range(0, a.size, step)
         ][:parts]
 
+    def _ui_wave_visible(self):
+        main_vis = self.isVisible() and not self.isMinimized()
+        mini_vis = hasattr(self, "mini_bar") and self.mini_bar.isVisible()
+        return main_vis, mini_vis
+
     def _poll_wave(self):
         if self.engine is None or not self.running:
             return
         try:
+            main_vis, mini_vis = self._ui_wave_visible()
+            if not main_vis and not mini_vis:
+                if getattr(self.engine, "show_scope", True):
+                    self.engine.set_scope(False)
+                return
+            if not getattr(self.engine, "show_scope", True):
+                self.engine.set_scope(True)
             out_chunk, in_chunk = (
                 self.engine.pop_scope_chunks()
                 if hasattr(self.engine, "pop_scope_chunks")
@@ -3498,34 +3572,34 @@ class Studio(QMainWindow):
             )
             if out_chunk is not None and out_chunk.size:
                 out_rms = float(np.sqrt(np.mean(out_chunk * out_chunk) + 1e-12))
-                if self.wave_out.enabled:
+                if main_vis and self.wave_out.enabled:
                     self.wave_out.push(out_chunk)
             else:
                 out_rms = float(getattr(self.engine, "out_rms_last", 0.0))
             if in_chunk is not None and in_chunk.size:
                 ig = float(getattr(self.engine, "input_gain", 1.0) or 1.0)
                 in_rms = float(np.sqrt(np.mean(in_chunk * in_chunk) + 1e-12)) * ig
-                if self.wave_in.enabled:
+                if main_vis and self.wave_in.enabled:
                     self.wave_in.push(in_chunk)
             else:
                 in_rms = float(getattr(self.engine, "in_rms_last", 0.0))
-            self.bar_in.set_rms(in_rms)
-            self.bar_out.set_rms(0.0 if self.muted else out_rms)
-            self.hero_wave_pill.feed_rms(0.0 if self.muted else out_rms, running=not self.muted)
             raw_mode = self.rb_monitor.isChecked()
-            if self.muted:
-                self.lbl_hero_ptt.setText("⊘ 已静音")
-                set_widget_prop(self.lbl_hero_ptt, "state", "muted")
-            elif raw_mode:
-                self.lbl_hero_ptt.setText("● 原声输出" if self.hero_wave_pill.active else "○ 原声待机")
-                set_widget_prop(self.lbl_hero_ptt, "state", "raw")
-            elif self.hero_wave_pill.active:
-                self.lbl_hero_ptt.setText("● 正在输出")
-                set_widget_prop(self.lbl_hero_ptt, "state", "active")
-            else:
-                self.lbl_hero_ptt.setText("○ 可松麦")
-                set_widget_prop(self.lbl_hero_ptt, "state", "idle")
-            if self.mini_bar.isVisible():
+            if main_vis:
+                self.bar_in.set_rms(in_rms)
+                self.bar_out.set_rms(0.0 if self.muted else out_rms)
+                self.hero_wave_pill.feed_rms(0.0 if self.muted else out_rms, running=not self.muted)
+                if self.muted:
+                    txt, st = "⊘ 已静音", "muted"
+                elif raw_mode:
+                    txt, st = ("● 原声输出" if self.hero_wave_pill.active else "○ 原声待机"), "raw"
+                elif self.hero_wave_pill.active:
+                    txt, st = "● 正在输出", "active"
+                else:
+                    txt, st = "○ 可松麦", "idle"
+                if self.lbl_hero_ptt.text() != txt:
+                    self.lbl_hero_ptt.setText(txt)
+                set_widget_prop(self.lbl_hero_ptt, "state", st)
+            if mini_vis:
                 self.mini_bar.update_audio(in_rms, out_rms, True, muted=self.muted, raw_mode=raw_mode)
         except Exception:
             return
@@ -3732,7 +3806,7 @@ class Studio(QMainWindow):
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
         tray = QSystemTrayIcon(app_icon, self)
-        tray.setToolTip("RVC Studio v3.0.9")
+        tray.setToolTip("RVC Studio v3.0.10")
         self._tray_popover = TrayPopover(self, app_icon)
         tray.activated.connect(self._on_tray_activated)
         tray.show()
@@ -4153,6 +4227,20 @@ class Studio(QMainWindow):
             return
         host_name, in_dev, out_dev = route
         try:
+            st = getattr(self.engine, "stream", None)
+            if st is None or not getattr(st, "active", True):
+                msg = "音频流已意外中断（可能因音频设备断开或被独占）"
+                self.append_log(msg)
+                try:
+                    LOGGER.warning(msg)
+                except Exception:
+                    pass
+                self.lbl_restart.setText("音频设备已断开，请重新选择设备后启动")
+                self.lbl_restart.setVisible(True)
+                self.stop_engine()
+                self._apply_run_ui(False, "● 设备已断开")
+                self.refresh_devices()
+                return
             import sounddevice as sd
             apis = sd.query_hostapis()
             api = next((a for a in apis if a.get("name") == host_name), None)
@@ -4246,6 +4334,8 @@ class Studio(QMainWindow):
     def _hide_to_tray(self):
         self._save_settings()
         self.hide()
+        if self.engine is not None and not (hasattr(self, "mini_bar") and self.mini_bar.isVisible()):
+            self.engine.set_scope(False)
         if not self._tray_notified and self.tray is not None:
             self._tray_notified = True
             try:
