@@ -25,6 +25,11 @@ from PySide6.QtWidgets import (
 from tools import calibrator as cal
 
 AUDIO_FILTER = "音频/视频文件 (*.wav *.flac *.mp3 *.ogg *.m4a *.aac *.wma *.mp4 *.mkv *.webm);;全部文件 (*.*)"
+CALIB_PROMPTS = (
+    ("日常通用", "你好呀，今天天气真不错，晚上一起去语音房试试声线吧。"),
+    ("温柔慢聊", "微风吹过树梢，夕阳洒在湖面上，听起来是不是很温柔呢？"),
+    ("清脆活力", "哈喽大家好，欢迎来到我的频道，喜欢的话记得点个关注哦！"),
+)
 
 
 class CalibRecordWorker(QThread):
@@ -257,7 +262,13 @@ class CalibrationDialog(QDialog):
         self._build_step3_results()
         self._build_footer(slay)
         self._sync_controls()
-        self.resize(self.width(), 440)
+        self.resize(self.width(), 490)
+
+    def _next_prompt(self):
+        self._prompt_idx = (self._prompt_idx + 1) % len(CALIB_PROMPTS)
+        tag, txt = CALIB_PROMPTS[self._prompt_idx]
+        self.lbl_prompt_tag.setText(tag)
+        self.lbl_prompt_text.setText("「%s」" % txt)
 
 
     def _make_wave_pill(self):
@@ -283,16 +294,38 @@ class CalibrationDialog(QDialog):
         top.setSpacing(8)
         t = QLabel("① 采集你的原声")
         t.setStyleSheet("font-size: 12.5px; font-weight: 700;")
-        self.lbl_rec_stat = QLabel("先保持 1 秒安静测底噪，随后自然说 3–5 秒话")
+        self.lbl_rec_stat = QLabel("先保持 1 秒安静测底噪，再自然朗读下方句子")
         self.lbl_rec_stat.setObjectName("sectionHint")
         top.addWidget(t)
         top.addWidget(self.lbl_rec_stat, 1)
         lay.addLayout(top)
 
+        self._prompt_idx = 0
+        pbox = QFrame()
+        pbox.setObjectName("calibPrompt")
+        pl = QHBoxLayout(pbox)
+        pl.setContentsMargins(10, 7, 8, 7)
+        pl.setSpacing(8)
+        self.lbl_prompt_tag = QLabel(CALIB_PROMPTS[0][0])
+        self.lbl_prompt_tag.setObjectName("calibBadge")
+        self.lbl_prompt_text = QLabel("「%s」" % CALIB_PROMPTS[0][1])
+        self.lbl_prompt_text.setStyleSheet("font-size: 12.5px; font-weight: 600;")
+        self.lbl_prompt_text.setWordWrap(True)
+        self.lbl_prompt_text.setToolTip("覆盖全部基础元音与常见齿音，用平时聊天的语速自然读完即可")
+        b_next = QPushButton("换一句")
+        b_next.setObjectName("ghost")
+        b_next.setStyleSheet("padding: 3px 8px; font-size: 10.5px;")
+        b_next.setCursor(Qt.PointingHandCursor)
+        b_next.clicked.connect(self._next_prompt)
+        pl.addWidget(self.lbl_prompt_tag)
+        pl.addWidget(self.lbl_prompt_text, 1)
+        pl.addWidget(b_next)
+        lay.addWidget(pbox)
+
         row = QHBoxLayout()
         row.setSpacing(8)
         self.wave_pill = self._make_wave_pill()
-        self.btn_rec = QPushButton("●  录制 5 秒干声")
+        self.btn_rec = QPushButton("●  录制 6 秒干声")
         self.btn_rec.setObjectName("primary")
         self.btn_rec.setStyleSheet("padding: 7px 14px; border-radius: 9px; font-size: 12px;")
         self.btn_rec.setCursor(Qt.PointingHandCursor)
@@ -531,7 +564,7 @@ class CalibrationDialog(QDialog):
         self._stop_playback()
         host = self.studio.host_combo.currentText() if hasattr(self.studio, "host_combo") else ""
         inp = self.studio.in_combo.currentText() if hasattr(self.studio, "in_combo") else ""
-        w = CalibRecordWorker(5.5, host, inp, parent=self)
+        w = CalibRecordWorker(6.0, host, inp, parent=self)
         w.level.connect(self._on_rec_level)
         w.finished_ok.connect(self._on_rec_done)
         w.failed.connect(self._on_rec_failed)
@@ -543,18 +576,18 @@ class CalibrationDialog(QDialog):
         self.btn_rec.setObjectName("primaryRunning")
         self.btn_rec.style().unpolish(self.btn_rec)
         self.btn_rec.style().polish(self.btn_rec)
-        self.lbl_rec_stat.setText("● 正在录音… 先安静 1 秒测底噪，再自然说一句话")
+        self.lbl_rec_stat.setText("● 正在录音… 先安静 1 秒测底噪，再自然朗读下方句子")
         self._sync_controls()
         w.start()
 
     def _on_rec_level(self, rms, elapsed):
         if hasattr(self.wave_pill, "feed_rms"):
             self.wave_pill.feed_rms(rms, running=True)
-        phase = "请保持安静测底噪…" if elapsed < 0.9 else "请自然说一句完整的话…"
-        self.lbl_rec_stat.setText("● %.1fs / 5.5s · %s" % (elapsed, phase))
+        phase = "请保持安静测底噪…" if elapsed < 0.9 else "请自然朗读下方校准句…"
+        self.lbl_rec_stat.setText("● %.1fs / 6.0s · %s" % (elapsed, phase))
 
     def _reset_rec_btn(self):
-        self.btn_rec.setText("●  重新录制 5 秒")
+        self.btn_rec.setText("●  重新录制 6 秒")
         self.btn_rec.setObjectName("primary")
         self.btn_rec.style().unpolish(self.btn_rec)
         self.btn_rec.style().polish(self.btn_rec)

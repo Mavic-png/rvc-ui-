@@ -632,6 +632,11 @@ QFrame#calibDrop[drag="true"] {{
     background: {t["GREEN_BG"]};
     border: 1.5px solid {t["GREEN"]};
 }}
+QFrame#calibPrompt {{
+    background: {t["CARD"]};
+    border: 1px solid {t["LINE"]};
+    border-radius: 9px;
+}}
 QLabel#calibBadge {{
     background: {t["CARD"]};
     color: {t["SECOND"]};
@@ -2386,10 +2391,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.0.23")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.0.24")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.0.23"
+    APP_VERSION = "v3.0.24"
 
 
 class UpdateCheckWorker(QThread):
