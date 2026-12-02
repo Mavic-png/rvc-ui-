@@ -2102,10 +2102,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.0.15")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.0.16")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.0.15"
+    APP_VERSION = "v3.0.16"
 
 
 class UpdateCheckWorker(QThread):
@@ -2209,6 +2209,7 @@ class Studio(QMainWindow):
         self._hotkey_filter = None
         self.tray = None
         self.engine = None
+        self._infer_device_pref = "auto"
         self.worker = None
         self._hot_worker = None
         self._hot_pending = None
@@ -2318,10 +2319,40 @@ class Studio(QMainWindow):
         engine.on_log(self.engine_log.emit)
         engine.on_error(self._on_engine_error)
         engine.set_muted(self.muted)
+        self._fill_infer_devices()
+        if hasattr(engine, "apply_infer_device"):
+            engine.apply_infer_device(getattr(self, "_infer_device_pref", "auto"))
         self.btn_start.setEnabled(True)
-        self.append_log("引擎就绪")
+        self.append_log("引擎就绪（推理设备：%s）" % engine._describe_device(engine.rvc_config.device))
         if hasattr(self, "chk_auto_start") and self.chk_auto_start.isChecked():
             QTimer.singleShot(120, self.start_engine)
+
+    def _fill_infer_devices(self):
+        if not hasattr(self, "gpu_combo") or self.engine is None:
+            return
+        pref = getattr(self, "_infer_device_pref", "auto") or "auto"
+        items = self.engine.list_infer_devices() if hasattr(self.engine, "list_infer_devices") else [("auto", "自动选择（默认最佳显卡）")]
+        self.gpu_combo.blockSignals(True)
+        self.gpu_combo.clear()
+        sel_idx = 0
+        for idx, (key, label) in enumerate(items):
+            self.gpu_combo.addItem(label, key)
+            if key == pref:
+                sel_idx = idx
+        self.gpu_combo.setCurrentIndex(sel_idx)
+        self.gpu_combo.blockSignals(False)
+
+    def _on_infer_device_changed(self, _idx):
+        if not hasattr(self, "gpu_combo"):
+            return
+        pref = str(self.gpu_combo.currentData() or "auto")
+        self._infer_device_pref = pref
+        self._save_settings()
+        if self.running:
+            self.lbl_restart.setText("推理显卡已修改，重启音频后生效")
+            self.lbl_restart.setVisible(True)
+        elif self.engine is not None and hasattr(self.engine, "apply_infer_device"):
+            self.engine.apply_infer_device(pref)
 
     def _on_engine_failed(self, message):
         self.append_log("引擎加载失败：%s" % message)
@@ -3362,6 +3393,22 @@ class Studio(QMainWindow):
         nr_row.addStretch(1)
         nr_row.addWidget(self.lbl_restart)
         l_buf.addLayout(nr_row)
+
+        gpu_row = QHBoxLayout()
+        gpu_row.setSpacing(10)
+        lbl_gpu = QLabel("推理显卡")
+        lbl_gpu.setObjectName("fieldLabel")
+        self.gpu_combo = QComboBox()
+        self.gpu_combo.setMinimumWidth(300)
+        self.gpu_combo.addItem("自动选择（默认最佳显卡）", "auto")
+        self.gpu_combo.setToolTip("多显卡/双显卡可指定副卡进行 RVC 推理，减轻主显卡游戏负载；切换后重启音频生效")
+        self.gpu_combo.currentIndexChanged.connect(self._on_infer_device_changed)
+        lbl_gpu_tip = QLabel("双显卡可指定副卡推理 · 自动适配 CUDA Graph 与 FP32")
+        lbl_gpu_tip.setObjectName("helper")
+        gpu_row.addWidget(lbl_gpu)
+        gpu_row.addWidget(self.gpu_combo, 1)
+        gpu_row.addWidget(lbl_gpu_tip)
+        l_buf.addLayout(gpu_row)
         lay.addWidget(c_buf)
 
         c_stat, l_stat = card("实时性能指标")
@@ -4297,6 +4344,8 @@ class Studio(QMainWindow):
             self._mini_opacity = max(0.55, min(1.0, float(data.get("mini_opacity", 0.96))))
         except Exception:
             self._mini_opacity = 0.96
+        self._infer_device_pref = str(data.get("infer_device") or "auto").strip() or "auto"
+        self._fill_infer_devices()
         for key, value in (data.get("sliders") or {}).items():
             if key in self.sliders:
                 try:
@@ -4328,6 +4377,7 @@ class Studio(QMainWindow):
             "hotkey_raw": self._hotkey_specs.get("raw", ""),
             "mini_pos": self._mini_pos,
             "mini_opacity": round(float(self._mini_opacity), 2),
+            "infer_device": getattr(self, "_infer_device_pref", "auto"),
             "sliders": {k: s.value() for k, s in self.sliders.items()},
             "model_presets": self.model_presets,
             "pinned_models": self.pinned_models,
@@ -4388,6 +4438,7 @@ class Studio(QMainWindow):
             "I_noise_reduce": self.chk_in_nr.isChecked(),
             "O_noise_reduce": self.chk_out_nr.isChecked(),
             "show_scope": self.chk_scope.isChecked(),
+            "infer_device": getattr(self, "_infer_device_pref", "auto"),
         })
         return v
 

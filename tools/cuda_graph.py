@@ -15,7 +15,8 @@ MAX_CAPTURES_ENV = "RVC_CUDA_GRAPH_MAX_CAPTURES"
 DEFAULT_MAX_CACHE = 8
 DEFAULT_MAX_CAPTURES = 16
 _probe_lock = threading.Lock()
-_probe_result = None
+_probe_results = {}
+_initial_env = os.environ.get(ENV_NAME)
 # 抓图与 empty_cache 不能并发：PyTorch 在抓图期间调用 empty_cache 会
 # "captures_underway.empty() INTERNAL ASSERT FAILED"。
 _capture_lock = threading.RLock()
@@ -88,11 +89,17 @@ def cuda_graph_disabled_reason():
     return _disabled_reason
 
 
-def empty_cuda_cache_safely():
+def empty_cuda_cache_safely(device=None):
     """空缓存，但避开正在进行的 CUDA Graph 抓图（否则 PyTorch 会 assert）。"""
     with _capture_lock:
         try:
-            torch.cuda.empty_cache()
+            if not torch.cuda.is_available():
+                return True
+            if device is not None and _device_type(device) == "cuda":
+                with torch.cuda.device(_cuda_device(device)):
+                    torch.cuda.empty_cache()
+            else:
+                torch.cuda.empty_cache()
             return True
         except Exception as exc:
             logger.warning("torch.cuda.empty_cache failed: %s", _error_text(exc))
@@ -142,22 +149,22 @@ def detect_cuda_graph_support(device):
 
 
 def configure_cuda_graph(device):
-    global _probe_result
-    explicit = os.environ.get(ENV_NAME)
-    if explicit in {"0", "1"}:
-        if explicit == "0":
-            return False
-        if _device_type(device) != "cuda":
-            os.environ[ENV_NAME] = "0"
-            return False
-    if _disabled_reason is not None:
+    if _initial_env == "0" or _disabled_reason is not None:
         os.environ[ENV_NAME] = "0"
         return False
+    if _device_type(device) != "cuda" or not torch.cuda.is_available():
+        os.environ[ENV_NAME] = "0"
+        return False
+    if _initial_env == "1":
+        os.environ[ENV_NAME] = "1"
+        return True
+    key = str(_cuda_device(device))
     with _probe_lock:
-        if _probe_result is None:
-            _probe_result = detect_cuda_graph_support(device)
-        os.environ[ENV_NAME] = "1" if _probe_result else "0"
-    return bool(_probe_result)
+        if key not in _probe_results:
+            _probe_results[key] = detect_cuda_graph_support(device)
+        ok = bool(_probe_results[key])
+        os.environ[ENV_NAME] = "1" if ok else "0"
+    return ok
 
 
 def cuda_graph_enabled(device):
@@ -188,34 +195,37 @@ class _CapturedCall:
         for static, value in zip(self.inputs, inputs):
             static.copy_(value)
         device = self.inputs[0].device
-        current = torch.cuda.current_stream(device)
-        warmup = torch.cuda.Stream(device=device)
-        warmup.wait_stream(current)
-        with torch.cuda.stream(warmup), torch.no_grad():
-            for _ in range(3):
-                output = function(*self.inputs)
-        current.wait_stream(warmup)
-        torch.cuda.synchronize(device)
-        self.graph = torch.cuda.CUDAGraph()
-        with _capture_lock:
-            with torch.cuda.graph(self.graph), torch.no_grad():
-                self.output = function(*self.inputs)
+        with torch.cuda.device(device):
+            current = torch.cuda.current_stream(device)
+            warmup = torch.cuda.Stream(device=device)
+            warmup.wait_stream(current)
+            with torch.cuda.stream(warmup), torch.no_grad():
+                for _ in range(3):
+                    output = function(*self.inputs)
+            current.wait_stream(warmup)
+            torch.cuda.synchronize(device)
+            self.graph = torch.cuda.CUDAGraph()
+            with _capture_lock:
+                with torch.cuda.graph(self.graph), torch.no_grad():
+                    self.output = function(*self.inputs)
         self.capture_ms = (time.perf_counter() - started) * 1000.0
         self.done_event = None
         del output
 
     def replay(self, inputs):
         with self.lock:
-            stream = torch.cuda.current_stream(self.inputs[0].device)
-            if self.done_event is not None:
-                stream.wait_event(self.done_event)
-            for static, value in zip(self.inputs, inputs):
-                static.copy_(value, non_blocking=True)
-            self.graph.replay()
-            output = _clone_output(self.output)
-            self.done_event = torch.cuda.Event(blocking=False)
-            self.done_event.record(stream)
-            return output
+            device = self.inputs[0].device
+            with torch.cuda.device(device):
+                stream = torch.cuda.current_stream(device)
+                if self.done_event is not None:
+                    stream.wait_event(self.done_event)
+                for static, value in zip(self.inputs, inputs):
+                    static.copy_(value, non_blocking=True)
+                self.graph.replay()
+                output = _clone_output(self.output)
+                self.done_event = torch.cuda.Event(blocking=False)
+                self.done_event.record(stream)
+                return output
 
     def destroy(self):
         """销毁前先同步：图的私有显存池不能在有 kernel 还在跑时归还给分配器。"""

@@ -222,6 +222,10 @@ class VoiceEngine:
             os.path.dirname(os.path.abspath(__file__)), "configs", "config.json")
         self.cfg = EngineConfig()
         self.rvc_config = Config()
+        self._default_rvc_device = str(getattr(self.rvc_config, "device", "cpu"))
+        self._default_rvc_is_half = bool(getattr(self.rvc_config, "is_half", False))
+        self._default_rvc_dml = bool(getattr(self.rvc_config, "dml", False))
+        self.infer_device_pref = "auto"
         self.function = "vc"
         self._last_fn = "vc"
         self.delay_time = 0.0
@@ -368,11 +372,14 @@ class VoiceEngine:
         header = "\n=== %s ===\n" % time.strftime("%Y-%m-%d %H:%M:%S")
         body = str(text).rstrip() + "\n"
         try:
-            body += "cuda_faulted=%s allocated=%.1fMiB reserved=%.1fMiB f0=%s\n" % (
-                self.cuda_faulted,
-                torch.cuda.memory_allocated() / 2 ** 20,
-                torch.cuda.memory_reserved() / 2 ** 20,
-                getattr(self.cfg, "f0method", "?"),
+            dev = getattr(self.rvc_config, "device", "cpu")
+            if torch.cuda.is_available() and str(getattr(dev, "type", dev) or "").lower().startswith("cuda"):
+                alloc = torch.cuda.memory_allocated(dev) / 2 ** 20
+                resv = torch.cuda.memory_reserved(dev) / 2 ** 20
+            else:
+                alloc, resv = 0.0, 0.0
+            body += "device=%s cuda_faulted=%s allocated=%.1fMiB reserved=%.1fMiB f0=%s\n" % (
+                dev, self.cuda_faulted, alloc, resv, getattr(self.cfg, "f0method", "?"),
             )
         except Exception:
             pass
@@ -474,6 +481,92 @@ class VoiceEngine:
             and use_fn == "vc"
         )
 
+    @staticmethod
+    def list_infer_devices():
+        """列举可用推理设备：自动默认、全部 CUDA 显卡（含显存容量）与 CPU 应急。"""
+        items = [("auto", "自动选择（默认最佳显卡）")]
+        try:
+            if torch.cuda.is_available():
+                for i in range(torch.cuda.device_count()):
+                    name = torch.cuda.get_device_name(i)
+                    vram_gb = torch.cuda.get_device_properties(i).total_memory / (1024 ** 3)
+                    items.append(("cuda:%d" % i, "GPU %d · %s (%.1f GB)" % (i, name, vram_gb)))
+        except Exception:
+            pass
+        items.append(("cpu", "CPU（无独显应急 · 延迟较高）"))
+        return items
+
+    @staticmethod
+    def _activate_cuda_device(dev):
+        try:
+            if torch.cuda.is_available() and str(getattr(dev, "type", dev) or "").lower().startswith("cuda"):
+                torch.cuda.set_device(dev)
+        except Exception:
+            pass
+
+    def _describe_device(self, dev_str):
+        s = str(dev_str or "cpu")
+        if s.lower().startswith("cuda") and torch.cuda.is_available():
+            try:
+                idx = int(s.split(":", 1)[1]) if ":" in s else 0
+                return "GPU %d · %s" % (idx, torch.cuda.get_device_name(idx))
+            except Exception:
+                return s
+        return "CPU" if s.lower() == "cpu" else s
+
+    def apply_infer_device(self, spec="auto"):
+        """切换推理显卡/CPU（下次启动或重启音频流时生效），同步更新精度与 CUDA Graph 配置。"""
+        pref = str(spec or "auto").strip() or "auto"
+        self.infer_device_pref = pref
+        if self._running:
+            return str(getattr(self.rvc_config, "device", "cpu"))
+        target_dev = self._default_rvc_device
+        target_half = self._default_rvc_is_half
+        target_dml = self._default_rvc_dml
+        if pref.lower() == "cpu":
+            target_dev, target_half, target_dml = "cpu", False, False
+        elif pref.lower().startswith("cuda"):
+            try:
+                idx = int(pref.split(":", 1)[1]) if ":" in pref else 0
+                if torch.cuda.is_available() and 0 <= idx < torch.cuda.device_count():
+                    target_dev = "cuda:%d" % idx
+                    target_dml = False
+                    major, minor = torch.cuda.get_device_capability(idx)
+                    name = torch.cuda.get_device_name(idx)
+                    mem_gb = torch.cuda.get_device_properties(idx).total_memory / (1024 ** 3) + 0.4
+                    sm = major + minor / 10.0
+                    is_16 = bool(re.search(r"16\d{2}", name)) and sm == 7.5
+                    target_half = bool(sm > 6.1 and not is_16 and mem_gb >= 4.0)
+                else:
+                    self._log("指定显卡 %s 不可用，已回退默认设备：%s", pref, self._describe_device(target_dev))
+            except Exception:
+                self._log("解析推理设备 %s 失败，已回退默认设备", pref)
+        old_dev = str(getattr(self.rvc_config, "device", ""))
+        self.rvc_config.device = target_dev
+        self.rvc_config.is_half = bool(target_half)
+        self.rvc_config.dtype = torch.float16 if target_half else torch.float32
+        self.rvc_config.dml = bool(target_dml)
+        if old_dev != target_dev:
+            self._release_old_rvc(getattr(self, "rvc", None))
+            self.rvc = None
+            for attr in ("resampler", "resampler2"):
+                obj = getattr(self, attr, None)
+                if obj is not None:
+                    clear_cuda_graph_cache(obj)
+                    setattr(self, attr, None)
+            try:
+                from tools.cuda_graph import configure_cuda_graph, empty_cuda_cache_safely
+
+                empty_cuda_cache_safely(old_dev)
+                self._activate_cuda_device(target_dev)
+                configure_cuda_graph(target_dev)
+            except Exception:
+                pass
+            self._log("推理设备已切换为：%s（%s）", self._describe_device(target_dev), target_dev)
+        else:
+            self._activate_cuda_device(target_dev)
+        return target_dev
+
     def status(self):
         delay = 0.0
         if self._running and self.stream is not None:
@@ -510,6 +603,8 @@ class VoiceEngine:
             "vocoder_fp32": bool(getattr(rvc, "vocoder_fp32", False)) if rvc is not None else False,
             "full_fp32": bool(getattr(rvc, "full_fp32", False)) if rvc is not None else False,
             "lookahead_ms": int(round(float(getattr(self.cfg, "lookahead_time", 0.0) or 0.0) * 1000)),
+            "device": str(getattr(self.rvc_config, "device", "cpu")),
+            "device_label": self._describe_device(getattr(self.rvc_config, "device", "cpu")),
             **self.stats_snapshot(),
         }
 
@@ -740,19 +835,41 @@ class VoiceEngine:
                     # 尾部补 80ms 静音，防止 PortAudio 关流时截断最后一个音节
                     sig = np.pad(sig, (0, max(256, int(play_sr * 0.08))))
                     step = max(256, play_sr // 50)
-                    nch = min(2, int(sd.query_devices(dev_idx)["max_output_channels"]))
-                    with sd.OutputStream(
-                        device=dev_idx, samplerate=play_sr, channels=nch,
-                        dtype="float32", blocksize=step,
-                    ) as out_st:
+                    max_out = max(1, int(sd.query_devices(dev_idx)["max_output_channels"]))
+                    ch_tries = []
+                    for _c in (min(2, max_out), max_out, 1):
+                        if 1 <= _c <= max_out and _c not in ch_tries:
+                            ch_tries.append(_c)
+                    out_st = None
+                    nch = ch_tries[0]
+                    open_err = None
+                    for cand_ch in ch_tries:
+                        try:
+                            out_st = sd.OutputStream(
+                                device=dev_idx, samplerate=play_sr, channels=cand_ch,
+                                dtype="float32", blocksize=step,
+                            )
+                            nch = cand_ch
+                            break
+                        except Exception as _oe:  # noqa: BLE001
+                            open_err = _oe
+                    if out_st is None:
+                        raise open_err or RuntimeError("无法打开监听输出流")
+                    buf = np.zeros((step, nch), dtype=np.float32)
+                    with out_st:
                         pos = 0
                         while pos < sig.size and not self._audition_stop.is_set():
                             seg = sig[pos : pos + step]
                             if seg.size < step:
                                 seg = np.pad(seg, (0, step - seg.size))
-                            out_st.write(
-                                seg[:, None] if nch == 1 else np.repeat(seg[:, None], nch, axis=1)
-                            )
+                            if nch == 1:
+                                buf[:, 0] = seg
+                            else:
+                                buf[:, 0] = seg
+                                buf[:, 1] = seg
+                                if nch > 2:
+                                    buf[:, 2:] = 0.0
+                            out_st.write(buf)
                             pos += step
                     played = True
                     break
@@ -1204,6 +1321,8 @@ class VoiceEngine:
         self.cfg.f0method = ["pm", "rmvpe", "fcpe"][
             [values["pm"], values["rmvpe"], values["fcpe"]].index(True)
         ]
+        if "infer_device" in values:
+            self.apply_infer_device(values.get("infer_device", "auto"))
         return True
 
 
@@ -1381,6 +1500,7 @@ class VoiceEngine:
             use_rate = self.cfg.index_rate if index_rate is None else float(index_rate)
             if not index_path or not os.path.isfile(index_path):
                 use_rate = 0.0
+            self._activate_cuda_device(self.rvc_config.device)
             new_rvc = FastRVC(
                 use_pitch, use_formant, pth_path, index_path, use_rate,
                 self.rvc_config, cur_rvc,
@@ -1431,22 +1551,30 @@ class VoiceEngine:
         self.reset_stats()
         self.in_rms_last = 0.0
         self.out_rms_last = 0.0
+        self._activate_cuda_device(self.rvc_config.device)
         old_rvc = getattr(self, "rvc", None)
+        old_dev = str(getattr(old_rvc, "device", "")) if old_rvc is not None else ""
+        same_dev = bool(old_rvc is not None and old_dev == str(self.rvc_config.device))
         if getattr(self, "resampler", None) is not None:
             clear_cuda_graph_cache(self.resampler)
             self.resampler = None
         if getattr(self, "resampler2", None) is not None:
             clear_cuda_graph_cache(self.resampler2)
             self.resampler2 = None
-        if old_rvc is not None and getattr(old_rvc, "net_g", None) is not None:
+        if old_rvc is not None and not same_dev:
+            self._release_old_rvc(old_rvc)
+            self.rvc = None
+            old_rvc = None
+        elif old_rvc is not None and getattr(old_rvc, "net_g", None) is not None:
             clear_cuda_graph_cache(old_rvc.net_g)
         try:
             from tools.cuda_graph import empty_cuda_cache_safely
 
-            empty_cuda_cache_safely()
+            empty_cuda_cache_safely(old_dev or self.rvc_config.device)
         except Exception:
             try:
-                torch.cuda.empty_cache()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
             except Exception:
                 pass
         init_idx_rate = (
@@ -1461,7 +1589,7 @@ class VoiceEngine:
             self.cfg.index_path,
             init_idx_rate,
             self.rvc_config,
-            old_rvc,
+            old_rvc if same_dev else None,
         )
         self._release_old_rvc(old_rvc, new_rvc)
         self.rvc = new_rvc
@@ -1481,29 +1609,23 @@ class VoiceEngine:
                 float(getattr(self.cfg, "protect", 0.33)),
                 int(round(float(getattr(self.cfg, "lookahead_time", 0.04)) * 1000)),
             )
-        self.cfg.channels = self.get_device_channels()
         dev_sr = self.get_device_samplerate()
         want_sr = (
             self.rvc.tgt_sr
             if self.cfg.sr_type == "sr_model"
             else dev_sr
         )
-
-        def _supports(sr):
-            try:
-                sd.check_input_settings(
-                    device=sd.default.device[0], channels=self.cfg.channels,
-                    samplerate=int(sr), dtype="float32")
-                sd.check_output_settings(
-                    device=sd.default.device[1], channels=self.cfg.channels,
-                    samplerate=int(sr), dtype="float32")
-                return True
-            except Exception:
-                return False
-
-        if not _supports(want_sr):
+        wasapi_ex = (
+            sd.WasapiSettings(exclusive=True)
+            if ("WASAPI" in self.cfg.sg_hostapi and self.cfg.sg_wasapi_exclusive)
+            else None
+        )
+        picked_ch = self._pick_channels_for_sr(want_sr, extra_settings=wasapi_ex)
+        if picked_ch is None and int(want_sr) != int(dev_sr):
             self._log("采样率 %s 不被设备支持，回退到 %s", want_sr, dev_sr)
             want_sr = dev_sr
+            picked_ch = self._pick_channels_for_sr(want_sr, extra_settings=wasapi_ex)
+        self.cfg.channels = picked_ch if picked_ch is not None else self.get_device_channels()
         self.cfg.samplerate = int(want_sr)
         self._in_hp_state = None
         self._gate_gain = 1.0
@@ -1727,25 +1849,8 @@ class VoiceEngine:
             extra_settings = sd.WasapiSettings(exclusive=True)
         else:
             extra_settings = None
-        try:
-            stream = sd.Stream(
-                callback=self.audio_callback,
-                blocksize=io_frame,
-                samplerate=sr,
-                channels=self.cfg.channels,
-                dtype="float32",
-                latency="low",
-                extra_settings=extra_settings,
-            )
-        except Exception:
-            stream = sd.Stream(
-                callback=self.audio_callback,
-                blocksize=io_frame,
-                samplerate=sr,
-                channels=self.cfg.channels,
-                dtype="float32",
-                extra_settings=extra_settings,
-            )
+        stream, active_ch = self._open_audio_stream(sr, io_frame, extra_settings)
+        self.cfg.channels = active_ch
         self.stream = stream
         self._faulted = False
         self.last_error = None
@@ -1767,10 +1872,15 @@ class VoiceEngine:
         self.stat_running = True
         self.stat_sr = sr
         try:
+            in_ch, out_ch = active_ch if isinstance(active_ch, tuple) else (int(active_ch), int(active_ch))
             self._log(
-                "异步音频流已启动（10ms 回调 · 硬件缓冲 %.0f ms）",
+                "异步音频流已启动（10ms 回调 · 声道 %d→%dch · 硬件缓冲 %.0f ms）",
+                in_ch,
+                out_ch,
                 float(stream.latency[-1]) * 1000.0,
             )
+            if out_ch > 2:
+                self._log("多声道输出兼容已启用（%d 声道设备：人声映射至前左/前右，环绕与低音炮声道静音）", out_ch)
         except Exception:
             pass
 
@@ -1827,7 +1937,8 @@ class VoiceEngine:
             if indata.ndim > 1 and indata.shape[1] > 1:
                 if self._cb_in_buf.shape[0] != frames:
                     self._cb_in_buf = np.empty(frames, dtype=np.float32)
-                x_in = np.mean(indata, axis=1, dtype=np.float32, out=self._cb_in_buf)
+                src_in = indata[:, :2] if indata.shape[1] > 2 else indata
+                x_in = np.mean(src_in, axis=1, dtype=np.float32, out=self._cb_in_buf)
             else:
                 x_in = np.asarray(indata, dtype=np.float32).reshape(-1)
             dropped = self._in_ring.write(x_in)
@@ -1884,8 +1995,11 @@ class VoiceEngine:
 
             if outdata.ndim == 1:
                 outdata[:] = y_out
-            else:
+            elif outdata.shape[1] <= 2:
                 outdata[:] = y_out[:, None]
+            else:
+                outdata[:, :2] = y_out[:, None]
+                outdata[:, 2:] = 0.0
 
             ig = float(getattr(self, "input_gain", 1.0) or 1.0)
             inv_n = 1.0 / float(max(1, frames))
@@ -2294,11 +2408,77 @@ class VoiceEngine:
 
 
     def get_device_channels(self):
-        max_input_channels = sd.query_devices(device=sd.default.device[0])[
-            "max_input_channels"
-        ]
-        max_output_channels = sd.query_devices(device=sd.default.device[1])[
-            "max_output_channels"
-        ]
-        return min(max_input_channels, max_output_channels, 2)
+        in_max = max(1, int(sd.query_devices(device=sd.default.device[0])["max_input_channels"]))
+        out_max = max(1, int(sd.query_devices(device=sd.default.device[1])["max_output_channels"]))
+        return (min(in_max, 2), min(out_max, 2))
+
+    def _channel_candidates(self, preferred=None):
+        """生成按优先级去重的 (输入声道, 输出声道) 候选列表，兼容 7.1/5.1 环绕耳机与多通道声卡。"""
+        try:
+            in_max = max(1, int(sd.query_devices(device=sd.default.device[0])["max_input_channels"]))
+        except Exception:
+            in_max = 2
+        try:
+            out_max = max(1, int(sd.query_devices(device=sd.default.device[1])["max_output_channels"]))
+        except Exception:
+            out_max = 2
+        raw = []
+        if preferred is not None:
+            if isinstance(preferred, (tuple, list)) and len(preferred) == 2:
+                raw.append((int(preferred[0]), int(preferred[1])))
+            elif isinstance(preferred, int) and preferred >= 1:
+                raw.append((preferred, preferred))
+        raw.extend([
+            (min(in_max, 2), min(out_max, 2)),
+            (min(in_max, 2), out_max),
+            (in_max, min(out_max, 2)),
+            (in_max, out_max),
+            (min(in_max, out_max, 2), min(in_max, out_max, 2)),
+            (1, 1),
+        ])
+        out = []
+        for ic, oc in raw:
+            pair = (max(1, min(ic, in_max)), max(1, min(oc, out_max)))
+            if pair not in out:
+                out.append(pair)
+        return out
+
+    def _pick_channels_for_sr(self, sr, extra_settings=None):
+        """按候选声道对检测设备在指定采样率下的可用性，避免 7.1 输出设备被立体声检测误判。"""
+        for ic, oc in self._channel_candidates():
+            try:
+                sd.check_input_settings(
+                    device=sd.default.device[0], channels=ic,
+                    samplerate=int(sr), dtype="float32", extra_settings=extra_settings,
+                )
+                sd.check_output_settings(
+                    device=sd.default.device[1], channels=oc,
+                    samplerate=int(sr), dtype="float32", extra_settings=extra_settings,
+                )
+                return (ic, oc)
+            except Exception:
+                continue
+        return None
+
+    def _open_audio_stream(self, sr, io_frame, extra_settings=None):
+        """按候选声道对与低延迟/默认延迟回退打开 PortAudio 流，解决 7.1/5.1 设备 -9998 报错。"""
+        cands = self._channel_candidates(preferred=getattr(self.cfg, "channels", None))
+        last_exc = None
+        for ic, oc in cands:
+            for lat in ("low", None):
+                kwargs = {
+                    "callback": self.audio_callback,
+                    "blocksize": io_frame,
+                    "samplerate": sr,
+                    "channels": (ic, oc),
+                    "dtype": "float32",
+                    "extra_settings": extra_settings,
+                }
+                if lat is not None:
+                    kwargs["latency"] = lat
+                try:
+                    return sd.Stream(**kwargs), (ic, oc)
+                except Exception as exc:  # noqa: BLE001
+                    last_exc = exc
+        raise last_exc or RuntimeError("无法打开音频流")
 

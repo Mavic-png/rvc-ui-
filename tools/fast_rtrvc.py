@@ -294,6 +294,9 @@ class FastRVC(rvc_for_realtime.RVC):
     def __init__(
         self, key, formant, pth_path, index_path, index_rate, config, last_rvc=None,
     ):
+        # 切换推理显卡/CPU 时绝不复用旧设备上的 HuBERT / RMVPE / 索引张量
+        if last_rvc is not None and str(getattr(last_rvc, "device", "")) != str(config.device):
+            last_rvc = None
         orig_is_half = bool(getattr(config, "is_half", False))
         full_fp32 = self._should_use_full_fp32(config.device)
         if last_rvc is not None and getattr(last_rvc, "model", None) is not None:
