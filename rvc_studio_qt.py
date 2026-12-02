@@ -613,6 +613,52 @@ QPushButton#auditionBtn[state="play"] {{
     color: {t["INK"]};
     border: 1px solid {t["BORDER_HI"]};
 }}
+QPushButton#calibBtn {{
+    background: {t["GREEN_BG"]};
+    color: {t["GREEN"]};
+    border: 1px solid {t["GREEN_BD"]};
+    border-radius: 8px;
+    padding: 5px 10px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+QPushButton#calibBtn:hover {{ background: {t["GREEN_BTN"]}; color: #FFFFFF; border-color: {t["GREEN_BTN"]}; }}
+QFrame#calibDrop {{
+    background: {t["SUBTILE"]};
+    border: 1.5px dashed {t["BORDER_HI"]};
+    border-radius: 11px;
+}}
+QFrame#calibDrop[drag="true"] {{
+    background: {t["GREEN_BG"]};
+    border: 1.5px solid {t["GREEN"]};
+}}
+QLabel#calibBadge {{
+    background: {t["CARD"]};
+    color: {t["SECOND"]};
+    border: 1px solid {t["LINE"]};
+    border-radius: 6px;
+    padding: 1px 7px;
+    font-size: 10.5px;
+    font-weight: 600;
+}}
+QLabel#calibBadgeAccent {{
+    background: {t["GREEN_BG"]};
+    color: {t["GREEN"]};
+    border: 1px solid {t["GREEN_BD"]};
+    border-radius: 6px;
+    padding: 1px 7px;
+    font-size: 10.5px;
+    font-weight: 700;
+}}
+QProgressBar#calibProgress {{
+    background: {t["TRACK"]};
+    border: none;
+    border-radius: 3px;
+}}
+QProgressBar#calibProgress::chunk {{
+    background: {t["GREEN_BTN"]};
+    border-radius: 3px;
+}}
 QPushButton#hotkeyBtn {{
     background: {t["SUBTILE"]};
     color: {t["INK"]};
@@ -2340,10 +2386,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.0.21")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.0.22")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.0.21"
+    APP_VERSION = "v3.0.22"
 
 
 class UpdateCheckWorker(QThread):
@@ -4101,6 +4147,11 @@ class Studio(QMainWindow):
         self.btn_audition.setContextMenuPolicy(Qt.CustomContextMenu)
         self.btn_audition.customContextMenuRequested.connect(self._show_audition_menu)
         self.btn_audition.clicked.connect(self._toggle_audition)
+        self.btn_calibrate = QPushButton("✦ 校准")
+        self.btn_calibrate.setObjectName("calibBtn")
+        self.btn_calibrate.setCursor(Qt.PointingHandCursor)
+        self.btn_calibrate.setToolTip("一键声线智能校准：录 5 秒干声（可选拖入模型原声），秒算最佳音调、粗细、齿音、EQ 与底噪，提供 3 组方案试听")
+        self.btn_calibrate.clicked.connect(self._open_calibration)
         self.chk_scope = QCheckBox("详细波形")
         self.chk_scope.setStyleSheet("font-size: 11px;")
         self.chk_scope.toggled.connect(self._on_scope_toggled)
@@ -4109,6 +4160,7 @@ class Studio(QMainWindow):
         h_idx.addWidget(btn_idx)
         h_idx.addWidget(self.btn_mute)
         h_idx.addWidget(self.btn_audition)
+        h_idx.addWidget(self.btn_calibrate)
         h_idx.addSpacing(4)
         h_idx.addWidget(self.chk_scope)
         hl.addLayout(h_idx)
@@ -4588,6 +4640,55 @@ class Studio(QMainWindow):
         self.btn_audition.setText("● 点此回放")
         set_widget_prop(self.btn_audition, "state", "rec")
         self.append_log("开始试听采样（说几秒后再点按钮即可通过监听设备回放，静音态也可悄声自检）")
+
+    def _open_calibration(self):
+        pth = self._abs_pth()
+        if not pth or not os.path.isfile(pth):
+            self.append_log("请先在左侧选择一个有效的 .pth 模型后再进行校准")
+            return
+        try:
+            from tools.calib_dialog import CalibrationDialog
+        except Exception as exc:  # noqa: BLE001
+            self.append_log("校准模块未就绪（请再次点击更新或重新下载完整版）：%s" % exc)
+            return
+        was_running = bool(self.running)
+        if was_running:
+            self.append_log("声线校准期间暂停实时变声，完成后将自动恢复")
+            self.stop_engine()
+        cur_name = self.pth_combo.currentText().strip()
+        disp = self._model_display_name(cur_name)
+        cat = self._model_categories.get(cur_name, "")
+        dlg = CalibrationDialog(
+            self, pth, self._abs_index(), disp, category=cat, dark=(self.theme == "dark"),
+        )
+        accepted = dlg.exec() == QDialog.Accepted
+        if accepted:
+            pr, apply_mic = dlg.chosen_preset()
+            if pr is not None:
+                prm = pr["params"]
+                keys = ("pitch", "formant", "index_rate", "rms_mix_rate", "protect", "deess", "eq_high")
+                if apply_mic:
+                    keys = keys + ("threhold", "input_gain")
+                self._preset_guard = True
+                try:
+                    for k in keys:
+                        if k in prm and k in self.sliders:
+                            self.sliders[k].setValue(int(prm[k]))
+                finally:
+                    self._preset_guard = False
+                self._remember_preset()
+                self._save_settings()
+                self._sync_mini_meta()
+                self.append_log(
+                    "已应用声线校准【%s】：音调 %+d st · 粗细 %+.2f · 索引 %d%% · 齿音 %d%% · EQ %d dB%s"
+                    % (
+                        pr["title"], prm["pitch"], prm["formant"] / 100.0,
+                        prm["index_rate"], prm["deess"], prm["eq_high"],
+                        (" · 门限 %d dB · 增益 %d%%" % (prm["threhold"], prm["input_gain"])) if apply_mic else "",
+                    )
+                )
+        if was_running:
+            self.start_engine()
 
     def _toggle_running(self):
         if self.running:

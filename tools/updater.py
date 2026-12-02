@@ -21,7 +21,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 
-APP_VERSION = "v3.0.21"
+APP_VERSION = "v3.0.22"
 GITHUB_OWNER = "Mavic-png"
 GITHUB_REPO = "rvc-ui-"
 RELEASES_API = "https://api.github.com/repos/%s/%s/releases?per_page=30" % (GITHUB_OWNER, GITHUB_REPO)
@@ -39,6 +39,8 @@ MANAGED_FILES = frozenset({
     "tools/gtcrn_denoiser.py",
     "tools/cuda_graph.py",
     "tools/file_io.py",
+    "tools/calibrator.py",
+    "tools/calib_dialog.py",
     "tools/launcher.py",
     "tools/updater.py",
     "tools/denoise/gtcrn_simple.onnx",
