@@ -1,8 +1,14 @@
-# RVC Studio v3.0.14
+# RVC Studio v3.0.15
 
 实时变声的桌面客户端，基于 [RVC](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) 的推理引擎，界面用 PySide6 彻底重构。
 
 > 本仓库**只包含界面与实时推理引擎**，不附带 RVC 本体、预训练模型或任何声音模型。**直接合并覆盖进原版 RVC 根目录安全无冲突**：仓库不含 `configs/`、`infer/`、`assets/weights/`，且 `tools/` 内全部为 RVC Studio 专属模块（不覆盖原版 `uvr5/` / `pymss` 等文件）。
+
+## v3.0.15 更新（彻底根治 `run.bat` 中文乱码/截断报错，兼容全语系 Windows）
+
+- **纯 ASCII 启动脚本 + Python 标准库启动器（`tools/launcher.py`）**：彻底移除 `.bat` 内的 `chcp 65001` 与非 ASCII 中文字符，解决 Windows `cmd.exe`（尤其是英文系统 / GitHub 源码包 LF 换行符）解析 UTF-8 批处理时文件指针错位导致的 `stall is not recognized`、`娴婶...` 乱码报错
+- **新增 `.gitattributes` 锁定 `.bat` / `.cmd` 为 CRLF 换行**，并保留无 `tools/launcher.py` 时的无缝回退（老版本客户端内一键升级不中断）
+- **保留全部 `v3.0.14` 防呆能力**：目录位置检测、缺 `PySide6` 自动装进内置 `runtime\python.exe`（清华源优先）、安全/诊断控制台模式与启动前中文崩溃弹窗
 
 ## v3.0.14 更新（彻底根治「双击 run.bat 没反应 / PySide6 装错环境」启动问题）
 
@@ -185,7 +191,7 @@
 
 - Windows
 - 已安装好的原版 RVC 运行环境（Python 3.9/3.10+，含 torch、librosa、sounddevice、faiss）
-- PySide6：**直接双击 `run.bat` 会自动检测并安装到 RVC 内置 `runtime\python.exe`**；如需手动安装，请务必在 RVC 根目录运行：
+- PySide6：**直接双击 `run.bat` 会自动检测并安装到 RVC 内置 `runtime\python.exe`**；如需手动安装，请务必在 RVC 根目录的 **CMD / PowerShell** 中（注意不要先双击 `python.exe` 进入 `>>>` 交互界面）运行：
   ```bat
   runtime\python.exe -m pip install PySide6
   ```
