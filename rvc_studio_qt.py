@@ -133,7 +133,7 @@ SETTINGS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                              "rvc_studio_qt_settings.json")
 BUFFER_KEYS = {"block_time", "crossfade_length", "extra_time", "lookahead_time"}
 VOICE_PRESET_KEYS = {
-    "pitch", "formant", "index_rate", "rms_mix_rate",
+    "pitch", "formant", "naturalness", "index_rate", "rms_mix_rate",
     "protect", "deess", "eq_high", "voice_sim",
 }
 
@@ -2392,10 +2392,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.0.25")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.0.26")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.0.25"
+    APP_VERSION = "v3.0.26"
 
 
 class UpdateCheckWorker(QThread):
@@ -4321,8 +4321,13 @@ class Studio(QMainWindow):
         g1 = QGridLayout()
         g1.setHorizontalSpacing(22)
         g1.setVerticalSpacing(14)
-        g1.addWidget(self.slider_tile("pitch", "音调 (Pitch)", -24, 24, 13, lambda v: "%+d" % v, " st", True), 0, 0, 1, 3)
-        g1.addWidget(self.slider_tile("formant", "声线粗细 (Formant)", -600, 600, 10, lambda v: "%+.2f" % (v / 100), "", True), 0, 3, 1, 3)
+        g1.addWidget(self.slider_tile("pitch", "音调 (Pitch)", -24, 24, 13, lambda v: "%+d" % v, " st", True), 0, 0, 1, 2)
+        g1.addWidget(self.slider_tile("formant", "声线粗细 (Formant)", -600, 600, 10, lambda v: "%+.2f" % (v / 100), "", True), 0, 2, 1, 2)
+        t_nat = self.slider_tile("naturalness", "真人自然度", 0, 100, 35, lambda v: "%d%%" % v)
+        t_nat.setToolTip(
+            "0 延迟实时去假人/去男腔：前置去胸腔闷轰 + 句尾低音软托底（防掉入中性恐怖谷）+ 语调起伏微展 + 有机呼吸动态（推荐 35–60%）"
+        )
+        g1.addWidget(t_nat, 0, 4, 1, 2)
         g1.addWidget(self.slider_tile("index_rate", "检索占比 (Index)", 0, 100, 0, lambda v: "%.2f" % (v / 100)), 1, 0, 1, 2)
         g1.addWidget(self.slider_tile("rms_mix_rate", "响度融合 (RMS)", 0, 100, 26, lambda v: "%.2f" % (v / 100)), 1, 2, 1, 2)
         t_prot = self.slider_tile("protect", "清音保护 (Protect)", 0, 50, 33, lambda v: "%.2f" % (v / 100))
@@ -4477,6 +4482,10 @@ class Studio(QMainWindow):
         if key == "voice_sim":
             if self.engine is not None:
                 self.engine.set_voice_sim(raw / 100.0)
+            return
+        if key == "naturalness":
+            if self.engine is not None and hasattr(self.engine, "set_naturalness"):
+                self.engine.set_naturalness(raw / 100.0)
             return
         if key == "eq_high":
             if self.engine is not None:
@@ -4787,7 +4796,7 @@ class Studio(QMainWindow):
             pr, apply_mic = dlg.chosen_preset()
             if pr is not None:
                 prm = pr["params"]
-                keys = ("pitch", "formant", "index_rate", "rms_mix_rate", "protect", "deess", "eq_high")
+                keys = ("pitch", "formant", "naturalness", "index_rate", "rms_mix_rate", "protect", "deess", "eq_high")
                 if apply_mic:
                     keys = keys + ("threhold", "input_gain")
                 self._preset_guard = True
@@ -5254,6 +5263,8 @@ class Studio(QMainWindow):
             eng.set_muted(self.muted)
         eng.set_eq_high(self.sliders["eq_high"].value())
         eng.set_voice_sim(self.sliders["voice_sim"].value() / 100.0)
+        if hasattr(eng, "set_naturalness") and "naturalness" in self.sliders:
+            eng.set_naturalness(self.sliders["naturalness"].value() / 100.0)
         if hasattr(eng, "set_auto_gain") and hasattr(self, "chk_auto_gain"):
             eng.set_auto_gain(self.chk_auto_gain.isChecked())
         eng.set_gain(self.sliders["input_gain"].value() / 100.0,

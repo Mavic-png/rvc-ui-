@@ -410,6 +410,8 @@ class FastRVC(rvc_for_realtime.RVC):
         self.protect = 0.33
         self.vocoder_fp32 = True
         self.coherent_flow_noise = True
+        self.naturalness = 0.0
+        self._f0_ema_semi = None
         self._conf_pitch_ref_semi = None
         self._conf_ref_stale_blocks = 0
         self.last_f0_conf = None
@@ -477,6 +479,11 @@ class FastRVC(rvc_for_realtime.RVC):
 
     def change_protect(self, new_protect):
         self.protect = max(0.0, min(0.5, float(new_protect)))
+
+    def change_naturalness(self, amount):
+        self.naturalness = max(0.0, min(1.0, float(amount or 0.0)))
+        if self.naturalness <= 0.005:
+            self._f0_ema_semi = None
 
     def _search_index_gpu(self, q_slice):
         """纯 GPU FP16 精确 Top-8 检索与反距离加权，零 GPU↔CPU 同步。"""
@@ -603,6 +610,50 @@ class FastRVC(rvc_for_realtime.RVC):
                 f0 = self._clean_f0_spikes(arr)
         return super().get_f0_post(f0)
 
+    def _reshape_f0_natural(self, f0_shifted, f0_up_key):
+        """0 延迟跨声线自然度重塑：温和展宽平直语调起伏 + 句尾软托底/软顶防中性恐怖谷露馅。"""
+        amt = float(getattr(self, "naturalness", 0.0) or 0.0)
+        if amt <= 0.005:
+            return f0_shifted
+        out = np.asarray(f0_shifted, dtype=np.float32).copy()
+        voiced = out > 20.0
+        if int(np.count_nonzero(voiced)) < 4:
+            return out
+        semi = 12.0 * np.log2(out[voiced])
+        med = float(np.median(semi))
+        if self._f0_ema_semi is None or abs(med - self._f0_ema_semi) > 9.0:
+            self._f0_ema_semi = med
+        else:
+            self._f0_ema_semi = 0.88 * self._f0_ema_semi + 0.12 * med
+        center = self._f0_ema_semi
+
+        # 1) 温和语调起伏微展（打破男声平直念稿感，保留自然旋律且软限幅防高音炸裂）
+        stretch = 1.0 + 0.24 * amt
+        delta = semi - center
+        semi = center + 8.5 * np.tanh((delta * stretch) / 8.5)
+
+        # 2) 单侧 C1 平滑托底/软顶：防男→女句尾气泡音掉入 160-195 Hz 中性恐怖谷
+        up = float(f0_up_key or 0.0)
+        if up >= 4.5:
+            floor_semi = 12.0 * math.log2(192.0 + 18.0 * amt)
+            knee = 3.0
+            span = knee * 0.55
+            edge = floor_semi + knee
+            lo = semi < edge
+            if np.any(lo):
+                semi[lo] = edge + span * np.tanh((semi[lo] - edge) / span)
+        elif up <= -4.5:
+            ceil_semi = 12.0 * math.log2(185.0 - 15.0 * amt)
+            knee = 3.0
+            span = knee * 0.55
+            edge = ceil_semi - knee
+            hi = semi > edge
+            if np.any(hi):
+                semi[hi] = edge + span * np.tanh((semi[hi] - edge) / span)
+
+        out[voiced] = np.clip(np.power(2.0, semi / 12.0), 50.0, 1080.0).astype(np.float32)
+        return out
+
     def _finalize_f0(self, f0, f0_up_key):
         if getattr(self, "preserve_unvoiced", True):
             f0 = self._bridge_short_unvoiced(f0, max_gap=3)
@@ -611,6 +662,7 @@ class FastRVC(rvc_for_realtime.RVC):
             if np.any(~uv):
                 f0[uv] = np.interp(np.where(uv)[0], np.where(~uv)[0], f0[~uv])
         f0 = f0 * pow(2, f0_up_key / 12)
+        f0 = self._reshape_f0_natural(f0, f0_up_key)
         return self.get_f0_post(f0)
 
     def get_f0_rmvpe(self, x, f0_up_key):
@@ -750,6 +802,9 @@ class FastRVC(rvc_for_realtime.RVC):
         else:
             rnd = self._cpu_rng.standard_normal((1, self.cache_noise_z.shape[1], flow_len)).astype(np.float32)
             noise_z = torch.from_numpy(rnd).to(device=self.device, dtype=torch.float32)
+        nat = float(getattr(self, "naturalness", 0.0) or 0.0)
+        if nat > 0.005:
+            noise_z = noise_z * (1.0 + 0.16 * nat)
         lpad_v = min(4, sh_v - flow_head)
         rpad_v = min(4, max(0, p_len - (sh_v + rl_v)))
         dec_len_v = lpad_v + rl_v + rpad_v

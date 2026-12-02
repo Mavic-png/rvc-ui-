@@ -227,10 +227,11 @@ class OfflineDialog(QDialog):
         pl.setContentsMargins(12, 7, 12, 7)
         idx_on = bool(index_path and os.path.isfile(index_path) and int(self.params.get("index_rate", 0)) > 0)
         p_txt = (
-            "沿用主控台参数：音调 %+d st · 粗细 %+.2f · 索引 %s · 响度融合 %d%% · 齿音 %d%% · EQ %d dB"
+            "沿用主控台参数：音调 %+d st · 粗细 %+.2f · 自然度 %d%% · 索引 %s · 响度 %d%% · 齿音 %d%% · EQ %d dB"
             % (
                 int(self.params.get("pitch", 0)),
                 int(self.params.get("formant", 0)) / 100.0,
+                int(self.params.get("naturalness", 35)),
                 ("%d%%" % int(self.params.get("index_rate", 0))) if idx_on else "关闭",
                 int(self.params.get("rms_mix_rate", 30)),
                 int(self.params.get("deess", 25)),

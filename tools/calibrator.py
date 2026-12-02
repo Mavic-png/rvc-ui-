@@ -389,22 +389,90 @@ def extract_timbre_profile(wav, sr, f0_10ms=None):
     }
 
 
-def compare_timbre(cand, ref):
-    """计算变声输出与参考原声的综合声学距离（越小越像）及 0..100 贴合度分数。"""
-    # 低阶 MFCC[1..8] 主要刻画声道宏观共振峰包络，抗不同台词音素干扰能力更强
+def extract_hubert_spk_emb(hubert_model, wav, sr, device):
+    """提取内置 HuBERT 浅层（Layer 1 + Layer 2）能量加权 Mean+Std 神经声纹向量（零额外模型）。"""
+    arr = _resample_np(wav, int(sr), TARGET_SR)
+    arr = select_best_speech_window(arr, TARGET_SR, max_sec=6.0)
+    if arr.size < 800:
+        return None
+    t = torch.from_numpy(arr).to(device).float().view(1, -1)
+    try:
+        if next(hubert_model.parameters()).dtype == torch.float16:
+            t = t.half()
+    except Exception:
+        pass
+    with torch.no_grad():
+        out = hubert_model(t, output_hidden_states=True)
+        hs = getattr(out, "hidden_states", None)
+        if not hs or len(hs) < 3:
+            return None
+        f1 = hs[1].float().squeeze(0)
+        f2 = hs[2].float().squeeze(0)
+    n_t = f1.shape[0]
+    if n_t < 4:
+        return None
+    hop = max(1, arr.size // n_t)
+    e = np.array(
+        [math.sqrt(float(np.mean(arr[i * hop : (i + 1) * hop] ** 2)) + 1e-12) for i in range(n_t)],
+        dtype=np.float32,
+    )
+    mask = e >= max(float(np.percentile(e, 85)) * 0.18, 1e-4)
+    if int(np.sum(mask)) < 4:
+        mask = np.ones(n_t, dtype=bool)
+    mt = torch.from_numpy(mask).to(device)
+    vecs = []
+    for fx in (f1, f2):
+        fa = fx[mt]
+        v = torch.cat([fa.mean(dim=0), fa.std(dim=0)], dim=0)
+        vecs.append(F.normalize(v, dim=0))
+    return (vecs[0].cpu().numpy(), vecs[1].cpu().numpy())
+
+
+def hubert_voiceprint_dist(emb_a, emb_b):
+    """计算两段音频 HuBERT L1+L2 神经声纹余弦距离（0=同人，越大差异越大）。"""
+    if emb_a is None or emb_b is None:
+        return None
+    s1 = float(np.dot(emb_a[0], emb_b[0]))
+    s2 = float(np.dot(emb_a[1], emb_b[1]))
+    sim = 0.55 * s1 + 0.45 * s2
+    return max(0.0, 1.0 - sim)
+
+
+def _apply_chest_deboom_np(wav, sr, pitch, naturalness):
+    """离线/校准复用与实时引擎一致的前置去胸腔闷轰滤波（男→女 pitch>=4.5 时生效）。"""
+    amt = max(0.0, min(1.0, float(naturalness or 0.0)))
+    if amt <= 0.01 or float(pitch or 0.0) < 4.5 or int(sr) < 16000:
+        return wav
+    try:
+        from rvc_engine import VoiceEngine
+        s1 = VoiceEngine._peaking_sos(sr, 165.0, 0.85, -4.0 * amt)
+        s2 = VoiceEngine._peaking_sos(sr, 2500.0, 0.75, 1.8 * amt)
+        sos = np.vstack([s1, s2])
+        return sp_signal.sosfilt(sos, np.asarray(wav, dtype=np.float64)).astype(np.float32)
+    except Exception:
+        return wav
+
+
+def compare_timbre(cand, ref, cand_emb=None, ref_emb=None):
+    """结合 HuBERT 浅层神经声纹 + 声道包络计算综合距离及 0..100 像真贴合度。"""
     cm_lo, rm_lo = cand["mfcc"][:8], ref["mfcc"][:8]
     cm, rm = cand["mfcc"], ref["mfcc"]
     cos_sim = float(np.dot(cm_lo, rm_lo) / (np.linalg.norm(cm_lo) * np.linalg.norm(rm_lo) + 1e-8))
     mfcc_cos_d = max(0.0, 1.0 - cos_sim)
     mfcc_l1 = (0.7 * float(np.mean(np.abs(cm_lo - rm_lo))) + 0.3 * float(np.mean(np.abs(cm - rm)))) / 6.0
-    # 300-4500 Hz 核心人声频段 LTAS 差异 (dB / 6)
     ltas_d = float(np.mean(np.abs(cand["ltas"][1:7] - ref["ltas"][1:7]))) / 6.0
-    # 共振峰质心对数比误差
     cent_d = abs(math.log2(max(cand["centroid_hz"], 200.0) / max(ref["centroid_hz"], 200.0)))
-    # 谐波清晰度惩罚（避免为了硬贴频谱牺牲自然度）
     hnr_pen = max(0.0, 0.72 - float(cand["hnr"])) * 1.2
-    dist = 0.36 * mfcc_cos_d + 0.28 * mfcc_l1 + 0.20 * ltas_d + 0.12 * cent_d + 0.04 * hnr_pen
-    sim_pct = int(round(max(20.0, min(99.0, 100.0 * math.exp(-1.15 * dist)))))
+    env_dist = 0.36 * mfcc_cos_d + 0.28 * mfcc_l1 + 0.20 * ltas_d + 0.12 * cent_d + 0.04 * hnr_pen
+    vp_d = hubert_voiceprint_dist(cand_emb, ref_emb)
+    if vp_d is not None:
+        # HuBERT L1+L2 余弦距离典型范围 0.012(同人)~0.08(异人)，缩放到与 env_dist 同量级
+        vp_scaled = vp_d * 10.0
+        dist = 0.62 * vp_scaled + 0.38 * env_dist
+        sim_pct = int(round(max(25.0, min(99.0, 100.0 * math.exp(-0.75 * dist)))))
+    else:
+        dist = env_dist
+        sim_pct = int(round(max(20.0, min(99.0, 100.0 * math.exp(-1.15 * dist)))))
     return float(dist), sim_pct
 
 
@@ -529,7 +597,17 @@ class FastBatchConverter:
                 rmvpe_path = os.path.join(os.getcwd(), "assets", "rmvpe", "rmvpe.pt")
                 rvc.model_rmvpe = create_rmvpe_model(rmvpe_path, is_half=rvc.is_half, device=rvc.device)
             self.rmvpe = rvc.model_rmvpe
-            f0_full = np.asarray(self.rmvpe.infer_from_audio(padded, thred=0.03), dtype=np.float32).reshape(-1)
+            # 与实时 FastRVC 一致：RMVPE 置信度门控 + 30ms 短清音桥接 + 孤立八度劈叉清理
+            mel = self.rmvpe.extract_mel(padded, center=True)
+            hidden = self.rmvpe.mel2hidden(mel)
+            h_np = hidden.squeeze(0).float().cpu().numpy() if torch.is_tensor(hidden) else np.asarray(hidden[0], dtype=np.float32)
+            f0_full = np.asarray(self.rmvpe.decode(h_np, thred=0.03), dtype=np.float32).reshape(-1)
+            if hasattr(rvc, "_gate_rmvpe_f0_by_conf"):
+                f0_full, _ = rvc._gate_rmvpe_f0_by_conf(f0_full, np.max(h_np, axis=1))
+            if hasattr(rvc, "_bridge_short_unvoiced"):
+                f0_full = rvc._bridge_short_unvoiced(f0_full, max_gap=3)
+            if hasattr(rvc, "_clean_f0_spikes"):
+                f0_full = rvc._clean_f0_spikes(f0_full)
             if f0_full.size < self.p_len:
                 f0_full = np.pad(f0_full, (0, self.p_len - f0_full.size))
             self.f0_padded = f0_full[: self.p_len]
@@ -578,12 +656,13 @@ class FastBatchConverter:
         return torch.from_numpy(out).to(device=self.device, dtype=feats.dtype).unsqueeze(0)
 
     def synthesize(self, pitch, formant=0.0, index_rate=0.0, protect=0.33,
-                   rms_mix_rate=None, deess=0.0, eq_high_db=0.0):
+                   rms_mix_rate=None, deess=0.0, eq_high_db=0.0, naturalness=0.0):
         """离线合成候选音频，不改动 live FastRVC 任何缓存状态。"""
         rvc = self.rvc
         p_len = self.p_len
         factor = pow(2.0, float(formant) / 12.0)
         rl2 = max(1, int(math.ceil(p_len * factor)))
+        nat = max(0.0, min(1.0, float(naturalness or 0.0)))
 
         with torch.no_grad():
             f_use = self.feats_base
@@ -594,9 +673,19 @@ class FastBatchConverter:
             else:
                 f_mix = f_use
             f_up = F.interpolate(f_mix.permute(0, 2, 1), scale_factor=2).permute(0, 2, 1)[:, :p_len, :]
+            nz = self._fixed_noise * (1.0 + 0.16 * nat) if nat > 0.005 else self._fixed_noise
 
             if getattr(rvc, "if_f0", 1) == 1:
                 f0_shift = self.f0_padded * pow(2.0, (float(pitch) - float(formant)) / 12.0)
+                if nat > 0.005 and hasattr(rvc, "_reshape_f0_natural"):
+                    old_nat, old_ema = getattr(rvc, "naturalness", 0.0), getattr(rvc, "_f0_ema_semi", None)
+                    rvc.naturalness = nat
+                    rvc._f0_ema_semi = None
+                    try:
+                        f0_shift = rvc._reshape_f0_natural(f0_shift, float(pitch) - float(formant))
+                    finally:
+                        rvc.naturalness = old_nat
+                        rvc._f0_ema_semi = old_ema
                 f0_min, f0_max = 50.0, 1100.0
                 m_min = 1127.0 * math.log(1.0 + f0_min / 700.0)
                 m_max = 1127.0 * math.log(1.0 + f0_max / 700.0)
@@ -617,14 +706,14 @@ class FastBatchConverter:
                 out = rvc.net_g.infer(
                     f_dec, self._plen_t, pitch_t, pitchf_t, self._sid_t,
                     skip_head=0, return_length=p_len, return_length2=rl2,
-                    noise_z=self._fixed_noise,
+                    noise_z=nz,
                 )[0]
             else:
                 f_dec = f_up.float() if getattr(rvc, "vocoder_fp32", True) else f_up
                 out = rvc.net_g.infer(
                     f_dec, self._plen_t, self._sid_t,
                     skip_head=0, return_length=p_len, return_length2=rl2,
-                    noise_z=self._fixed_noise,
+                    noise_z=nz,
                 )[0]
 
             out = out.squeeze(1).float()
@@ -680,7 +769,7 @@ def guess_target_hint(model_name="", category=""):
     return "female"
 
 
-def _pack_slider_params(pitch, formant, index_rate, rms_mix_rate, protect, deess_pct, eq_db, mic):
+def _pack_slider_params(pitch, formant, index_rate, rms_mix_rate, protect, deess_pct, eq_db, mic, naturalness=35):
     return {
         "pitch": int(max(-24, min(24, round(pitch)))),
         "formant": int(max(-600, min(600, round(float(formant) * 100.0)))),
@@ -689,6 +778,7 @@ def _pack_slider_params(pitch, formant, index_rate, rms_mix_rate, protect, deess
         "protect": int(max(0, min(50, round(float(protect) * 100.0)))),
         "deess": int(max(0, min(100, round(deess_pct)))),
         "eq_high": int(max(0, min(12, round(eq_db)))),
+        "naturalness": int(max(0, min(100, round(naturalness)))),
         "threhold": int(max(-60, min(0, mic["threhold"]))),
         "input_gain": int(max(50, min(200, mic["input_gain"]))),
     }
@@ -746,7 +836,7 @@ def run_calibration(
     pitch_curve = []
 
     if use_ref:
-        _prog(32, "分析模型参考原声音高与声道包络…")
+        _prog(30, "提取参考原声基频与 HuBERT 浅层神经声纹…")
         ref_seg = select_best_speech_window(ref_wav, int(ref_sr), max_sec=MAX_REF_SEC)
         ref_16k = _resample_np(ref_seg, int(ref_sr), TARGET_SR)
         ref_at_tgt = _resample_np(ref_seg, int(ref_sr), tgt_sr)
@@ -754,70 +844,73 @@ def run_calibration(
         if ref_f0["median"] < 55.0:
             raise RuntimeError("参考音频中未检测到清晰人声基频，请换一段更干净的干声片段")
         ref_prof = extract_timbre_profile(ref_at_tgt, tgt_sr, ref_f0["f0"])
+        ref_emb = extract_hubert_spk_emb(rvc.model, ref_at_tgt, tgt_sr, rvc.device)
+
+        def _score_cand(wav_c):
+            prof_c = extract_timbre_profile(wav_c, tgt_sr)
+            emb_c = extract_hubert_spk_emb(rvc.model, wav_c, tgt_sr, rvc.device) if ref_emb is not None else None
+            return compare_timbre(prof_c, ref_prof, cand_emb=emb_c, ref_emb=ref_emb), prof_c
 
         # 1) 精确基频对齐 + 微调 ±1 st
         raw_semi = 12.0 * math.log2(ref_f0["median"] / user_f0["median"])
         p0 = int(max(-24, min(24, round(raw_semi))))
-        _prog(46, "校对精准音调（基准 %+d st）…" % p0)
+        best_nat = 45 if abs(p0) >= 5 else 20
+        best_index = 0.45 if idx_avail else 0.0
+        _prog(44, "HuBERT 神经声纹校对精准音调（基准 %+d st）…" % p0)
         p_cands = sorted({max(-24, min(24, p0 + d)) for d in (-1, 0, 1)})
         best_p_score = 1e9
         for p in p_cands:
-            wav_p = conv.synthesize(p, 0.0, best_index)
-            prof_p = extract_timbre_profile(wav_p, tgt_sr)
-            dist_p, sim_p = compare_timbre(prof_p, ref_prof)
-            f0_pen = abs(p - raw_semi) * 0.06
-            sc = dist_p + f0_pen
+            wav_p = conv.synthesize(p, 0.0, best_index, naturalness=best_nat / 100.0)
+            (dist_p, sim_p), _ = _score_cand(wav_p)
+            sc = dist_p + abs(p - raw_semi) * 0.05
             pitch_curve.append((p, sim_p))
             if sc < best_p_score:
                 best_p_score = sc
                 best_pitch = p
 
-        # 2) 共振峰粗搜 + 精搜（固定 pitch，带温和正则防过拟合单句元音差异）
-        _prog(62, "搜索最佳声线粗细（Formant 共振峰包络匹配）…")
-        f_grid = [-1.20, -0.90, -0.60, -0.30, 0.00, 0.30, 0.60, 0.90, 1.20]
+        # 2) 共振峰粗搜 + 精搜（HuBERT 声纹主导，轻微护栏防过度拉伸出塑料味）
+        _prog(58, "神经声纹搜索最佳声线粗细（Formant）…")
+        f_grid = [-1.00, -0.70, -0.45, -0.20, 0.00, 0.20, 0.45, 0.70, 1.00]
         best_f_score = 1e9
         for fv in f_grid:
-            wav_f = conv.synthesize(best_pitch, fv, best_index)
-            prof_f = extract_timbre_profile(wav_f, tgt_sr)
-            dist_f, sim_f = compare_timbre(prof_f, ref_prof)
-            reg = 0.048 * (fv * fv)
+            wav_f = conv.synthesize(best_pitch, fv, best_index, naturalness=best_nat / 100.0)
+            (dist_f, sim_f), _ = _score_cand(wav_f)
+            reg = 0.028 * (fv * fv)
             if dist_f + reg < best_f_score:
                 best_f_score = dist_f + reg
                 best_formant = fv
                 best_sim = sim_f
-        for fv in (round(best_formant - 0.15, 2), round(best_formant + 0.15, 2)):
-            if abs(fv) <= 1.5:
-                wav_f = conv.synthesize(best_pitch, fv, best_index)
-                prof_f = extract_timbre_profile(wav_f, tgt_sr)
-                dist_f, sim_f = compare_timbre(prof_f, ref_prof)
-                reg = 0.048 * (fv * fv)
+        for fv in (round(best_formant - 0.12, 2), round(best_formant + 0.12, 2)):
+            if abs(fv) <= 1.25:
+                wav_f = conv.synthesize(best_pitch, fv, best_index, naturalness=best_nat / 100.0)
+                (dist_f, sim_f), _ = _score_cand(wav_f)
+                reg = 0.028 * (fv * fv)
                 if dist_f + reg < best_f_score:
                     best_f_score = dist_f + reg
                     best_formant = fv
                     best_sim = sim_f
 
-        # 3) 若有索引，搜索最佳 index_rate
+        # 3) 若有索引，搜索最佳 index_rate（放开到 0.72 充分释放原角色腔调）
         if idx_avail:
-            _prog(76, "搜索最佳特征索引融合占比（Index Rate）…")
+            _prog(74, "搜索最佳特征索引占比（Index Rate 0–72%）…")
             best_i_score = 1e9
-            for ir in (0.0, 0.20, 0.40, 0.60):
-                wav_i = conv.synthesize(best_pitch, best_formant, ir)
-                prof_i = extract_timbre_profile(wav_i, tgt_sr)
-                dist_i, sim_i = compare_timbre(prof_i, ref_prof)
-                sc_i = dist_i + 0.03 * ir  # 轻微偏向平稳少伪影
+            for ir in (0.0, 0.25, 0.50, 0.72):
+                wav_i = conv.synthesize(best_pitch, best_formant, ir, naturalness=best_nat / 100.0)
+                (dist_i, sim_i), _ = _score_cand(wav_i)
+                sc_i = dist_i + 0.015 * ir
                 if sc_i < best_i_score:
                     best_i_score = sc_i
                     best_index = ir
                     best_sim = sim_i
 
-        # 4) 依据最终候选测高频 EQ 与齿音
-        _prog(86, "计算高频衰减与齿音抑制参数…")
-        wav_best_raw = conv.synthesize(best_pitch, best_formant, best_index)
+        # 4) 依据最终候选测高频 EQ、齿音与响度融合
+        _prog(86, "计算高频衰减、齿音抑制与响度融合…")
+        wav_best_raw = conv.synthesize(best_pitch, best_formant, best_index, naturalness=best_nat / 100.0)
         prof_best = extract_timbre_profile(wav_best_raw, tgt_sr)
         best_eq, best_deess = _recommend_eq_deess(prof_best, ref_prof)
-        # 动态范围贴合估算 rms_mix_rate
         dyn_ratio = prof_best["rms_std_db"] / max(ref_prof["rms_std_db"], 1.5)
-        best_rms = float(max(0.20, min(0.55, 0.30 + (1.0 - dyn_ratio) * 0.15)))
+        base_rms = 0.48 if abs(best_pitch) >= 5 else 0.34
+        best_rms = float(max(0.25, min(0.68, base_rms + (1.0 - dyn_ratio) * 0.15)))
     else:
         # 无参考模式：结合声线目标音域 + 谐波稳定度与 F0 跟踪误差定位自然甜区
         _prog(40, "无参考自探测：扫描模型最佳谐波音域…")
@@ -865,34 +958,40 @@ def run_calibration(
                 best_sim = health_pct
 
         _prog(82, "分析输出频谱与齿音…")
-        wav_best_raw = conv.synthesize(best_pitch, 0.0, best_index)
+        best_nat = 45 if abs(best_pitch) >= 5 else 20
+        best_index = 0.50 if idx_avail else 0.0
+        wav_best_raw = conv.synthesize(best_pitch, 0.0, best_index, naturalness=best_nat / 100.0)
         prof_best = extract_timbre_profile(wav_best_raw, tgt_sr)
         best_eq, best_deess = _recommend_eq_deess(prof_best, None)
         best_formant = 0.0
-        best_rms = 0.30
+        best_rms = 0.48 if abs(best_pitch) >= 5 else 0.32
 
     # 生成 3 组带后处理成品音频的试听方案
     _prog(92, "渲染 3 组试听对比方案…")
-    p_rec = _pack_slider_params(best_pitch, best_formant, best_index, best_rms, best_protect, best_deess, best_eq, mic)
+    p_rec = _pack_slider_params(
+        best_pitch, best_formant, best_index, best_rms, best_protect, best_deess, best_eq, mic, naturalness=best_nat,
+    )
     p_warm = _pack_slider_params(
         best_pitch if use_ref else max(-24, best_pitch - 1),
-        max(-1.8, best_formant - 0.35),
+        max(-1.4, best_formant - 0.30),
         max(0.0, best_index - 0.15) if idx_avail else 0.0,
-        min(0.50, best_rms + 0.06),
+        min(0.68, best_rms + 0.08),
         min(0.45, best_protect + 0.05),
         min(65, best_deess + 5),
         min(10, best_eq + 1),
         mic,
+        naturalness=min(80, best_nat + 18),
     )
     p_bright = _pack_slider_params(
         min(24, best_pitch + 1) if (not use_ref or best_pitch >= 4) else best_pitch,
-        min(1.8, best_formant + 0.35),
-        min(0.70, best_index + 0.15) if idx_avail else 0.0,
-        max(0.20, best_rms - 0.05),
+        min(1.4, best_formant + 0.30),
+        min(0.75, best_index + 0.15) if idx_avail else 0.0,
+        max(0.25, best_rms - 0.08),
         best_protect,
         max(0, best_deess - 5),
         max(0, best_eq - 1),
         mic,
+        naturalness=max(15, best_nat - 10),
     )
 
     specs = [
@@ -900,16 +999,16 @@ def run_calibration(
             "rec",
             "最贴近原声" if use_ref else "均衡推荐",
             "AI 推荐",
-            "综合基频、共振峰与频谱匹配得分最高" if use_ref else "谐波最稳、音准跟踪最干净的推荐甜区",
-            ("音色贴合 %d%%" % best_sim) if use_ref else ("谐波健康 %d%%" % best_sim),
+            "HuBERT 神经声纹 + 声道包络综合得分最高" if use_ref else "谐波最稳、音准跟踪最干净的推荐甜区",
+            ("声纹贴合 %d%%" % best_sim) if use_ref else ("谐波健康 %d%%" % best_sim),
             p_rec,
         ),
         (
             "warm",
-            "自然稳重",
-            "偏暖耐听",
-            "声线更厚实柔和，减少电音与尖刺感，适合久聊",
-            "Formant %+.2f" % (p_warm["formant"] / 100.0),
+            "真人自然",
+            "强去伪音",
+            "更高自然度重塑 + 温和低音托底，彻底摆脱僵硬感与男腔残留",
+            "自然度 %d%%" % p_warm["naturalness"],
             p_warm,
         ),
         (
@@ -930,6 +1029,7 @@ def run_calibration(
             rms_mix_rate=prm["rms_mix_rate"] / 100.0,
             deess=prm["deess"] / 100.0,
             eq_high_db=float(prm["eq_high"]),
+            naturalness=prm["naturalness"] / 100.0,
         )
         presets.append({
             "id": pid, "title": title, "badge": badge, "desc": desc,
@@ -1018,13 +1118,16 @@ def convert_audio_offline(
         arr = np.clip(arr * in_gain, -0.99, 0.99)
 
     _prog(5, "准备音频与重采样…")
+    pitch = float(params.get("pitch", 0))
+    nat = float(params.get("naturalness", 0)) / 100.0
+    if nat > 0.01 and pitch >= 4.5:
+        arr = _apply_chest_deboom_np(arr, int(in_sr), pitch, nat)
     wav_16k = _resample_np(arr, int(in_sr), TARGET_SR)
     if bool(params.get("input_nr", False)):
         _prog(10, "执行输入 AI 降噪（GTCRN）…")
         wav_16k = _apply_offline_gtcrn(wav_16k, rvc_dir=rvc_dir)
 
     tgt_sr = int(rvc.tgt_sr)
-    pitch = float(params.get("pitch", 0))
     formant = float(params.get("formant", 0)) / 100.0
     index_rate = float(params.get("index_rate", 0)) / 100.0
     protect = float(params.get("protect", 33)) / 100.0
@@ -1039,7 +1142,7 @@ def convert_audio_offline(
         conv = FastBatchConverter(rvc, wav_16k, pad_sec=0.30)
         raw_out = conv.synthesize(
             pitch, formant, index_rate, protect=protect,
-            rms_mix_rate=None, deess=0.0, eq_high_db=0.0,
+            rms_mix_rate=None, deess=0.0, eq_high_db=0.0, naturalness=nat,
         )
         del conv
     else:
@@ -1066,7 +1169,7 @@ def convert_audio_offline(
             conv = FastBatchConverter(rvc, seg, pad_sec=0.25)
             out_seg = conv.synthesize(
                 pitch, formant, index_rate, protect=protect,
-                rms_mix_rate=None, deess=0.0, eq_high_db=0.0,
+                rms_mix_rate=None, deess=0.0, eq_high_db=0.0, naturalness=nat,
             )
             del conv
             n = out_seg.size

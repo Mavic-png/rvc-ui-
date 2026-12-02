@@ -251,6 +251,7 @@ class VoiceEngine:
         self.output_gain = 1.0
         self._hp_state = None
         self._in_hp_state = None
+        self._deboom_state = None
         self._gate_gain = 1.0
         self._gate_hold = 0
         self.auto_gain = True
@@ -261,6 +262,8 @@ class VoiceEngine:
         self._silent_samples = 0
         self.voice_sim = 0.0
         self._sim_state = None
+        self.naturalness = 0.0
+        self._deboom_state = None
         self._lim_env = 1.0
         self._lim_sr = 0
         self.eq_high_db = 0.0
@@ -942,6 +945,54 @@ class VoiceEngine:
             v = 0.0
         self.voice_sim = max(0.0, min(1.0, v))
 
+    def set_naturalness(self, amount):
+        """0..1：实时真人自然度增强（去胸腔闷轰 + 语调微展 + 防男声低频恐怖谷托底 + 呼吸微观动态，0 延迟）。"""
+        try:
+            v = float(amount)
+        except Exception:
+            v = 0.0
+        v = max(0.0, min(1.0, v))
+        self.naturalness = v
+        rvc = getattr(self, "rvc", None)
+        if rvc is not None and hasattr(rvc, "change_naturalness"):
+            rvc.change_naturalness(v)
+
+    @staticmethod
+    def _peaking_sos(sr, f0, q, gain_db):
+        A = 10.0 ** (float(gain_db) / 40.0)
+        w0 = 2.0 * math.pi * min(float(f0), sr * 0.45) / float(sr)
+        cw = math.cos(w0)
+        alpha = math.sin(w0) / (2.0 * float(q))
+        b0 = 1.0 + alpha * A
+        b1 = -2.0 * cw
+        b2 = 1.0 - alpha * A
+        a0 = 1.0 + alpha / A
+        a1 = -2.0 * cw
+        a2 = 1.0 - alpha / A
+        return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
+
+    def _apply_chest_deboom(self, x):
+        """男→女变声前置去胸腔闷轰（165Hz 温和凹陷 + 2.5kHz 轻提清晰度），减少 HuBERT 源男腔残留（0 延迟）。"""
+        amt = float(getattr(self, "naturalness", 0.0) or 0.0)
+        if amt <= 0.01 or self.function != "vc" or float(getattr(self.cfg, "pitch", 0)) < 4.5:
+            self._deboom_state = None
+            return x
+        sr = int(getattr(self.cfg, "samplerate", 0) or 0)
+        if sr < 16000 or x.size == 0:
+            return x
+        key = (sr, int(round(amt * 20)))
+        st = getattr(self, "_deboom_state", None)
+        if st is None or st[0] != key:
+            s1 = self._peaking_sos(sr, 165.0, 0.85, -4.0 * amt)
+            s2 = self._peaking_sos(sr, 2500.0, 0.75, 1.8 * amt)
+            sos = np.vstack([s1, s2])
+            zi = st[2] if (st is not None and st[1].shape == sos.shape) else np.zeros((sos.shape[0], 2), dtype=np.float64)
+            st = (key, sos, zi)
+        _, sos, zi = st
+        y, z = sosfilt(sos, np.asarray(x, dtype=np.float64), zi=zi)
+        self._deboom_state = (key, sos, z)
+        return y.astype(np.float32)
+
     def _apply_voice_sim(self, x):
         mix = float(getattr(self, "voice_sim", 0.0) or 0.0)
         if mix <= 0.001:
@@ -1357,6 +1408,8 @@ class VoiceEngine:
             self.deesser_amount = v
             if getattr(self, "deesser", None) is not None:
                 self.deesser.set_amount(v)
+        elif key == "naturalness":
+            self.set_naturalness(v)
 
     @staticmethod
     def _make_kaiser_resampler(orig_freq, new_freq, device):
@@ -1507,6 +1560,8 @@ class VoiceEngine:
             )
             if hasattr(new_rvc, "change_protect"):
                 new_rvc.change_protect(getattr(self.cfg, "protect", 0.33))
+            if hasattr(new_rvc, "change_naturalness"):
+                new_rvc.change_naturalness(getattr(self, "naturalness", 0.0))
             self._wrap_rvc_f0(new_rvc)
             sr = int(getattr(self.cfg, "samplerate", 0) or new_rvc.tgt_sr)
             new_resampler2 = (
@@ -1595,6 +1650,8 @@ class VoiceEngine:
         self.rvc = new_rvc
         if hasattr(self.rvc, "change_protect"):
             self.rvc.change_protect(getattr(self.cfg, "protect", 0.33))
+        if hasattr(self.rvc, "change_naturalness"):
+            self.rvc.change_naturalness(getattr(self, "naturalness", 0.0))
         self._wrap_rvc_f0(self.rvc)
         idx_be = getattr(self.rvc, "index_backend", "none")
         if idx_be == "gpu_fp16":
@@ -1628,6 +1685,7 @@ class VoiceEngine:
         self.cfg.channels = picked_ch if picked_ch is not None else self.get_device_channels()
         self.cfg.samplerate = int(want_sr)
         self._in_hp_state = None
+        self._deboom_state = None
         self._gate_gain = 1.0
         self._gate_hold = 0
         self._agc_gain = 1.0
@@ -2073,6 +2131,7 @@ class VoiceEngine:
         start_time = time.perf_counter()
         indata = np.asarray(indata, dtype=np.float32).reshape(-1)
         indata = self._apply_input_hpf(indata)
+        indata = self._apply_chest_deboom(indata)
         if getattr(self, "input_gain", 1.0) != 1.0:
             indata = indata * self.input_gain
         indata = self._apply_noise_gate(indata)

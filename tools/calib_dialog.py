@@ -784,10 +784,10 @@ class CalibrationDialog(QDialog):
             cl.addWidget(ld)
 
             p_txt = (
-                "音调 %+d st  ·  声线粗细 %+.2f  ·  索引 %d%%  ·  响度融合 %d%%  ·  齿音 %d%%  ·  高音衰减 %d dB"
+                "音调 %+d st · 粗细 %+.2f · 自然度 %d%% · 索引 %d%% · 响度 %d%% · 齿音 %d%% · EQ %d dB"
                 % (
-                    prm["pitch"], prm["formant"] / 100.0, prm["index_rate"],
-                    prm["rms_mix_rate"], prm["deess"], prm["eq_high"],
+                    prm["pitch"], prm["formant"] / 100.0, prm.get("naturalness", 35),
+                    prm["index_rate"], prm["rms_mix_rate"], prm["deess"], prm["eq_high"],
                 )
             )
             lp = QLabel(p_txt)
