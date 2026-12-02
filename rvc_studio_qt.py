@@ -463,6 +463,34 @@ QLineEdit#modelSearch {{
     color: {t["INK"]};
 }}
 QLineEdit#modelSearch:focus {{ border-color: {t["BORDER_HI"]}; }}
+QComboBox#modelCatCombo {{
+    background: {t["CARD"]};
+    border: 1px solid {t["LINE"]};
+    border-radius: 8px;
+    padding: 3px 24px 3px 9px;
+    font-size: 11px;
+    color: {t["SECOND"]};
+    min-height: 20px;
+}}
+QComboBox#modelCatCombo:hover {{ border-color: {t["BORDER_HI"]}; color: {t["INK"]}; }}
+QListWidget#dirList {{
+    background: {t["SUBTILE"]};
+    border: 1px solid {t["LINE"]};
+    border-radius: 10px;
+    padding: 4px;
+    outline: none;
+    font-size: 11.5px;
+}}
+QListWidget#dirList::item {{
+    padding: 6px 8px;
+    border-radius: 7px;
+    color: {t["INK"]};
+}}
+QListWidget#dirList::item:selected {{
+    background: {t["SEL_BG"]};
+    color: {t["SEL_FG"]};
+    border: 1px solid {t["SEL_BD"]};
+}}
 QListWidget#modelList {{
     background: transparent;
     border: none;
@@ -1920,6 +1948,215 @@ class CloseConfirmDialog(QDialog):
         super().mouseReleaseEvent(event)
 
 
+_SKIP_SCAN_DIRS = frozenset({
+    "uvr5_weights", "pretrained", "pretrained_v2", "site-packages", "__pycache__", ".git",
+})
+_RAW_TRAIN_CKPT_RE = re.compile(r"^[gd]_\d+\.pth$", re.IGNORECASE)
+
+
+def _is_scannable_pth(path):
+    """过滤非 RVC 权重（如 site-packages/*.pth、训练原始 G_/D_、UVR5/预训练目录）。"""
+    if not path or not os.path.isfile(path):
+        return False
+    base = os.path.basename(path)
+    if not base.lower().endswith(".pth") or _RAW_TRAIN_CKPT_RE.match(base):
+        return False
+    parts = {p.lower() for p in os.path.normpath(os.path.dirname(path)).split(os.sep)}
+    if parts & _SKIP_SCAN_DIRS:
+        return False
+    try:
+        return os.path.getsize(path) >= 1_000_000
+    except OSError:
+        return False
+
+
+def _scan_dir_pth_count(root_dir):
+    if not root_dir or not os.path.isdir(root_dir):
+        return -1
+    cnt = 0
+    for dp, dn, fn in os.walk(root_dir):
+        dn[:] = [d for d in dn if d.lower() not in _SKIP_SCAN_DIRS]
+        for f in fn:
+            if f.lower().endswith(".pth") and not re.search(r"_e\d+_s\d+\.pth$", f):
+                if _is_scannable_pth(os.path.join(dp, f)):
+                    cnt += 1
+    return cnt
+
+
+class ModelDirsDialog(QDialog):
+    """管理额外模型目录：支持多文件夹递归扫描，子文件夹自动作为左侧分类分组。"""
+
+    def __init__(self, parent, extra_dirs, dark=False):
+        super().__init__(parent)
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setModal(True)
+        self.setObjectName("winRoot")
+        self.setFixedWidth(490)
+        self._drag_pos = None
+        self._dirs = [os.path.normpath(d) for d in (extra_dirs or []) if str(d or "").strip()]
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(12, 12, 12, 12)
+        shell = QFrame()
+        shell.setObjectName("trayShell")
+        shadow = QGraphicsDropShadowEffect(shell)
+        shadow.setBlurRadius(24)
+        shadow.setOffset(0, 5)
+        shadow.setColor(QColor(0, 0, 0, 135) if dark else QColor(24, 24, 27, 46))
+        shell.setGraphicsEffect(shadow)
+        lay = QVBoxLayout(shell)
+        lay.setContentsMargins(18, 15, 18, 16)
+        lay.setSpacing(10)
+        outer.addWidget(shell)
+
+        head = QHBoxLayout()
+        title = QLabel("模型目录管理")
+        title.setStyleSheet("font-size: 14px; font-weight: 700;")
+        b_cls = QPushButton("×")
+        b_cls.setObjectName("winClose")
+        b_cls.setFixedSize(26, 24)
+        b_cls.setCursor(Qt.PointingHandCursor)
+        b_cls.clicked.connect(self.reject)
+        head.addWidget(title)
+        head.addStretch(1)
+        head.addWidget(b_cls)
+        lay.addLayout(head)
+
+        def_box = QFrame()
+        def_box.setObjectName("subTile")
+        dl = QHBoxLayout(def_box)
+        dl.setContentsMargins(10, 7, 10, 7)
+        dl.setSpacing(8)
+        lbl_def = QLabel("默认目录：%s" % WEIGHTS_DIR)
+        lbl_def.setObjectName("hint")
+        lbl_def.setWordWrap(True)
+        b_open_def = QPushButton("打开")
+        b_open_def.setObjectName("ghost")
+        b_open_def.setStyleSheet("padding: 3px 9px; font-size: 11px;")
+        b_open_def.clicked.connect(lambda: self._open_path(WEIGHTS_DIR))
+        dl.addWidget(lbl_def, 1)
+        dl.addWidget(b_open_def)
+        lay.addWidget(def_box)
+
+        sub = QLabel("额外模型目录（递归扫描 .pth 与 .index，子文件夹名自动作为分类）")
+        sub.setObjectName("sectionHint")
+        lay.addWidget(sub)
+
+        self.list_w = QListWidget()
+        self.list_w.setObjectName("dirList")
+        self.list_w.setMinimumHeight(130)
+        self.list_w.setMaximumHeight(220)
+        self.list_w.currentRowChanged.connect(lambda _r: self._sync_btns())
+        lay.addWidget(self.list_w)
+
+        row_act = QHBoxLayout()
+        row_act.setSpacing(7)
+        b_add = QPushButton("+ 添加文件夹")
+        b_add.setObjectName("ghost")
+        b_add.setCursor(Qt.PointingHandCursor)
+        b_add.clicked.connect(self._add_dir)
+        self.b_rem = QPushButton("移除选中")
+        self.b_rem.setObjectName("ghost")
+        self.b_rem.setCursor(Qt.PointingHandCursor)
+        self.b_rem.clicked.connect(self._remove_dir)
+        self.b_open = QPushButton("打开目录")
+        self.b_open.setObjectName("ghost")
+        self.b_open.setCursor(Qt.PointingHandCursor)
+        self.b_open.clicked.connect(self._open_selected)
+        b_ok = QPushButton("完成并刷新")
+        b_ok.setObjectName("primary")
+        b_ok.setStyleSheet("padding: 6px 15px; border-radius: 9px; font-size: 12px;")
+        b_ok.setCursor(Qt.PointingHandCursor)
+        b_ok.clicked.connect(self.accept)
+        row_act.addWidget(b_add)
+        row_act.addWidget(self.b_rem)
+        row_act.addWidget(self.b_open)
+        row_act.addStretch(1)
+        row_act.addWidget(b_ok)
+        lay.addLayout(row_act)
+
+        self._refresh_list()
+
+    def _refresh_list(self):
+        self.list_w.clear()
+        for d in self._dirs:
+            cnt = _scan_dir_pth_count(d)
+            tag = ("%d 个模型" % cnt) if cnt >= 0 else "目录不存在"
+            it = QListWidgetItem("%s   ·   %s" % (d, tag))
+            it.setData(Qt.UserRole, d)
+            it.setToolTip(d)
+            self.list_w.addItem(it)
+        self._sync_btns()
+
+    def _sync_btns(self):
+        has_sel = self.list_w.currentRow() >= 0
+        self.b_rem.setEnabled(has_sel)
+        self.b_open.setEnabled(has_sel)
+
+    def _add_dir(self):
+        start = self._dirs[-1] if self._dirs else os.path.dirname(RVC_DIR)
+        chosen = QFileDialog.getExistingDirectory(self, "选择模型文件夹", start)
+        if not chosen:
+            return
+        norm = os.path.normpath(os.path.abspath(chosen))
+        w_norm = os.path.normcase(os.path.abspath(WEIGHTS_DIR))
+        if os.path.normcase(norm) == w_norm:
+            return
+        if any(os.path.normcase(os.path.abspath(x)) == os.path.normcase(norm) for x in self._dirs):
+            return
+        self._dirs.append(norm)
+        self._refresh_list()
+        self.list_w.setCurrentRow(self.list_w.count() - 1)
+
+    def _remove_dir(self):
+        row = self.list_w.currentRow()
+        if 0 <= row < len(self._dirs):
+            self._dirs.pop(row)
+            self._refresh_list()
+
+    def _open_selected(self):
+        row = self.list_w.currentRow()
+        if 0 <= row < len(self._dirs):
+            self._open_path(self._dirs[row])
+
+    @staticmethod
+    def _open_path(path):
+        if path and os.path.exists(path):
+            try:
+                os.startfile(path)
+            except OSError:
+                pass
+
+    def dirs(self):
+        return list(self._dirs)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        par = self.parentWidget()
+        if par is not None and par.isVisible():
+            g = par.frameGeometry()
+            self.move(g.center().x() - self.width() // 2, g.center().y() - self.height() // 2)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and event.position().y() <= 48:
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_pos is not None and event.buttons() & Qt.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._drag_pos = None
+        super().mouseReleaseEvent(event)
+
+
 def _parse_win_hotkey(spec):
     """解析 'Alt+M' / 'Ctrl+Shift+F8' 为 Windows (modifiers, vk)，无效返回 None。"""
     text = (spec or "").strip()
@@ -2103,10 +2340,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.0.20")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.0.21")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.0.20"
+    APP_VERSION = "v3.0.21"
 
 
 class UpdateCheckWorker(QThread):
@@ -2220,6 +2457,10 @@ class Studio(QMainWindow):
         self.model_presets = {}
         self.pinned_models = []
         self.model_aliases = {}
+        self.extra_model_dirs = []
+        self._model_categories = {}
+        self._model_category_filter = ""
+        self._dir_pth_counts = {}
         self._all_models = []
         self._active_route = None
         self.theme = "light"
@@ -2640,22 +2881,37 @@ class Studio(QMainWindow):
         self.btn_pin_cur.setStyleSheet("padding: 0; font-size: 11px;")
         self.btn_pin_cur.setToolTip("置顶 / 取消置顶当前模型")
         self.btn_pin_cur.clicked.connect(lambda: self._toggle_pin_model(self.pth_combo.currentText()))
+        self.btn_model_dirs = QPushButton("目录")
+        self.btn_model_dirs.setObjectName("ghost")
+        self.btn_model_dirs.setStyleSheet("padding: 2px 7px; font-size: 11px;")
+        self.btn_model_dirs.setToolTip("管理额外模型文件夹（支持多目录递归扫描与子文件夹分类）")
+        self.btn_model_dirs.setCursor(Qt.PointingHandCursor)
+        self.btn_model_dirs.clicked.connect(self._manage_model_dirs)
         btn_pth = QPushButton("浏览")
         btn_pth.setObjectName("ghost")
-        btn_pth.setStyleSheet("padding: 2px 8px; font-size: 11px;")
+        btn_pth.setStyleSheet("padding: 2px 7px; font-size: 11px;")
+        btn_pth.setToolTip("浏览单个 .pth 模型文件")
         btn_pth.clicked.connect(self._browse_pth)
         mhead.addWidget(mlab)
         mhead.addStretch(1)
         mhead.addWidget(self.btn_pin_cur)
+        mhead.addWidget(self.btn_model_dirs)
         mhead.addWidget(btn_pth)
         lay.addLayout(mhead)
 
         self.model_search = QLineEdit()
         self.model_search.setObjectName("modelSearch")
-        self.model_search.setPlaceholderText("搜索模型或别名…")
+        self.model_search.setPlaceholderText("搜索模型、分类或别名…")
         self.model_search.setClearButtonEnabled(True)
         self.model_search.textChanged.connect(lambda _t: self._rebuild_model_list())
         lay.addWidget(self.model_search)
+
+        self.cat_combo = QComboBox()
+        self.cat_combo.setObjectName("modelCatCombo")
+        self.cat_combo.setToolTip("按子文件夹分类筛选模型")
+        self.cat_combo.currentIndexChanged.connect(self._on_category_changed)
+        self.cat_combo.setVisible(False)
+        lay.addWidget(self.cat_combo)
 
         self.pth_combo = QComboBox()
         self.pth_combo.setEditable(True)
@@ -2738,6 +2994,47 @@ class Studio(QMainWindow):
             self.lbl_hero_model.setText(self._model_display_name(fname))
         self._save_settings()
 
+    def _manage_model_dirs(self):
+        dlg = ModelDirsDialog(self, self.extra_model_dirs, dark=(self.theme == "dark"))
+        if dlg.exec() != QDialog.Accepted:
+            return
+        self.extra_model_dirs = dlg.dirs()
+        self._update_dir_button_hint()
+        self._fill_models()
+        self._save_settings()
+        self.append_log(
+            "模型目录已更新（额外目录 %d 个，当前共扫描 %d 个模型）"
+            % (len(self.extra_model_dirs), len(self._all_models))
+        )
+
+    def _update_dir_button_hint(self):
+        if not hasattr(self, "btn_model_dirs"):
+            return
+        n = len(self.extra_model_dirs)
+        self.btn_model_dirs.setText(("目录·%d" % n) if n else "目录")
+        tip = "管理额外模型文件夹（支持多目录递归扫描与子文件夹分类）"
+        if n:
+            tip += "\n当前额外目录：\n" + "\n".join(self.extra_model_dirs)
+        self.btn_model_dirs.setToolTip(tip)
+
+    def _open_model_location(self, fname):
+        abs_p = self._resolve_model_file(fname)
+        if not abs_p or not os.path.exists(abs_p):
+            return
+        try:
+            subprocess.Popen(["explorer", "/select," + os.path.normpath(abs_p)])
+        except OSError:
+            try:
+                os.startfile(os.path.dirname(abs_p))
+            except OSError:
+                pass
+
+    def _on_category_changed(self, _idx):
+        if not hasattr(self, "cat_combo"):
+            return
+        self._model_category_filter = str(self.cat_combo.currentData() or "")
+        self._rebuild_model_list()
+
     def _show_model_menu(self, pos):
         item = self.model_list.itemAt(pos)
         if item is None:
@@ -2750,6 +3047,8 @@ class Studio(QMainWindow):
         act_pin = menu.addAction("☆  取消置顶常用" if pinned else "★  置顶到常用")
         act_ren = menu.addAction("✎  设置显示昵称…")
         act_rst = menu.addAction("↺  恢复默认名称") if fname in self.model_aliases else None
+        menu.addSeparator()
+        act_dir = menu.addAction("📂  打开所在文件夹")
         chosen = menu.exec(self.model_list.mapToGlobal(pos))
         if chosen == act_pin:
             self._toggle_pin_model(fname)
@@ -2761,6 +3060,8 @@ class Studio(QMainWindow):
             if fname == self.pth_combo.currentText() and hasattr(self, "lbl_hero_model"):
                 self.lbl_hero_model.setText(self._model_display_name(fname))
             self._save_settings()
+        elif chosen == act_dir:
+            self._open_model_location(fname)
 
     def _rebuild_model_list(self):
         if not hasattr(self, "model_list"):
@@ -2771,11 +3072,38 @@ class Studio(QMainWindow):
         if cur and cur not in all_names:
             all_names.append(cur)
 
+        cat_counts = {}
+        for fn in all_names:
+            c = self._model_categories.get(fn) or "默认目录"
+            cat_counts[c] = cat_counts.get(c, 0) + 1
+        cat_keys = sorted(
+            cat_counts.keys(),
+            key=lambda c: (1 if c in ("默认目录", "外部文件") else 0, c.lower()),
+        )
+        has_cats = len(cat_keys) >= 2 or (len(cat_keys) == 1 and cat_keys[0] not in ("默认目录", "外部文件"))
+        if hasattr(self, "cat_combo"):
+            if self._model_category_filter and self._model_category_filter not in cat_counts:
+                self._model_category_filter = ""
+            self.cat_combo.blockSignals(True)
+            self.cat_combo.clear()
+            self.cat_combo.addItem("全部分类 (%d)" % len(all_names), "")
+            for c in cat_keys:
+                self.cat_combo.addItem("%s (%d)" % (c, cat_counts[c]), c)
+            pos = self.cat_combo.findData(self._model_category_filter)
+            self.cat_combo.setCurrentIndex(pos if pos >= 0 else 0)
+            self.cat_combo.setVisible(has_cats)
+            self.cat_combo.blockSignals(False)
+
+        cat_filter = self._model_category_filter if has_cats else ""
+
         def matches(fn):
+            cat = self._model_categories.get(fn) or "默认目录"
+            if cat_filter and cat != cat_filter:
+                return False
             if not q:
                 return True
             disp = self._model_display_name(fn).lower()
-            return q in fn.lower() or q in disp
+            return q in fn.lower() or q in disp or q in cat.lower()
 
         pinned = [m for m in self.pinned_models if m in all_names and matches(m)]
         others = [m for m in all_names if m not in pinned and matches(m)]
@@ -2792,17 +3120,33 @@ class Studio(QMainWindow):
             disp = self._model_display_name(fn)
             it = QListWidgetItem(("★  " if star else "") + disp)
             it.setData(Qt.UserRole, fn)
-            it.setToolTip("%s\n右键：置顶常用 / 改昵称" % fn)
+            cat = self._model_categories.get(fn) or ""
+            tip = (("分类：%s\n" % cat) if cat else "") + "%s\n右键：置顶常用 / 改昵称 / 打开文件夹" % fn
+            it.setToolTip(tip)
             self.model_list.addItem(it)
 
         if pinned:
-            add_sep("常用置顶")
+            add_sep("常用置顶 · %d" % len(pinned))
             for m in pinned:
                 add_model(m, star=True)
-            if others:
-                add_sep("全部模型")
-        for m in others:
-            add_model(m, star=False)
+        if others:
+            if has_cats and not cat_filter:
+                groups = {}
+                for m in others:
+                    c = self._model_categories.get(m) or "默认目录"
+                    groups.setdefault(c, []).append(m)
+                for c in cat_keys:
+                    items = groups.get(c)
+                    if not items:
+                        continue
+                    add_sep("%s · %d" % (c, len(items)))
+                    for m in sorted(items, key=lambda x: self._model_display_name(x).lower()):
+                        add_model(m, star=False)
+            else:
+                if pinned:
+                    add_sep(cat_filter if cat_filter else "全部模型")
+                for m in sorted(others, key=lambda x: self._model_display_name(x).lower()):
+                    add_model(m, star=False)
         self.model_list.blockSignals(False)
         self._sync_model_list_selection(cur)
         self._update_pin_button(cur)
@@ -2823,15 +3167,47 @@ class Studio(QMainWindow):
         except ValueError:
             return False
 
+    @staticmethod
+    def _file_identity(path):
+        try:
+            st = os.stat(path)
+            if st.st_ino:
+                return (st.st_dev, st.st_ino)
+        except OSError:
+            pass
+        return os.path.normcase(os.path.abspath(path))
+
+    def _resolve_model_file(self, name):
+        val = (name or "").strip()
+        if not val:
+            return ""
+        return val if os.path.isabs(val) else os.path.join(WEIGHTS_DIR, val.replace("/", os.sep))
+
+    def _infer_model_category(self, path, rel_in_weights=None):
+        if rel_in_weights is not None:
+            return rel_in_weights.split("/", 1)[0] if "/" in rel_in_weights else ""
+        for d in self.extra_model_dirs:
+            if d and os.path.isdir(d) and self._is_under_dir(path, d):
+                rel = os.path.relpath(path, d).replace("\\", "/")
+                if "/" in rel:
+                    return rel.split("/", 1)[0]
+                return os.path.basename(os.path.normpath(d)) or "外部目录"
+        return "外部文件"
+
     def _browse_pth(self):
-        path, _ = QFileDialog.getOpenFileName(self, "选择 .pth 模型", WEIGHTS_DIR, "RVC 模型 (*.pth)")
+        start = self.extra_model_dirs[0] if (self.extra_model_dirs and os.path.isdir(self.extra_model_dirs[0])) else WEIGHTS_DIR
+        path, _ = QFileDialog.getOpenFileName(self, "选择 .pth 模型", start, "RVC 模型 (*.pth)")
         if not path:
             return
         path = os.path.normpath(path)
         if self._is_under_dir(path, WEIGHTS_DIR):
             name = os.path.relpath(path, WEIGHTS_DIR).replace("\\", "/")
+            cat = self._infer_model_category(path, rel_in_weights=name)
         else:
             name = path
+            cat = self._infer_model_category(path)
+        if cat:
+            self._model_categories[name] = cat
         if self.pth_combo.findText(name) < 0:
             self.pth_combo.addItem(name)
             if name not in self._all_models:
@@ -2886,21 +3262,65 @@ class Studio(QMainWindow):
         self.model_list.blockSignals(False)
 
     def _fill_models(self):
-        pth_found = (
-            glob.glob(os.path.join(WEIGHTS_DIR, "*.pth"))
-            + glob.glob(os.path.join(WEIGHTS_DIR, "**", "*.pth"), recursive=True)
-        )
-        weights = sorted({
-            os.path.relpath(p, WEIGHTS_DIR).replace("\\", "/")
-            for p in pth_found
-            if os.path.isfile(p)
-        })
-        if not self.chk_ckpt.isChecked():
-            weights = [w for w in weights if not re.search(r"_e\d+_s\d+\.pth$", w)]
+        show_ckpt = self.chk_ckpt.isChecked()
+        weights = []
+        model_cats = {}
+        seen_inodes = {}
+        dir_pth_counts = {}
+
+        def _walk_root(root_dir, is_default):
+            if not root_dir or not os.path.isdir(root_dir):
+                return
+            root_base = os.path.basename(os.path.normpath(root_dir)) or "外部目录"
+            for dp, dn, fn in os.walk(root_dir):
+                dn[:] = sorted(d for d in dn if d.lower() not in _SKIP_SCAN_DIRS)
+                dp_key = os.path.normcase(os.path.abspath(dp))
+                for f in sorted(fn):
+                    if not f.lower().endswith(".pth"):
+                        continue
+                    is_ckpt = bool(re.search(r"_e\d+_s\d+\.pth$", f))
+                    if is_ckpt and not show_ckpt:
+                        continue
+                    full = os.path.normpath(os.path.join(dp, f))
+                    if not is_default and not _is_scannable_pth(full):
+                        continue
+                    if is_default and not os.path.isfile(full):
+                        continue
+                    if not is_ckpt:
+                        dir_pth_counts[dp_key] = dir_pth_counts.get(dp_key, 0) + 1
+                    rel = os.path.relpath(full, root_dir).replace("\\", "/")
+                    has_sub = "/" in rel
+                    cat = rel.split("/", 1)[0] if has_sub else ("" if is_default else root_base)
+                    fid = self._file_identity(full)
+                    if fid in seen_inodes:
+                        prev_key, prev_has_cat = seen_inodes[fid]
+                        if (not prev_has_cat) and cat:
+                            model_cats[prev_key] = cat
+                            seen_inodes[fid] = (prev_key, True)
+                        continue
+                    key = rel if is_default else full
+                    weights.append(key)
+                    if cat:
+                        model_cats[key] = cat
+                    seen_inodes[fid] = (key, bool(cat))
+
+        _walk_root(WEIGHTS_DIR, is_default=True)
+        for ed in self.extra_model_dirs:
+            _walk_root(ed, is_default=False)
+
         current = self.pth_combo.currentText().strip()
         for ext in [current] + list(self.pinned_models):
             if ext and ext not in weights and os.path.isabs(ext) and os.path.isfile(ext):
-                weights.append(ext)
+                fid = self._file_identity(ext)
+                if fid not in seen_inodes:
+                    weights.append(ext)
+                    cat = self._infer_model_category(ext)
+                    if cat:
+                        model_cats[ext] = cat
+                    seen_inodes[fid] = (ext, bool(cat))
+        weights.sort(key=lambda w: (model_cats.get(w, "\uffff").lower(), os.path.basename(w).lower(), w.lower()))
+        self._model_categories = model_cats
+        self._dir_pth_counts = dir_pth_counts
         self._all_models = list(weights)
         self.pth_combo.blockSignals(True)
         self.pth_combo.clear()
@@ -2920,11 +3340,31 @@ class Studio(QMainWindow):
             + glob.glob(os.path.join(WEIGHTS_DIR, "**", "*.index"), recursive=True)
             + glob.glob(os.path.join(LOGS_DIR, "*", "*.index"))
         )
-        indexes = sorted({
-            os.path.relpath(p, RVC_DIR).replace("\\", "/")
-            for p in idx_paths
-            if "trained_" not in os.path.basename(p).lower()
-        })
+        indexes = []
+        seen_idx = set()
+        for p in sorted(idx_paths):
+            if not os.path.isfile(p) or "trained_" in os.path.basename(p).lower():
+                continue
+            fid = self._file_identity(p)
+            if fid in seen_idx:
+                continue
+            seen_idx.add(fid)
+            indexes.append(os.path.relpath(p, RVC_DIR).replace("\\", "/"))
+        for ed in self.extra_model_dirs:
+            if not ed or not os.path.isdir(ed):
+                continue
+            for dp, dn, fn in os.walk(ed):
+                dn[:] = sorted(d for d in dn if d.lower() not in _SKIP_SCAN_DIRS)
+                for f in sorted(fn):
+                    if not f.lower().endswith(".index") or "trained_" in f.lower():
+                        continue
+                    full = os.path.normpath(os.path.join(dp, f))
+                    fid = self._file_identity(full)
+                    if fid in seen_idx:
+                        continue
+                    seen_idx.add(fid)
+                    indexes.append(full)
+        indexes.sort(key=lambda s: (os.path.isabs(s), s.lower()))
         extra_idxs = [cur_idx] + [
             str(p.get("index") or "").strip()
             for p in (self.model_presets or {}).values()
@@ -2949,15 +3389,24 @@ class Studio(QMainWindow):
         raw_exp = re.sub(r"_e\d+_s\d+$", "", stem)
         exp = re.sub(r"_e\d+_s\d+$", "", re.sub(r"_p[+-]?\d+$", "", raw_exp))
         cands = [c for c in dict.fromkeys((raw_exp, exp)) if c]
-        model_sub = os.path.dirname((model_name or "").replace("\\", "/")).strip("/").lower()
-        model_sub_prefix = ("assets/weights/" + model_sub + "/") if (model_sub and not os.path.isabs(model_name or "")) else ""
         if not cands:
             return "（不使用索引）"
+        model_abs = self._resolve_model_file(model_name)
+        model_dir = os.path.normcase(os.path.abspath(os.path.dirname(model_abs))) if model_abs else ""
+        weights_norm = os.path.normcase(os.path.abspath(WEIGHTS_DIR))
+        single_model_dir = bool(
+            model_dir
+            and model_dir != weights_norm
+            and self._dir_pth_counts.get(model_dir, 0) <= 1
+        )
         best = None
         for i in range(1, self.index_combo.count()):
             item = self.index_combo.itemText(i)
-            low = item.lower()
+            low = item.lower().replace("\\", "/")
             base = os.path.basename(low)
+            idx_abs = self._resolve_index_file(item)
+            idx_dir = os.path.normcase(os.path.abspath(os.path.dirname(idx_abs))) if idx_abs else ""
+            same_dir = bool(model_dir and idx_dir == model_dir)
             for pri, c in enumerate(cands):
                 matched = (
                     base == c + ".index"
@@ -2969,13 +3418,22 @@ class Studio(QMainWindow):
                     or base.endswith("_" + c + ".index")
                 )
                 if matched:
-                    loc_pri = 0 if low.startswith("assets/indices/") else (1 if low.startswith("assets/weights/") else 2)
+                    if same_dir:
+                        loc_pri = 0
+                    elif low.startswith("assets/indices/"):
+                        loc_pri = 1
+                    elif low.startswith("assets/weights/"):
+                        loc_pri = 2
+                    elif os.path.isabs(item):
+                        loc_pri = 3
+                    else:
+                        loc_pri = 4
                     score = (pri, loc_pri, low)
                     if best is None or score < best[0]:
                         best = (score, item)
                     break
             else:
-                if model_sub_prefix and low.startswith(model_sub_prefix) and "/" not in low[len(model_sub_prefix):]:
+                if same_dir and single_model_dir:
                     score = (len(cands), 0, low)
                     if best is None or score < best[0]:
                         best = (score, item)
@@ -4275,7 +4733,7 @@ class Studio(QMainWindow):
             return
         pitch = self.sliders["pitch"].value() if "pitch" in self.sliders else 0
         self.mini_bar.sync_meta(
-            self.pth_combo.currentText(), pitch, self.running, self._last_delay_ms
+            self._model_display_name(self.pth_combo.currentText()), pitch, self.running, self._last_delay_ms
         )
 
     def _apply_run_ui(self, running, status_text=None):
@@ -4314,16 +4772,10 @@ class Studio(QMainWindow):
             logging.getLogger("rvc_studio").exception("failed to write application log")
 
     def _abs_pth(self):
-        name = self.pth_combo.currentText().strip()
-        if not name:
-            return ""
-        return name if os.path.isabs(name) else os.path.join(WEIGHTS_DIR, name.replace("/", os.sep))
+        return self._resolve_model_file(self.pth_combo.currentText())
 
     def _abs_index(self):
-        name = self.index_combo.currentText().strip()
-        if name in ("", "（不使用索引）"):
-            return ""
-        return name if os.path.isabs(name) else os.path.join(RVC_DIR, name.replace("/", os.sep))
+        return self._resolve_index_file(self.index_combo.currentText())
 
     def _load_settings(self):
         data = None
@@ -4353,8 +4805,21 @@ class Studio(QMainWindow):
         self.model_presets = data.get("model_presets") or {}
         self.pinned_models = list(data.get("pinned_models") or [])
         self.model_aliases = dict(data.get("model_aliases") or {})
+        raw_dirs = data.get("extra_model_dirs") or []
+        norm_dirs = []
+        seen_d = {os.path.normcase(os.path.abspath(WEIGHTS_DIR))}
+        for d in raw_dirs:
+            s = str(d or "").strip()
+            if not s:
+                continue
+            nd = os.path.normpath(os.path.abspath(s))
+            k = os.path.normcase(nd)
+            if k not in seen_d:
+                seen_d.add(k)
+                norm_dirs.append(nd)
+        self.extra_model_dirs = norm_dirs
+        self._update_dir_button_hint()
         self._apply_theme(data.get("theme", "light"))
-        self._rebuild_model_list()
 
         def set_combo(combo, value, editable):
             if not value:
@@ -4367,6 +4832,10 @@ class Studio(QMainWindow):
 
         self._preset_guard = True
         try:
+            if self.extra_model_dirs:
+                self._fill_models()
+            else:
+                self._rebuild_model_list()
             set_combo(self.pth_combo, data.get("pth"), True)
             self._current_model = self.pth_combo.currentText().strip()
             saved_idx = data.get("index")
@@ -4462,6 +4931,7 @@ class Studio(QMainWindow):
             "model_presets": self.model_presets,
             "pinned_models": self.pinned_models,
             "model_aliases": self.model_aliases,
+            "extra_model_dirs": list(self.extra_model_dirs),
             "theme": self.theme,
         }
         tmp = SETTINGS_PATH + ".tmp"
