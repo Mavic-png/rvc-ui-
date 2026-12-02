@@ -108,6 +108,16 @@ def _patch_sinegen_hifi(sin_gen):
                 rand_ini = torch.rand(f0_buf.shape[0], f0_buf.shape[2], device=f0_buf.device)
                 rand_ini[:, 0] = 0
                 rad_values[:, 0, :] = rad_values[:, 0, :] + rand_ini
+            elif f0_buf.shape[2] > 1:
+                # Schroeder 固定确定性泛音相位分散：0 RNG、CUDA Graph 100% 兼容，消除同相锯齿蜂鸣
+                h_n = int(f0_buf.shape[2])
+                sch = getattr(self, "_rvc_schroeder_phase", None)
+                if sch is None or sch.shape[-1] != h_n or sch.device != f0_buf.device or sch.dtype != rad_values.dtype:
+                    k_idx = torch.arange(h_n, device=f0_buf.device, dtype=rad_values.dtype)
+                    sch = ((k_idx * (k_idx - 1.0)) / float(2 * max(1, h_n - 1))) % 1.0
+                    sch[0] = 0.0
+                    self._rvc_schroeder_phase = sch.view(1, h_n)
+                rad_values[:, 0, :] = rad_values[:, 0, :] + self._rvc_schroeder_phase
             tmp_over_one = torch.cumsum(rad_values, 1) * upp
             tmp_over_one = F.interpolate(
                 tmp_over_one.transpose(2, 1), scale_factor=float(upp), mode="linear", align_corners=True
@@ -172,7 +182,7 @@ def _patch_net_g_hifi(net_g, if_f0=1):
                 flow_head = max(head - 24, 0)
                 dec_head = head - flow_head
                 m_p, logs_p, x_mask = self.enc_p(phone, pitch, phone_lengths, flow_head)
-                eps = noise_z.to(m_p.dtype) if (noise_z is not None and noise_z.shape == m_p.shape) else torch.zeros_like(m_p)
+                eps = noise_z.to(m_p.dtype) if (noise_z is not None and noise_z.shape == m_p.shape) else torch.randn_like(m_p)
                 z_p = (m_p + torch.exp(logs_p) * eps * noise_scale) * x_mask
                 z = self.flow(z_p, x_mask, g=g, reverse=True)
                 lpad = max(0, min(int(dec_left_pad), dec_head))
@@ -196,7 +206,7 @@ def _patch_net_g_hifi(net_g, if_f0=1):
                     n_res_dec = rl2
             else:
                 m_p, logs_p, x_mask = self.enc_p(phone, pitch, phone_lengths)
-                eps = noise_z.to(m_p.dtype) if (noise_z is not None and noise_z.shape == m_p.shape) else torch.zeros_like(m_p)
+                eps = noise_z.to(m_p.dtype) if (noise_z is not None and noise_z.shape == m_p.shape) else torch.randn_like(m_p)
                 z_p = (m_p + torch.exp(logs_p) * eps * noise_scale) * x_mask
                 z = self.flow(z_p, x_mask, g=g, reverse=True)
                 n_res_dec = return_length2
@@ -230,7 +240,7 @@ def _patch_net_g_hifi(net_g, if_f0=1):
                 flow_head = max(head - 24, 0)
                 dec_head = head - flow_head
                 m_p, logs_p, x_mask = self.enc_p(phone, None, phone_lengths, flow_head)
-                eps = noise_z.to(m_p.dtype) if (noise_z is not None and noise_z.shape == m_p.shape) else torch.zeros_like(m_p)
+                eps = noise_z.to(m_p.dtype) if (noise_z is not None and noise_z.shape == m_p.shape) else torch.randn_like(m_p)
                 z_p = (m_p + torch.exp(logs_p) * eps * noise_scale) * x_mask
                 z = self.flow(z_p, x_mask, g=g, reverse=True)
                 lpad = max(0, min(int(dec_left_pad), dec_head))
@@ -248,7 +258,7 @@ def _patch_net_g_hifi(net_g, if_f0=1):
                     n_res_dec = rl2
             else:
                 m_p, logs_p, x_mask = self.enc_p(phone, None, phone_lengths)
-                eps = noise_z.to(m_p.dtype) if (noise_z is not None and noise_z.shape == m_p.shape) else torch.zeros_like(m_p)
+                eps = noise_z.to(m_p.dtype) if (noise_z is not None and noise_z.shape == m_p.shape) else torch.randn_like(m_p)
                 z_p = (m_p + torch.exp(logs_p) * eps * noise_scale) * x_mask
                 z = self.flow(z_p, x_mask, g=g, reverse=True)
                 n_res_dec = return_length2
@@ -627,31 +637,52 @@ class FastRVC(rvc_for_realtime.RVC):
             self._f0_ema_semi = 0.88 * self._f0_ema_semi + 0.12 * med
         center = self._f0_ema_semi
 
-        # 1) 温和语调起伏微展（打破男声平直念稿感，保留自然旋律且软限幅防高音炸裂）
-        stretch = 1.0 + 0.24 * amt
+        # 1) 轻柔语调起伏微展（严格保持原始自然旋律，不产生电音平直感）
+        stretch = 1.0 + 0.12 * amt
         delta = semi - center
-        semi = center + 8.5 * np.tanh((delta * stretch) / 8.5)
+        semi = center + 11.0 * np.tanh((delta * stretch) / 11.0)
 
-        # 2) 单侧 C1 平滑托底/软顶：防男→女句尾气泡音掉入 160-195 Hz 中性恐怖谷
+        # 2) 严格单调（斜率恒 >= 0.58）超低音防气泡音保护：放行 180-235 Hz 正常女声句尾自然落音
         up = float(f0_up_key or 0.0)
         if up >= 4.5:
-            floor_semi = 12.0 * math.log2(192.0 + 18.0 * amt)
-            knee = 3.0
-            span = knee * 0.55
-            edge = floor_semi + knee
-            lo = semi < edge
+            edge_semi = 12.0 * math.log2(175.0 + 10.0 * amt)
+            lo = semi < edge_semi
             if np.any(lo):
-                semi[lo] = edge + span * np.tanh((semi[lo] - edge) / span)
+                b = edge_semi - semi[lo]
+                semi[lo] = semi[lo] + 0.42 * (b * b) / (b + 2.5)
         elif up <= -4.5:
-            ceil_semi = 12.0 * math.log2(185.0 - 15.0 * amt)
-            knee = 3.0
-            span = knee * 0.55
-            edge = ceil_semi - knee
-            hi = semi > edge
+            edge_semi = 12.0 * math.log2(205.0 - 10.0 * amt)
+            hi = semi > edge_semi
             if np.any(hi):
-                semi[hi] = edge + span * np.tanh((semi[hi] - edge) / span)
+                a = semi[hi] - edge_semi
+                semi[hi] = semi[hi] - 0.42 * (a * a) / (a + 2.5)
 
         out[voiced] = np.clip(np.power(2.0, semi / 12.0), 50.0, 1080.0).astype(np.float32)
+        return out
+
+    def _release_quiet_tail_f0(self, f0, x_16k):
+        """句尾低能量气声/气泡音去浊：音量衰减至活跃说话 -22 dB 以下时释放 f0=0，让尾音自然化为轻气声而非机械蜂鸣。"""
+        out = np.asarray(f0, dtype=np.float32)
+        if out.size < 4 or x_16k is None:
+            return out
+        x_np = x_16k.detach().float().cpu().numpy() if torch.is_tensor(x_16k) else np.asarray(x_16k, dtype=np.float32)
+        x_np = x_np.reshape(-1)
+        n_f = min(out.size, x_np.size // 160)
+        if n_f < 4:
+            return out
+        frm = np.sqrt(np.mean(x_np[: n_f * 160].reshape(n_f, 160) ** 2, axis=1) + 1e-12)
+        p90 = float(np.percentile(frm, 90))
+        ema = getattr(self, "_active_rms_ema", None)
+        if ema is None or p90 > ema:
+            ema = p90 if ema is None else (0.70 * ema + 0.30 * p90)
+        else:
+            ema = max(p90, 0.98 * ema)
+        self._active_rms_ema = float(ema)
+        thr = max(1e-4, 0.08 * ema)
+        quiet = frm < thr
+        if np.any(quiet & (out[:n_f] > 0.0)):
+            out = out.copy()
+            out[:n_f][quiet] = 0.0
         return out
 
     def _finalize_f0(self, f0, f0_up_key):
@@ -687,6 +718,8 @@ class FastRVC(rvc_for_realtime.RVC):
         gated = 0
         if getattr(self, "f0_conf_gate", True):
             f0, gated = self._gate_rmvpe_f0_by_conf(f0, max_prob)
+        if getattr(self, "preserve_unvoiced", True):
+            f0 = self._release_quiet_tail_f0(f0, x)
         self.last_f0_gated_frames = gated
         return self._finalize_f0(f0, f0_up_key)
 
@@ -706,6 +739,8 @@ class FastRVC(rvc_for_realtime.RVC):
         f0 = self.model_fcpe.infer(
             x.unsqueeze(0).float(), sr=16000, decoder_mode="local_argmax", threshold=0.006,
         ).squeeze().detach().cpu().numpy()
+        if getattr(self, "preserve_unvoiced", True):
+            f0 = self._release_quiet_tail_f0(f0, x)
         return self._finalize_f0(f0, f0_up_key)
 
     def _apply_index_retrieval(self, feats, skip_head):

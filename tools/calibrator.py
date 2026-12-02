@@ -604,6 +604,8 @@ class FastBatchConverter:
             f0_full = np.asarray(self.rmvpe.decode(h_np, thred=0.03), dtype=np.float32).reshape(-1)
             if hasattr(rvc, "_gate_rmvpe_f0_by_conf"):
                 f0_full, _ = rvc._gate_rmvpe_f0_by_conf(f0_full, np.max(h_np, axis=1))
+            if hasattr(rvc, "_release_quiet_tail_f0"):
+                f0_full = rvc._release_quiet_tail_f0(f0_full, padded)
             if hasattr(rvc, "_bridge_short_unvoiced"):
                 f0_full = rvc._bridge_short_unvoiced(f0_full, max_gap=3)
             if hasattr(rvc, "_clean_f0_spikes"):
@@ -630,18 +632,12 @@ class FastBatchConverter:
     def _compute_index_neighbors(self, feats, bundle):
         q = feats[0]
         k = min(8, int(bundle.ntotal))
-        if bundle.backend == "gpu_torch" and bundle.gpu_db is not None:
+        if bundle.backend in ("gpu_fp16", "gpu_torch") and bundle.gpu_db is not None:
             with torch.no_grad():
-                if bundle.use_fp16_dist:
-                    qh = q.half()
-                    q_n2 = (qh.float() * qh.float()).sum(dim=1, keepdim=True)
-                    dot = torch.mm(qh, bundle.gpu_db.t()).float()
-                    dists = (q_n2 + bundle.gpu_half_n2 - 2.0 * dot).clamp_(min=1e-6)
-                else:
-                    qf = q.float()
-                    q_n2 = (qf * qf).sum(dim=1, keepdim=True)
-                    dot = torch.mm(qf, bundle.gpu_db.t())
-                    dists = (q_n2 + bundle.gpu_n2_f32 - 2.0 * dot).clamp_(min=1e-6)
+                qf = q.float()
+                q_n2 = (qf * qf).sum(dim=1, keepdim=True)
+                dot = torch.mm(q.half(), bundle.gpu_db.t()).float()
+                dists = (q_n2 + bundle.gpu_n2_f32 - 2.0 * dot).clamp_(min=1e-6)
                 vals, idxs = torch.topk(dists, k=k, dim=1, largest=False)
                 w = 1.0 / (vals * vals + 1e-12)
                 w = w / w.sum(dim=1, keepdim=True)
@@ -909,8 +905,8 @@ def run_calibration(
         prof_best = extract_timbre_profile(wav_best_raw, tgt_sr)
         best_eq, best_deess = _recommend_eq_deess(prof_best, ref_prof)
         dyn_ratio = prof_best["rms_std_db"] / max(ref_prof["rms_std_db"], 1.5)
-        base_rms = 0.48 if abs(best_pitch) >= 5 else 0.34
-        best_rms = float(max(0.25, min(0.68, base_rms + (1.0 - dyn_ratio) * 0.15)))
+        base_rms = 0.22 if abs(best_pitch) >= 5 else 0.26
+        best_rms = float(max(0.14, min(0.38, base_rms + (1.0 - dyn_ratio) * 0.10)))
     else:
         # 无参考模式：结合声线目标音域 + 谐波稳定度与 F0 跟踪误差定位自然甜区
         _prog(40, "无参考自探测：扫描模型最佳谐波音域…")
@@ -964,7 +960,7 @@ def run_calibration(
         prof_best = extract_timbre_profile(wav_best_raw, tgt_sr)
         best_eq, best_deess = _recommend_eq_deess(prof_best, None)
         best_formant = 0.0
-        best_rms = 0.48 if abs(best_pitch) >= 5 else 0.32
+        best_rms = 0.20 if abs(best_pitch) >= 5 else 0.25
 
     # 生成 3 组带后处理成品音频的试听方案
     _prog(92, "渲染 3 组试听对比方案…")
