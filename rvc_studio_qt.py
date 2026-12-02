@@ -1011,12 +1011,13 @@ class ThemeTransitionOverlay(QWidget):
 
 
 def make_app_icon():
-    """优先加载同目录自定义 rvc_studio.ico，否则回退绘制暖墨圆角声波图标。"""
+    """优先加载用户自定义 rvc_studio_icon.png，其次加载内置 rvc_studio.ico，否则绘制暖墨圆角声波图标。"""
     here = os.path.dirname(os.path.abspath(__file__))
     for candidate in (
+        os.path.join(here, "rvc_studio_icon.png"),
+        os.path.join(RVC_DIR, "rvc_studio_icon.png"),
         os.path.join(here, "rvc_studio.ico"),
         os.path.join(RVC_DIR, "rvc_studio.ico"),
-        os.path.join(here, "rvc_studio_icon.png"),
     ):
         if os.path.isfile(candidate):
             ico = QIcon(candidate)
@@ -2102,10 +2103,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.0.18")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.0.19")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.0.18"
+    APP_VERSION = "v3.0.19"
 
 
 class UpdateCheckWorker(QThread):

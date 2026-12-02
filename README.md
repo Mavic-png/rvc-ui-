@@ -1,8 +1,13 @@
-# RVC Studio v3.0.18
+# RVC Studio v3.0.19
 
 实时变声的桌面客户端，基于 [RVC](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) 的推理引擎，界面用 PySide6 彻底重构。
 
 > 本仓库**只包含界面与实时推理引擎**，不附带 RVC 本体、预训练模型或任何声音模型。**直接合并覆盖进原版 RVC 根目录安全无冲突**：仓库不含 `configs/`、`infer/`、`assets/weights/`，且 `tools/` 内全部为 RVC Studio 专属模块（不覆盖原版 `uvr5/` / `pymss` 等文件）。
+
+## v3.0.19 更新（内置默认「可爱极其猫」多分辨率应用图标）
+
+- **内置默认应用图标 `rvc_studio.ico`**（含 16–256 px 7 档高清分辨率），标题栏、任务栏与系统托盘开箱即显示同款可爱极其猫图标
+- **保留用户自定义图标优先权**：在 RVC 根目录放入任意 `rvc_studio_icon.png` 仍优先覆盖默认图标，且自动更新绝不覆盖用户自定义 `rvc_studio_icon.png`
 
 ## v3.0.18 更新（根治双显卡切卡 CUDA Graph RNG 报错 + 兼容 RTX 50 系 / PyTorch 2.6+ 模型加载）
 

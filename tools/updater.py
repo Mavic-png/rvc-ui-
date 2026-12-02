@@ -21,7 +21,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 
-APP_VERSION = "v3.0.18"
+APP_VERSION = "v3.0.19"
 GITHUB_OWNER = "Mavic-png"
 GITHUB_REPO = "rvc-ui-"
 RELEASES_API = "https://api.github.com/repos/%s/%s/releases?per_page=30" % (GITHUB_OWNER, GITHUB_REPO)
@@ -32,6 +32,7 @@ RELEASES_WEB_URL = "https://github.com/%s/%s/releases" % (GITHUB_OWNER, GITHUB_R
 MANAGED_FILES = frozenset({
     "rvc_studio_qt.py",
     "rvc_engine.py",
+    "rvc_studio.ico",
     "run.bat",
     "go-rvc-studio-qt-safe.bat",
     "tools/fast_rtrvc.py",
