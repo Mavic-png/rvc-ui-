@@ -173,15 +173,14 @@ def record_mic_clip(duration_sec=5.0, hostapi_name="", device_name="", on_level=
                 ch_list.append(c)
         for nch in ch_list:
             chunks = []
+            latest_rms = [0.0]
             t0 = time.perf_counter()
 
             def _cb(indata, frames, _ti, _status):
                 arr = np.asarray(indata, dtype=np.float32)
                 mono = arr[:, 0] if arr.shape[1] == 1 else np.mean(arr[:, : min(2, arr.shape[1])], axis=1)
                 chunks.append(mono.copy())
-                if on_level is not None:
-                    rms = float(np.sqrt(np.mean(mono * mono) + 1e-12))
-                    on_level(rms, time.perf_counter() - t0)
+                latest_rms[0] = float(np.sqrt(np.mean(mono * mono) + 1e-12))
 
             try:
                 with sd.InputStream(
@@ -191,6 +190,8 @@ def record_mic_clip(duration_sec=5.0, hostapi_name="", device_name="", on_level=
                     while (time.perf_counter() - t0) < float(duration_sec):
                         if stop_event is not None and stop_event.is_set():
                             break
+                        if on_level is not None:
+                            on_level(latest_rms[0], time.perf_counter() - t0)
                         time.sleep(0.03)
                 if chunks:
                     return np.concatenate(chunks).astype(np.float32, copy=False), int(dev_sr)

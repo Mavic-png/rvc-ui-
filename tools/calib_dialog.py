@@ -32,8 +32,8 @@ class CalibRecordWorker(QThread):
     finished_ok = Signal(object, int)
     failed = Signal(str)
 
-    def __init__(self, duration_sec, hostapi, device_name):
-        super().__init__()
+    def __init__(self, duration_sec, hostapi, device_name, parent=None):
+        super().__init__(parent)
         self.duration_sec = float(duration_sec)
         self.hostapi = hostapi
         self.device_name = device_name
@@ -62,8 +62,8 @@ class CalibRunWorker(QThread):
     failed = Signal(str)
 
     def __init__(self, engine, pth_path, index_path, user_wav, user_sr,
-                 ref_path, target_hint, rvc_dir):
-        super().__init__()
+                 ref_path, target_hint, rvc_dir, parent=None):
+        super().__init__(parent)
         self.engine = engine
         self.pth_path = pth_path
         self.index_path = index_path
@@ -92,7 +92,11 @@ class CalibRunWorker(QThread):
         cfg = getattr(eng, "config", None) if eng is not None else None
         if cfg is None:
             cfg = Config()
-        rvc = FastRVC(0, 0.0, self.pth_path, self.index_path or "", 0.0, cfg, last_rvc=cur_rvc)
+        has_idx = bool(self.index_path and os.path.isfile(self.index_path))
+        rvc = FastRVC(
+            0, 0.0, self.pth_path, self.index_path if has_idx else "",
+            0.25 if has_idx else 0.0, cfg, last_rvc=cur_rvc,
+        )
         return rvc, True
 
     def run(self):
@@ -175,6 +179,9 @@ class CalibrationDialog(QDialog):
         self._drag_pos = None
         self._rec_worker = None
         self._run_worker = None
+        self._rec_busy = False
+        self._run_busy = False
+        self._live_workers = []
         self._user_wav = None
         self._user_sr = 48000
         self._ref_path = ""
@@ -486,9 +493,28 @@ class CalibrationDialog(QDialog):
                 return k
         return "female"
 
+    def _reap_worker(self, w):
+        """仅在 Qt 确认 QThread::run() 彻底退出（finished 信号）后才回收对象，杜绝 0xC0000409 闪退。"""
+        if w is None:
+            return
+        try:
+            w.wait(500)
+        except Exception:
+            pass
+        if self._rec_worker is w:
+            self._rec_worker = None
+        if self._run_worker is w:
+            self._run_worker = None
+        if w in self._live_workers:
+            self._live_workers.remove(w)
+        try:
+            w.deleteLater()
+        except Exception:
+            pass
+
     def _sync_controls(self):
-        rec_busy = self._rec_worker is not None and self._rec_worker.isRunning()
-        run_busy = self._run_worker is not None and self._run_worker.isRunning()
+        rec_busy = bool(self._rec_busy)
+        run_busy = bool(self._run_busy)
         has_user = self._user_wav is not None and np.asarray(self._user_wav).size > 0
         self.btn_rec.setEnabled(not run_busy)
         self.btn_imp_user.setEnabled((not rec_busy) and (not run_busy))
@@ -499,17 +525,20 @@ class CalibrationDialog(QDialog):
         self.btn_apply.setEnabled(self._result is not None and (not run_busy))
 
     def _toggle_record(self):
-        if self._rec_worker is not None and self._rec_worker.isRunning():
+        if self._rec_busy and self._rec_worker is not None:
             self._rec_worker.request_stop()
             return
         self._stop_playback()
         host = self.studio.host_combo.currentText() if hasattr(self.studio, "host_combo") else ""
         inp = self.studio.in_combo.currentText() if hasattr(self.studio, "in_combo") else ""
-        w = CalibRecordWorker(5.5, host, inp)
+        w = CalibRecordWorker(5.5, host, inp, parent=self)
         w.level.connect(self._on_rec_level)
         w.finished_ok.connect(self._on_rec_done)
         w.failed.connect(self._on_rec_failed)
+        w.finished.connect(lambda w=w: self._reap_worker(w))
+        self._live_workers.append(w)
         self._rec_worker = w
+        self._rec_busy = True
         self.btn_rec.setText("■  点击结束录音")
         self.btn_rec.setObjectName("primaryRunning")
         self.btn_rec.style().unpolish(self.btn_rec)
@@ -533,7 +562,7 @@ class CalibrationDialog(QDialog):
             self.wave_pill.clear()
 
     def _on_rec_done(self, wav, sr):
-        self._rec_worker = None
+        self._rec_busy = False
         self._reset_rec_btn()
         self._user_wav = wav
         self._user_sr = int(sr)
@@ -550,7 +579,7 @@ class CalibrationDialog(QDialog):
         self._sync_controls()
 
     def _on_rec_failed(self, err):
-        self._rec_worker = None
+        self._rec_busy = False
         self._reset_rec_btn()
         self.lbl_rec_stat.setText("录音失败：%s" % err)
         self._sync_controls()
@@ -597,7 +626,7 @@ class CalibrationDialog(QDialog):
 
 
     def _start_calibration(self):
-        if self._user_wav is None or self._run_worker is not None:
+        if self._user_wav is None or self._run_busy:
             return
         self._stop_playback()
         self.prog_bar.setValue(3)
@@ -612,11 +641,15 @@ class CalibrationDialog(QDialog):
             self._ref_path,
             self._current_target_hint(),
             rvc_dir,
+            parent=self,
         )
         w.progress.connect(self._on_calib_progress)
         w.finished_ok.connect(self._on_calib_done)
         w.failed.connect(self._on_calib_failed)
+        w.finished.connect(lambda w=w: self._reap_worker(w))
+        self._live_workers.append(w)
         self._run_worker = w
+        self._run_busy = True
         self._sync_controls()
         w.start()
 
@@ -625,13 +658,13 @@ class CalibrationDialog(QDialog):
         self.lbl_prog.setText(msg)
 
     def _on_calib_failed(self, err):
-        self._run_worker = None
+        self._run_busy = False
         self.prog_bar.setValue(0)
         self.lbl_prog.setText("校准失败：%s" % err)
         self._sync_controls()
 
     def _on_calib_done(self, res):
-        self._run_worker = None
+        self._run_busy = False
         self._result = res
         self._render_results(res)
         self._sync_controls()
@@ -811,11 +844,19 @@ class CalibrationDialog(QDialog):
 
     def _cleanup_workers(self):
         self._stop_playback()
-        if self._rec_worker is not None and self._rec_worker.isRunning():
-            self._rec_worker.request_stop()
-            self._rec_worker.wait(1200)
-        if self._run_worker is not None and self._run_worker.isRunning():
-            self._run_worker.wait(2500)
+        for w in list(self._live_workers):
+            try:
+                if hasattr(w, "request_stop"):
+                    w.request_stop()
+                if w.isRunning():
+                    w.wait(10000)
+            except Exception:
+                pass
+        self._live_workers.clear()
+        self._rec_worker = None
+        self._run_worker = None
+        self._rec_busy = False
+        self._run_busy = False
 
     def reject(self):
         self._cleanup_workers()
