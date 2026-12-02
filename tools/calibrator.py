@@ -969,3 +969,126 @@ def run_calibration(
         "sr": tgt_sr,
         "summary_lines": summary,
     }
+
+
+def _apply_offline_gtcrn(wav_16k, rvc_dir=""):
+    """可选离线 GTCRN 16kHz AI 降噪（复用实时引擎同款 ONNX 模型，缺失时静默跳过）。"""
+    try:
+        from tools.gtcrn_denoiser import GTCRNDenoiser
+        onnx_p = os.path.join(rvc_dir or os.getcwd(), "tools", "denoise", "gtcrn_simple.onnx")
+        if not os.path.isfile(onnx_p):
+            return wav_16k
+        dn = GTCRNDenoiser(onnx_p)
+        arr = np.asarray(wav_16k, dtype=np.float32).reshape(-1)
+        out = np.empty_like(arr)
+        step = 1600
+        for pos in range(0, arr.size, step):
+            seg = arr[pos : pos + step]
+            if seg.size < step:
+                pad = np.pad(seg, (0, step - seg.size))
+                out[pos:] = dn.process(pad)[: seg.size]
+            else:
+                out[pos : pos + step] = dn.process(seg)
+        return out
+    except Exception:
+        return wav_16k
+
+
+def convert_audio_offline(
+    rvc,
+    in_wav,
+    in_sr,
+    params,
+    rvc_dir="",
+    chunk_sec=10.0,
+    overlap_sec=0.8,
+    progress_cb=None,
+    cancel_event=None,
+):
+    """高音质离线变声：全链路 FP32 + 长音频分块余弦交叉淡化（防显存溢出与接缝杂音）。"""
+    def _prog(pct, msg):
+        if progress_cb is not None:
+            progress_cb(int(pct), str(msg))
+
+    arr = np.asarray(in_wav, dtype=np.float32).reshape(-1)
+    if arr.size < 160:
+        raise RuntimeError("输入音频为空或过短")
+    in_gain = float(params.get("input_gain", 100)) / 100.0
+    if abs(in_gain - 1.0) > 1e-3:
+        arr = np.clip(arr * in_gain, -0.99, 0.99)
+
+    _prog(5, "准备音频与重采样…")
+    wav_16k = _resample_np(arr, int(in_sr), TARGET_SR)
+    if bool(params.get("input_nr", False)):
+        _prog(10, "执行输入 AI 降噪（GTCRN）…")
+        wav_16k = _apply_offline_gtcrn(wav_16k, rvc_dir=rvc_dir)
+
+    tgt_sr = int(rvc.tgt_sr)
+    pitch = float(params.get("pitch", 0))
+    formant = float(params.get("formant", 0)) / 100.0
+    index_rate = float(params.get("index_rate", 0)) / 100.0
+    protect = float(params.get("protect", 33)) / 100.0
+    rms_mix = float(params.get("rms_mix_rate", 30)) / 100.0
+    deess = float(params.get("deess", 25)) / 100.0
+    eq_db = float(params.get("eq_high", 0))
+    out_gain = float(params.get("output_gain", 100)) / 100.0
+
+    dur_sec = wav_16k.size / float(TARGET_SR)
+    if dur_sec <= (chunk_sec + 2.0):
+        _prog(25, "全链路 FP32 高音质合成中（%.1f 秒）…" % dur_sec)
+        conv = FastBatchConverter(rvc, wav_16k, pad_sec=0.30)
+        raw_out = conv.synthesize(
+            pitch, formant, index_rate, protect=protect,
+            rms_mix_rate=None, deess=0.0, eq_high_db=0.0,
+        )
+        del conv
+    else:
+        c_len = int(round(chunk_sec * TARGET_SR))
+        ov_len = int(round(overlap_sec * TARGET_SR))
+        step_len = max(TARGET_SR, c_len - ov_len)
+        starts = list(range(0, max(1, wav_16k.size - ov_len), step_len))
+        if not starts:
+            starts = [0]
+        total_out = int(round(wav_16k.size * tgt_sr / float(TARGET_SR)))
+        ov_tgt = int(round(ov_len * tgt_sr / float(TARGET_SR)))
+        acc = np.zeros(total_out + tgt_sr, dtype=np.float32)
+        wsum = np.zeros(total_out + tgt_sr, dtype=np.float32)
+        fade_in = (0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, max(2, ov_tgt), dtype=np.float32))))
+        fade_out = 1.0 - fade_in
+
+        for idx_i, st in enumerate(starts):
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("已取消离线转换")
+            ed = min(wav_16k.size, st + c_len)
+            seg = wav_16k[st:ed]
+            pct = 15 + int(72 * idx_i / max(1, len(starts)))
+            _prog(pct, "分块高音质合成 %d / %d（%.1fs–%.1fs）…" % (idx_i + 1, len(starts), st / 16000.0, ed / 16000.0))
+            conv = FastBatchConverter(rvc, seg, pad_sec=0.25)
+            out_seg = conv.synthesize(
+                pitch, formant, index_rate, protect=protect,
+                rms_mix_rate=None, deess=0.0, eq_high_db=0.0,
+            )
+            del conv
+            n = out_seg.size
+            win_w = np.ones(n, dtype=np.float32)
+            if idx_i > 0 and ov_tgt > 1:
+                k = min(ov_tgt, n)
+                win_w[:k] *= fade_in[:k]
+            if idx_i < len(starts) - 1 and ov_tgt > 1:
+                k = min(ov_tgt, n)
+                win_w[-k:] *= fade_out[:k]
+            dst_s = int(round(st * tgt_sr / float(TARGET_SR)))
+            dst_e = min(acc.size, dst_s + n)
+            m = dst_e - dst_s
+            if m > 0:
+                acc[dst_s:dst_e] += out_seg[:m] * win_w[:m]
+                wsum[dst_s:dst_e] += win_w[:m]
+        raw_out = acc[:total_out] / np.maximum(wsum[:total_out], 1e-6)
+
+    _prog(90, "施加响度融合、齿音抑制与高频 EQ…")
+    in_tgt = _resample_np(wav_16k, TARGET_SR, tgt_sr)
+    final_wav = apply_post_dsp(raw_out, tgt_sr, in_tgt, rms_mix_rate=rms_mix, deess=deess, eq_high_db=eq_db)
+    if abs(out_gain - 1.0) > 1e-3:
+        final_wav = np.clip(final_wav * out_gain, -0.98, 0.98).astype(np.float32, copy=False)
+    _prog(100, "离线变声完成（%.1f 秒 · %d Hz）" % (final_wav.size / float(tgt_sr), tgt_sr))
+    return final_wav, tgt_sr

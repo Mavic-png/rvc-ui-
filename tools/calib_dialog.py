@@ -173,7 +173,7 @@ class CalibrationDialog(QDialog):
 
     _play_done = Signal(str, str)
 
-    def __init__(self, studio, pth_path, index_path, model_display, category="", dark=False):
+    def __init__(self, studio, pth_path, index_path, model_display, category="", dark=False, cached_user=None):
         super().__init__(studio)
         self._play_done.connect(self._on_play_finished)
         self.studio = studio
@@ -189,6 +189,7 @@ class CalibrationDialog(QDialog):
         self._live_workers = []
         self._user_wav = None
         self._user_sr = 48000
+        self._user_label = ""
         self._ref_path = ""
         self._result = None
         self._selected_id = "rec"
@@ -261,8 +262,23 @@ class CalibrationDialog(QDialog):
         self._build_action_bar()
         self._build_step3_results()
         self._build_footer(slay)
+        if cached_user and cached_user[0] is not None and np.asarray(cached_user[0]).size > 0:
+            self._user_wav = cached_user[0]
+            self._user_sr = int(cached_user[1])
+            self._user_label = str(cached_user[2] or "")
+            dur = self._user_wav.size / float(max(1, self._user_sr))
+            self.lbl_rec_stat.setText(
+                self._user_label or ("✓ 已自动载入上次干声（%.1f 秒），可直接校准或点左键重录" % dur)
+            )
+            self.btn_rec.setText("●  重新录制 6 秒")
+            self.lbl_prog.setText("已沿用上次录制的干声，一键点击「开始声线校准」即可对比当前模型")
         self._sync_controls()
         self.resize(self.width(), 490)
+
+    def user_audio_cache(self):
+        if self._user_wav is None or np.asarray(self._user_wav).size == 0:
+            return None
+        return (self._user_wav, int(self._user_sr), self._user_label or self.lbl_rec_stat.text())
 
     def _next_prompt(self):
         self._prompt_idx = (self._prompt_idx + 1) % len(CALIB_PROMPTS)
@@ -602,6 +618,10 @@ class CalibrationDialog(QDialog):
         dur = wav.size / float(max(1, sr))
         mic = cal.analyze_mic_levels(wav, sr)
         if mic["has_speech"]:
+            self._user_label = (
+                "✓ 已保留干声（%.1f 秒 · 底噪 %.1f dB / 说话 %.1f dB，切模型可直接复用）"
+                % (dur, mic["noise_floor_db"], mic["speech_rms_db"])
+            )
             self.lbl_rec_stat.setText(
                 "✓ 已录制 %.1f 秒干声 · 底噪 %.1f dB / 说话 %.1f dB"
                 % (dur, mic["noise_floor_db"], mic["speech_rms_db"])
@@ -628,6 +648,7 @@ class CalibrationDialog(QDialog):
             self._user_sr = sr
             dur = wav.size / float(sr)
             mic = cal.analyze_mic_levels(wav, sr)
+            self._user_label = "✓ 已沿用导入干声 %s（%.1f 秒）" % (os.path.basename(p), dur)
             self.lbl_rec_stat.setText(
                 "✓ 已导入 %s（%.1f 秒 · 底噪 %.1f dB）"
                 % (os.path.basename(p), dur, mic["noise_floor_db"])

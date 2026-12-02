@@ -275,6 +275,7 @@ QLabel#miniPitch {{ color: {t["INK"]}; font-family: Consolas; font-size: 11px; f
 QLabel#miniTiny {{ color: {t["HELPER"]}; font-size: 10px; border: none; }}
 QLabel#sideStat {{ color: {t["HELPER"]}; font-family: Consolas; font-size: 11px; padding-left: 2px; }}
 QLabel#amberHint {{ color: {t["AMBER"]}; font-size: 11px; font-weight: 600; }}
+QLabel#greenHint {{ color: {t["GREEN"]}; font-size: 11px; font-weight: 600; }}
 QLabel#cardTitle {{ color: {t["INK"]}; font-size: 12px; font-weight: 600; }}
 QLabel#sectionHint {{ color: {t["HELPER"]}; font-size: 11px; }}
 QLabel#pageTitle {{ color: {t["HELPER"]}; font-size: 11px; font-weight: 600; }}
@@ -2391,10 +2392,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.0.24")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.0.25")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.0.24"
+    APP_VERSION = "v3.0.25"
 
 
 class UpdateCheckWorker(QThread):
@@ -2512,6 +2513,7 @@ class Studio(QMainWindow):
         self._model_categories = {}
         self._model_category_filter = ""
         self._dir_pth_counts = {}
+        self._calib_cached_audio = None
         self._all_models = []
         self._active_route = None
         self.theme = "light"
@@ -3168,11 +3170,9 @@ class Studio(QMainWindow):
             self.model_list.addItem(sep)
 
         def add_model(fn, star=False):
-            disp = self._model_display_name(fn)
-            it = QListWidgetItem(("★  " if star else "") + disp)
+            txt, tip = self._format_model_item(fn, star=star)
+            it = QListWidgetItem(txt)
             it.setData(Qt.UserRole, fn)
-            cat = self._model_categories.get(fn) or ""
-            tip = (("分类：%s\n" % cat) if cat else "") + "%s\n右键：置顶常用 / 改昵称 / 打开文件夹" % fn
             it.setToolTip(tip)
             self.model_list.addItem(it)
 
@@ -3201,6 +3201,44 @@ class Studio(QMainWindow):
         self.model_list.blockSignals(False)
         self._sync_model_list_selection(cur)
         self._update_pin_button(cur)
+
+    def _format_model_item(self, fn, star=False):
+        disp = self._model_display_name(fn)
+        preset = self.model_presets.get(fn) if isinstance(self.model_presets, dict) else None
+        has_p = isinstance(preset, dict) and bool(preset)
+        badge = ""
+        p_tip = ""
+        if has_p:
+            if "pitch" in preset:
+                badge = " · %+d" % int(preset["pitch"])
+            else:
+                badge = " · 已调"
+            parts = []
+            if "pitch" in preset:
+                parts.append("音调 %+d st" % int(preset["pitch"]))
+            if "formant" in preset:
+                parts.append("粗细 %+.2f" % (int(preset["formant"]) / 100.0))
+            if "index_rate" in preset and int(preset["index_rate"]) > 0:
+                parts.append("索引 %d%%" % int(preset["index_rate"]))
+            p_tip = "已保存预设：%s\n" % (" · ".join(parts) if parts else "%d 项" % len(preset))
+        prefix = "★ " if star else ("● " if has_p else "")
+        txt = "%s%s%s" % (prefix, disp, badge)
+        cat = self._model_categories.get(fn) or ""
+        tip = (("分类：%s\n" % cat) if cat else "") + p_tip + "%s\n右键：置顶常用 / 改昵称 / 打开文件夹" % fn
+        return txt, tip
+
+    def _refresh_model_item_badge(self, fn):
+        if not fn or not hasattr(self, "model_list"):
+            return
+        star = fn in self.pinned_models
+        txt, tip = self._format_model_item(fn, star=star)
+        for i in range(self.model_list.count()):
+            it = self.model_list.item(i)
+            if it is not None and it.data(Qt.UserRole) == fn:
+                if it.text() != txt:
+                    it.setText(txt)
+                it.setToolTip(tip)
+                break
 
     def _update_pin_button(self, fname):
         if not hasattr(self, "btn_pin_cur"):
@@ -3674,6 +3712,25 @@ class Studio(QMainWindow):
         self.lbl_dev_restart.setVisible(False)
         row.addWidget(self.lbl_dev_restart)
         card_lay.addLayout(row)
+
+        sr_box = QFrame()
+        sr_box.setObjectName("subTile")
+        srl = QHBoxLayout(sr_box)
+        srl.setContentsMargins(11, 7, 10, 7)
+        srl.setSpacing(8)
+        self.lbl_sr_health = QLabel("采样率体检：等待检测…")
+        self.lbl_sr_health.setObjectName("hint")
+        self.lbl_sr_health.setWordWrap(True)
+        btn_mmsys = QPushButton("系统声音面板")
+        btn_mmsys.setObjectName("ghost")
+        btn_mmsys.setStyleSheet("padding: 3px 9px; font-size: 11px;")
+        btn_mmsys.setCursor(Qt.PointingHandCursor)
+        btn_mmsys.setToolTip("打开 Windows 声音控制面板（mmsys.cpl），统一麦克风与虚拟声卡采样率为 48000 Hz 可消除电流声")
+        btn_mmsys.clicked.connect(self._open_win_sound_panel)
+        srl.addWidget(self.lbl_sr_health, 1)
+        srl.addWidget(btn_mmsys)
+        card_lay.addWidget(sr_box)
+
         for cb in (self.host_combo, self.in_combo, self.out_combo):
             cb.currentIndexChanged.connect(self._on_device_setting_changed)
         self.chk_wasapi.toggled.connect(self._on_device_setting_changed)
@@ -3899,6 +3956,53 @@ class Studio(QMainWindow):
         except Exception:
             sr = int(api.get("default_samplerate", 0) or 0)
         self.lbl_sr.setText("采样率: %s Hz" % (sr or "—"))
+        self._update_sr_health()
+
+    def _open_win_sound_panel(self):
+        try:
+            subprocess.Popen(["rundll32.exe", "shell32.dll,Control_RunDLL", "mmsys.cpl,,0"])
+        except OSError as exc:
+            self.append_log("无法打开系统声音面板：%s" % exc)
+
+    def _update_sr_health(self):
+        if not hasattr(self, "lbl_sr_health"):
+            return
+        try:
+            import sounddevice as sd
+            apis = sd.query_hostapis()
+            devs = sd.query_devices()
+            host = self.host_combo.currentText()
+            api = next((a for a in apis if a["name"] == host), None)
+            in_name = self.in_combo.currentText()
+            out_name = self.out_combo.currentText()
+            in_sr = out_sr = 0
+            if api is not None:
+                for di in api.get("devices", []):
+                    d = devs[di]
+                    if d["name"] == in_name and d.get("max_input_channels", 0) > 0 and not in_sr:
+                        in_sr = int(d.get("default_samplerate", 0) or 0)
+                    if d["name"] == out_name and d.get("max_output_channels", 0) > 0 and not out_sr:
+                        out_sr = int(d.get("default_samplerate", 0) or 0)
+            if in_sr > 0 and out_sr > 0:
+                self.lbl_sr.setText("采样率: %d / %d Hz" % (in_sr, out_sr))
+                if in_sr != out_sr:
+                    self.lbl_sr_health.setObjectName("amberHint")
+                    self.lbl_sr_health.setText(
+                        "⚠ 采样率不一致：输入 %d Hz ≠ 输出 %d Hz，直连虚拟声卡易出电流声；建议右侧打开系统声音面板统一设为 48000 Hz"
+                        % (in_sr, out_sr)
+                    )
+                else:
+                    self.lbl_sr_health.setObjectName("greenHint")
+                    self.lbl_sr_health.setText(
+                        "✓ 采样率一致：输入与输出均为 %d Hz（无重采样电流声风险）" % in_sr
+                    )
+            else:
+                self.lbl_sr_health.setObjectName("hint")
+                self.lbl_sr_health.setText("采样率体检：请先选择有效的输入与输出设备")
+            self.lbl_sr_health.style().unpolish(self.lbl_sr_health)
+            self.lbl_sr_health.style().polish(self.lbl_sr_health)
+        except Exception:
+            pass
 
     def _metric_tile(self, title, val="—"):
         box = QFrame()
@@ -3927,8 +4031,8 @@ class Studio(QMainWindow):
         self._lat_presets = []
         buf_btns = []
         for label, vals, tip in (
-            ("极速", (10, 4, 100, 0), "0.10s 采样 / 1.00s 上下文 / 0 ms 前瞻（最低延迟开黑）"),
-            ("均衡", (16, 4, 160, 3), "0.16s 采样 / 1.60s 上下文 / 30 ms 前瞻（日常音质推荐）"),
+            ("极速", (10, 4, 200, 0), "0.10s 采样 / 2.00s 上下文 / 0 ms 前瞻（最低延迟不降音质，额外推理不增加音频延迟）"),
+            ("均衡", (16, 4, 200, 3), "0.16s 采样 / 2.00s 上下文 / 30 ms 前瞻（日常音质推荐）"),
             ("高音质", (25, 5, 250, 6), "0.25s 采样 / 2.50s 上下文 / 60 ms 前瞻（唱歌/直播直逼离线音质）"),
         ):
             pb = QPushButton(label)
@@ -4155,8 +4259,13 @@ class Studio(QMainWindow):
         self.btn_calibrate = QPushButton("✦ 校准")
         self.btn_calibrate.setObjectName("calibBtn")
         self.btn_calibrate.setCursor(Qt.PointingHandCursor)
-        self.btn_calibrate.setToolTip("一键声线智能校准：录 5 秒干声（可选拖入模型原声），秒算最佳音调、粗细、齿音、EQ 与底噪，提供 3 组方案试听")
+        self.btn_calibrate.setToolTip("一键声线智能校准：录 6 秒干声（切模型自动复用），可选拖入模型原声，秒算推荐参数并 3 档试听")
         self.btn_calibrate.clicked.connect(self._open_calibration)
+        self.btn_offline = QPushButton("离线")
+        self.btn_offline.setObjectName("auditionBtn")
+        self.btn_offline.setCursor(Qt.PointingHandCursor)
+        self.btn_offline.setToolTip("离线高音质变声：拖入音频/清唱文件，使用当前模型与参数一键渲染 WAV 并试听")
+        self.btn_offline.clicked.connect(self._open_offline_convert)
         self.chk_scope = QCheckBox("详细波形")
         self.chk_scope.setStyleSheet("font-size: 11px;")
         self.chk_scope.toggled.connect(self._on_scope_toggled)
@@ -4166,6 +4275,7 @@ class Studio(QMainWindow):
         h_idx.addWidget(self.btn_mute)
         h_idx.addWidget(self.btn_audition)
         h_idx.addWidget(self.btn_calibrate)
+        h_idx.addWidget(self.btn_offline)
         h_idx.addSpacing(4)
         h_idx.addWidget(self.chk_scope)
         hl.addLayout(h_idx)
@@ -4301,6 +4411,7 @@ class Studio(QMainWindow):
             return
         self._capture_preset(name)
         self._update_preset_label(True, model_name=name)
+        self._refresh_model_item_badge(name)
 
     def _update_preset_label(self, saved, auto_pitch=None, model_name=None):
         if not hasattr(self, "lbl_preset"):
@@ -4356,6 +4467,7 @@ class Studio(QMainWindow):
                 pass
 
     def _on_device_setting_changed(self, *_args):
+        self._update_sr_health()
         if self.running and hasattr(self, "lbl_dev_restart"):
             self.lbl_dev_restart.setVisible(True)
 
@@ -4664,9 +4776,13 @@ class Studio(QMainWindow):
         disp = self._model_display_name(cur_name)
         cat = self._model_categories.get(cur_name, "")
         dlg = CalibrationDialog(
-            self, pth, self._abs_index(), disp, category=cat, dark=(self.theme == "dark"),
+            self, pth, self._abs_index(), disp, category=cat,
+            dark=(self.theme == "dark"), cached_user=self._calib_cached_audio,
         )
         accepted = dlg.exec() == QDialog.Accepted
+        cache_out = dlg.user_audio_cache()
+        if cache_out is not None:
+            self._calib_cached_audio = cache_out
         if accepted:
             pr, apply_mic = dlg.chosen_preset()
             if pr is not None:
@@ -4692,6 +4808,31 @@ class Studio(QMainWindow):
                         (" · 门限 %d dB · 增益 %d%%" % (prm["threhold"], prm["input_gain"])) if apply_mic else "",
                     )
                 )
+        if was_running:
+            self.start_engine()
+
+    def _open_offline_convert(self):
+        pth = self._abs_pth()
+        if not pth or not os.path.isfile(pth):
+            self.append_log("请先在左侧选择一个有效的 .pth 模型后再进行离线变声")
+            return
+        try:
+            from tools.offline_dialog import OfflineDialog
+        except Exception as exc:  # noqa: BLE001
+            self.append_log("离线变声模块未就绪（请再次点击更新或重新下载完整版）：%s" % exc)
+            return
+        was_running = bool(self.running)
+        if was_running:
+            self.append_log("离线变声期间暂停实时流以避免显存争用，完成后将自动恢复")
+            self.stop_engine()
+        cur_name = self.pth_combo.currentText().strip()
+        disp = self._model_display_name(cur_name)
+        params = {k: s.value() for k, s in self.sliders.items()}
+        params["input_nr"] = self.chk_in_nr.isChecked() if hasattr(self, "chk_in_nr") else False
+        dlg = OfflineDialog(
+            self, pth, self._abs_index(), disp, params, dark=(self.theme == "dark"),
+        )
+        dlg.exec()
         if was_running:
             self.start_engine()
 
