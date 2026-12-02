@@ -1,8 +1,13 @@
-# RVC Studio v3.0.19
+# RVC Studio v3.0.20
 
 实时变声的桌面客户端，基于 [RVC](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) 的推理引擎，界面用 PySide6 彻底重构。
 
 > 本仓库**只包含界面与实时推理引擎**，不附带 RVC 本体、预训练模型或任何声音模型。**直接合并覆盖进原版 RVC 根目录安全无冲突**：仓库不含 `configs/`、`infer/`、`assets/weights/`，且 `tools/` 内全部为 RVC Studio 专属模块（不覆盖原版 `uvr5/` / `pymss` 等文件）。
+
+## v3.0.20 更新（修复 `assets/weights/` 子文件夹内 `.pth` 被截断路径报「模型不存在」，并支持递归扫描子目录）
+
+- **修复「浏览」选中 `assets/weights/<子文件夹>/*.pth` 时路径丢失子文件夹**：此前 `_browse_pth()` 误对 `assets/weights/` 子目录下的模型调用 `os.path.basename()`，导致实际位于 `assets/weights/角色名/xxx.pth` 的模型被拼成 `assets/weights/xxx.pth` 报「模型文件不存在」；现统一改用 `os.path.commonpath` + `os.path.relpath` 保留完整相对路径
+- **支持递归扫描 `assets/weights/**` 与 `assets/indices/**` 子文件夹**：下载的角色语音包直接整个文件夹丢进 `assets/weights/` 即可自动识别模型与同目录 `.index`，无需手动把文件一层层搬出来
 
 ## v3.0.19 更新（内置默认「可爱极其猫」多分辨率应用图标）
 

@@ -2103,10 +2103,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.0.19")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.0.20")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.0.19"
+    APP_VERSION = "v3.0.20"
 
 
 class UpdateCheckWorker(QThread):
@@ -2816,12 +2816,22 @@ class Studio(QMainWindow):
             f"padding: 0; font-size: 12px; color: {T['AMBER'] if pinned else T['HELPER']};"
         )
 
+    @staticmethod
+    def _is_under_dir(path, root):
+        try:
+            return os.path.commonpath([os.path.normcase(os.path.abspath(path)), os.path.normcase(os.path.abspath(root))]) == os.path.normcase(os.path.abspath(root))
+        except ValueError:
+            return False
+
     def _browse_pth(self):
         path, _ = QFileDialog.getOpenFileName(self, "选择 .pth 模型", WEIGHTS_DIR, "RVC 模型 (*.pth)")
         if not path:
             return
         path = os.path.normpath(path)
-        name = os.path.basename(path) if path.startswith(os.path.normpath(WEIGHTS_DIR)) else path
+        if self._is_under_dir(path, WEIGHTS_DIR):
+            name = os.path.relpath(path, WEIGHTS_DIR).replace("\\", "/")
+        else:
+            name = path
         if self.pth_combo.findText(name) < 0:
             self.pth_combo.addItem(name)
             if name not in self._all_models:
@@ -2854,8 +2864,7 @@ class Studio(QMainWindow):
         if not path:
             return
         path = os.path.normpath(path)
-        root = os.path.normpath(RVC_DIR)
-        name = os.path.relpath(path, root).replace("\\", "/") if path.startswith(root) else path
+        name = os.path.relpath(path, RVC_DIR).replace("\\", "/") if self._is_under_dir(path, RVC_DIR) else path
         if self.index_combo.findText(name) < 0:
             self.index_combo.addItem(name)
         self.index_combo.setCurrentText(name)
@@ -2877,7 +2886,15 @@ class Studio(QMainWindow):
         self.model_list.blockSignals(False)
 
     def _fill_models(self):
-        weights = sorted(os.path.basename(p) for p in glob.glob(os.path.join(WEIGHTS_DIR, "*.pth")))
+        pth_found = (
+            glob.glob(os.path.join(WEIGHTS_DIR, "*.pth"))
+            + glob.glob(os.path.join(WEIGHTS_DIR, "**", "*.pth"), recursive=True)
+        )
+        weights = sorted({
+            os.path.relpath(p, WEIGHTS_DIR).replace("\\", "/")
+            for p in pth_found
+            if os.path.isfile(p)
+        })
         if not self.chk_ckpt.isChecked():
             weights = [w for w in weights if not re.search(r"_e\d+_s\d+\.pth$", w)]
         current = self.pth_combo.currentText().strip()
@@ -2898,7 +2915,9 @@ class Studio(QMainWindow):
         cur_idx = self.index_combo.currentText().strip()
         idx_paths = (
             glob.glob(os.path.join(RVC_DIR, "assets", "indices", "*.index"))
+            + glob.glob(os.path.join(RVC_DIR, "assets", "indices", "**", "*.index"), recursive=True)
             + glob.glob(os.path.join(WEIGHTS_DIR, "*.index"))
+            + glob.glob(os.path.join(WEIGHTS_DIR, "**", "*.index"), recursive=True)
             + glob.glob(os.path.join(LOGS_DIR, "*", "*.index"))
         )
         indexes = sorted({
@@ -2930,6 +2949,8 @@ class Studio(QMainWindow):
         raw_exp = re.sub(r"_e\d+_s\d+$", "", stem)
         exp = re.sub(r"_e\d+_s\d+$", "", re.sub(r"_p[+-]?\d+$", "", raw_exp))
         cands = [c for c in dict.fromkeys((raw_exp, exp)) if c]
+        model_sub = os.path.dirname((model_name or "").replace("\\", "/")).strip("/").lower()
+        model_sub_prefix = ("assets/weights/" + model_sub + "/") if (model_sub and not os.path.isabs(model_name or "")) else ""
         if not cands:
             return "（不使用索引）"
         best = None
@@ -2953,6 +2974,11 @@ class Studio(QMainWindow):
                     if best is None or score < best[0]:
                         best = (score, item)
                     break
+            else:
+                if model_sub_prefix and low.startswith(model_sub_prefix) and "/" not in low[len(model_sub_prefix):]:
+                    score = (len(cands), 0, low)
+                    if best is None or score < best[0]:
+                        best = (score, item)
         return best[1] if best else "（不使用索引）"
 
     def _enqueue_hot_task(self, fn, label, status_hint=None):
@@ -3053,7 +3079,8 @@ class Studio(QMainWindow):
         if switched and not self._preset_guard:
             self._capture_preset(old)
         self._current_model = name or ""
-        if switched and not self._preset_guard and hasattr(self, "index_combo"):
+        need_idx_init = (not old) and hasattr(self, "index_combo") and self.index_combo.currentText() in ("", "（不使用索引）")
+        if (switched or need_idx_init) and not self._preset_guard and hasattr(self, "index_combo"):
             self._set_index_combo_text(self._pick_index_for_model(name))
         if name and not self._preset_guard:
             self._apply_preset(name)
@@ -4290,7 +4317,7 @@ class Studio(QMainWindow):
         name = self.pth_combo.currentText().strip()
         if not name:
             return ""
-        return name if os.path.isabs(name) else os.path.join(WEIGHTS_DIR, name)
+        return name if os.path.isabs(name) else os.path.join(WEIGHTS_DIR, name.replace("/", os.sep))
 
     def _abs_index(self):
         name = self.index_combo.currentText().strip()
