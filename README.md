@@ -1,8 +1,14 @@
-# RVC Studio v3.0.16
+# RVC Studio v3.0.17
 
 实时变声的桌面客户端，基于 [RVC](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) 的推理引擎，界面用 PySide6 彻底重构。
 
 > 本仓库**只包含界面与实时推理引擎**，不附带 RVC 本体、预训练模型或任何声音模型。**直接合并覆盖进原版 RVC 根目录安全无冲突**：仓库不含 `configs/`、`infer/`、`assets/weights/`，且 `tools/` 内全部为 RVC Studio 专属模块（不覆盖原版 `uvr5/` / `pymss` 等文件）。
+
+## v3.0.17 更新（修复切换模型后 `.index` 索引重置，并扩大索引自动扫描范围）
+
+- **每个模型独立记住专属 `.index` 索引绑定**：手动从下拉框或「浏览」为模型选择 `.index`（包括外部路径、不同文件名或显式选择「不使用索引」）后自动随模型预设保存，来回切换模型或重启客户端均自动还原，不再被重置清空
+- **扩大 `.index` 自动发现与匹配范围**：刷新索引列表时自动同时扫描 `assets/indices/`、`assets/weights/`（直接把 `.pth` 与 `.index` 放同目录即可识别）与 `logs/*/*.index`（排除 `trained_*.index`），并保留预设中引用的外部 `.index` 路径
+- **修复启动加载设置时可能覆盖默认模型预设的竞态**：在 `_load_settings()` 恢复上次模型与索引期间加设 `_preset_guard` 保护
 
 ## v3.0.16 更新（双显卡/多 GPU 推理切换 + 7.1/5.1 多声道音频设备原生兼容）
 

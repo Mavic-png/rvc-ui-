@@ -2102,10 +2102,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.0.16")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.0.17")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.0.16"
+    APP_VERSION = "v3.0.17"
 
 
 class UpdateCheckWorker(QThread):
@@ -2828,6 +2828,26 @@ class Studio(QMainWindow):
             self._rebuild_model_list()
         self.pth_combo.setCurrentText(name)
 
+    def _resolve_index_file(self, idx_text):
+        val = (idx_text or "").strip()
+        if not val or val == "（不使用索引）":
+            return ""
+        return val if os.path.isabs(val) else os.path.join(RVC_DIR, val.replace("/", os.sep))
+
+    def _set_index_combo_text(self, idx_text):
+        if not hasattr(self, "index_combo"):
+            return
+        val = (idx_text or "").strip() or "（不使用索引）"
+        self.index_combo.blockSignals(True)
+        if val != "（不使用索引）" and self.index_combo.findText(val) < 0:
+            self.index_combo.addItem(val)
+        pos = self.index_combo.findText(val)
+        if pos >= 0:
+            self.index_combo.setCurrentIndex(pos)
+        else:
+            self.index_combo.setCurrentIndex(0)
+        self.index_combo.blockSignals(False)
+
     def _browse_index(self):
         path, _ = QFileDialog.getOpenFileName(self, "选择 .index 索引", LOGS_DIR, "索引 (*.index)")
         if not path:
@@ -2877,17 +2897,24 @@ class Studio(QMainWindow):
         cur_idx = self.index_combo.currentText().strip()
         idx_paths = (
             glob.glob(os.path.join(RVC_DIR, "assets", "indices", "*.index"))
-            + glob.glob(os.path.join(LOGS_DIR, "*", "added_*.index"))
+            + glob.glob(os.path.join(WEIGHTS_DIR, "*.index"))
+            + glob.glob(os.path.join(LOGS_DIR, "*", "*.index"))
         )
         indexes = sorted({
             os.path.relpath(p, RVC_DIR).replace("\\", "/")
             for p in idx_paths
             if "trained_" not in os.path.basename(p).lower()
         })
-        if cur_idx and cur_idx != "（不使用索引）" and cur_idx not in indexes:
-            cand_idx = cur_idx if os.path.isabs(cur_idx) else os.path.join(RVC_DIR, cur_idx.replace("/", os.sep))
-            if os.path.isfile(cand_idx):
-                indexes.append(cur_idx)
+        extra_idxs = [cur_idx] + [
+            str(p.get("index") or "").strip()
+            for p in (self.model_presets or {}).values()
+            if isinstance(p, dict)
+        ]
+        for ex in extra_idxs:
+            if ex and ex != "（不使用索引）" and ex not in indexes:
+                cand_idx = self._resolve_index_file(ex)
+                if cand_idx and os.path.isfile(cand_idx):
+                    indexes.append(ex)
         self.index_combo.blockSignals(True)
         self.index_combo.clear()
         self.index_combo.addItem("（不使用索引）")
@@ -2911,14 +2938,17 @@ class Studio(QMainWindow):
             base = os.path.basename(low)
             for pri, c in enumerate(cands):
                 matched = (
-                    base.startswith(c + "_added_")
-                    or base == c + ".index"
-                    or ("/" + c + "/added_") in low
+                    base == c + ".index"
+                    or base.startswith(c + "_added_")
+                    or base.startswith(c + "_")
+                    or ("/" + c + "/") in low
                     or ("_" + c + "_v2.index") in base
                     or ("_" + c + "_v1.index") in base
+                    or base.endswith("_" + c + ".index")
                 )
                 if matched:
-                    score = (pri, 0 if low.startswith("assets/indices/") else 1, low)
+                    loc_pri = 0 if low.startswith("assets/indices/") else (1 if low.startswith("assets/weights/") else 2)
+                    score = (pri, loc_pri, low)
                     if best is None or score < best[0]:
                         best = (score, item)
                     break
@@ -2992,15 +3022,29 @@ class Studio(QMainWindow):
     def _on_index_changed(self, idx_text, from_model_switch=False):
         if hasattr(self, "stat_index"):
             self.stat_index.setText("关闭" if idx_text in ("", "（不使用索引）") else "已启用")
-        if not from_model_switch and self.running and self.engine is not None:
-            idx_path = self._abs_index()
-            rate = self.sliders["index_rate"].value() / 100.0
-            eng = self.engine
-            self._enqueue_hot_task(
-                lambda: eng.hot_switch_index(idx_path, rate),
-                "切换索引",
-                "● 加载索引中…",
-            )
+        if not from_model_switch and not getattr(self, "_preset_guard", False):
+            self._remember_preset()
+            self._save_settings()
+            if self.running and self.engine is not None:
+                idx_path = self._abs_index()
+                rate = self.sliders["index_rate"].value() / 100.0
+                eng = self.engine
+                self._enqueue_hot_task(
+                    lambda: eng.hot_switch_index(idx_path, rate),
+                    "切换索引",
+                    "● 加载索引中…",
+                )
+
+    def _pick_index_for_model(self, name):
+        preset = self.model_presets.get(name) if name else None
+        if isinstance(preset, dict) and "index" in preset:
+            saved = str(preset.get("index") or "").strip()
+            if saved in ("", "（不使用索引）"):
+                return "（不使用索引）"
+            cand = self._resolve_index_file(saved)
+            if cand and os.path.isfile(cand):
+                return saved
+        return self._find_matching_index(name)
 
     def _on_model_changed(self, name):
         old = getattr(self, "_current_model", "")
@@ -3009,10 +3053,7 @@ class Studio(QMainWindow):
             self._capture_preset(old)
         self._current_model = name or ""
         if switched and not self._preset_guard and hasattr(self, "index_combo"):
-            matched = self._find_matching_index(name)
-            self.index_combo.blockSignals(True)
-            self.index_combo.setCurrentText(matched)
-            self.index_combo.blockSignals(False)
+            self._set_index_combo_text(self._pick_index_for_model(name))
         if name and not self._preset_guard:
             self._apply_preset(name)
         if hasattr(self, "lbl_hero_model"):
@@ -3676,9 +3717,12 @@ class Studio(QMainWindow):
     def _capture_preset(self, name):
         if not name:
             return
-        self.model_presets[name] = {
+        entry = {
             k: s.value() for k, s in self.sliders.items() if k in VOICE_PRESET_KEYS
         }
+        if hasattr(self, "index_combo"):
+            entry["index"] = self.index_combo.currentText().strip() or "（不使用索引）"
+        self.model_presets[name] = entry
 
     def _apply_preset(self, name):
         preset = self.model_presets.get(name)
@@ -3712,9 +3756,7 @@ class Studio(QMainWindow):
         name = getattr(self, "_current_model", "")
         if not name:
             return
-        self.model_presets[name] = {
-            k: s.value() for k, s in self.sliders.items() if k in VOICE_PRESET_KEYS
-        }
+        self._capture_preset(name)
         self._update_preset_label(True, model_name=name)
 
     def _update_preset_label(self, saved, auto_pitch=None, model_name=None):
@@ -4295,8 +4337,18 @@ class Studio(QMainWindow):
             elif editable:
                 combo.setCurrentText(value)
 
-        set_combo(self.pth_combo, data.get("pth"), True)
-        set_combo(self.index_combo, data.get("index"), True)
+        self._preset_guard = True
+        try:
+            set_combo(self.pth_combo, data.get("pth"), True)
+            self._current_model = self.pth_combo.currentText().strip()
+            saved_idx = data.get("index")
+            if saved_idx:
+                self._set_index_combo_text(saved_idx)
+            elif self._current_model:
+                self._set_index_combo_text(self._pick_index_for_model(self._current_model))
+            self._on_index_changed(self.index_combo.currentText(), from_model_switch=True)
+        finally:
+            self._preset_guard = False
         set_combo(self.host_combo, data.get("host"), False)
         self._fill_devices()
         set_combo(self.in_combo, data.get("input"), True)
