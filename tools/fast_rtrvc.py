@@ -9,6 +9,8 @@
    - SineGen 泛音相位锁相 + 10 ms 线性平滑 U/V 切换
    - Flow 滑动一致隐变量噪声（cache_noise_z）+ HiFiGAN 右前瞻上下文解码（dec_right_pad）
 """
+import contextlib
+import inspect
 import math
 import os
 import traceback
@@ -26,6 +28,65 @@ from tools.cuda_graph import run_cuda_graph
 
 # 默认 FP16 显存上限（256 MB ≈ 17.5 万条 768 维特征，约对应 512 MB 磁盘 .index）
 GPU_INDEX_MAX_BYTES = 256 * 1024 * 1024
+# 预生成 65536 采样高保真高斯白噪表，供 SineGen 在 CUDA Graph 内零 Philox RNG 复用（彻底避免双卡切卡 Offset increment 报错）
+_SINEGEN_NOISE_CPU = torch.from_numpy(
+    np.random.default_rng(1337).standard_normal(65536).astype(np.float32)
+)
+
+
+@contextlib.contextmanager
+def _torch_load_compat():
+    """兼容 PyTorch 2.6+（如 50 系显卡整合包）默认 weights_only=True 导致上游 torch.load 加载 RVC/HuBERT/RMVPE 失败。"""
+    orig_load = torch.load
+    try:
+        has_wo = "weights_only" in inspect.signature(orig_load).parameters
+    except Exception:
+        has_wo = False
+    if not has_wo:
+        yield
+        return
+
+    def _compat_load(*args, **kwargs):
+        kwargs.setdefault("weights_only", False)
+        return orig_load(*args, **kwargs)
+
+    torch.load = _compat_load
+    try:
+        yield
+    finally:
+        torch.load = orig_load
+
+
+def _diagnose_rvc_load_error(pth_path, device, hubert_missing=False):
+    """当上游 RVC.__init__ 捕获异常留下 net_g=None 时，精确定位并抛出真实原因。"""
+    p = (pth_path or "").strip()
+    if not p or not os.path.isfile(p):
+        return "模型文件不存在：%s" % p
+    if os.path.getsize(p) < 1024:
+        return "模型文件过小或损坏（%d 字节）：%s" % (os.path.getsize(p), p)
+    if hubert_missing:
+        hubert_p = os.path.join("assets", "hubert", "hubert_base.pt")
+        if not os.path.isfile(hubert_p):
+            return "缺少底座模型 assets/hubert/hubert_base.pt，请确认已将客户端放进完整的原版 RVC 根目录"
+    try:
+        with _torch_load_compat():
+            cpt = torch.load(p, map_location="cpu")
+    except Exception as exc:
+        return "无法读取 .pth 文件（%s: %s）：%s" % (type(exc).__name__, exc, p)
+    if not isinstance(cpt, dict) or "weight" not in cpt or "config" not in cpt:
+        keys = list(cpt.keys())[:6] if isinstance(cpt, dict) else [type(cpt).__name__]
+        return (
+            "该文件不是 RVC 推理权重（缺少 weight/config，当前键：%s），"
+            "可能是训练检查点 G_*.pth、GPT-SoVITS 模型或未完整导出：%s" % (keys, p)
+        )
+    try:
+        with _torch_load_compat():
+            rvc_for_realtime.get_synthesizer(p, device)
+    except Exception as exc:
+        return "模型实例化失败（%s: %s）：%s" % (type(exc).__name__, exc, p)
+    if hubert_missing:
+        return "HuBERT 底座模型加载失败（可能缺少 fairseq 或 PyTorch 版本不兼容），请双击安全模式查看详细报错"
+    return "模型加载失败，请检查 .pth 文件是否完整：%s" % p
 
 
 def _patch_sinegen_hifi(sin_gen):
@@ -68,7 +129,17 @@ def _patch_sinegen_hifi(sin_gen):
             else:
                 uv = F.interpolate(uv.transpose(2, 1), scale_factor=float(upp), mode="nearest").transpose(2, 1)
             noise_amp = uv * self.noise_std + (1 - uv) * self.sine_amp / 3
-            noise = noise_amp * torch.randn_like(sine_waves)
+            tbl = getattr(self, "_rvc_noise_table", None)
+            if tbl is None or tbl.device != sine_waves.device or tbl.dtype != sine_waves.dtype:
+                tbl = _SINEGEN_NOISE_CPU.to(device=sine_waves.device, dtype=sine_waves.dtype)
+                self._rvc_noise_table = tbl
+            need = int(sine_waves.numel())
+            if need <= tbl.shape[0]:
+                base_n = tbl[:need].view(sine_waves.shape)
+            else:
+                reps = (need + tbl.shape[0] - 1) // tbl.shape[0]
+                base_n = tbl.repeat(reps)[:need].view(sine_waves.shape)
+            noise = noise_amp * base_n
             sine_waves = sine_waves * uv + noise
         return sine_waves, uv, noise
 
@@ -101,7 +172,7 @@ def _patch_net_g_hifi(net_g, if_f0=1):
                 flow_head = max(head - 24, 0)
                 dec_head = head - flow_head
                 m_p, logs_p, x_mask = self.enc_p(phone, pitch, phone_lengths, flow_head)
-                eps = noise_z.to(m_p.dtype) if (noise_z is not None and noise_z.shape == m_p.shape) else torch.randn_like(m_p)
+                eps = noise_z.to(m_p.dtype) if (noise_z is not None and noise_z.shape == m_p.shape) else torch.zeros_like(m_p)
                 z_p = (m_p + torch.exp(logs_p) * eps * noise_scale) * x_mask
                 z = self.flow(z_p, x_mask, g=g, reverse=True)
                 lpad = max(0, min(int(dec_left_pad), dec_head))
@@ -125,7 +196,7 @@ def _patch_net_g_hifi(net_g, if_f0=1):
                     n_res_dec = rl2
             else:
                 m_p, logs_p, x_mask = self.enc_p(phone, pitch, phone_lengths)
-                eps = noise_z.to(m_p.dtype) if (noise_z is not None and noise_z.shape == m_p.shape) else torch.randn_like(m_p)
+                eps = noise_z.to(m_p.dtype) if (noise_z is not None and noise_z.shape == m_p.shape) else torch.zeros_like(m_p)
                 z_p = (m_p + torch.exp(logs_p) * eps * noise_scale) * x_mask
                 z = self.flow(z_p, x_mask, g=g, reverse=True)
                 n_res_dec = return_length2
@@ -159,7 +230,7 @@ def _patch_net_g_hifi(net_g, if_f0=1):
                 flow_head = max(head - 24, 0)
                 dec_head = head - flow_head
                 m_p, logs_p, x_mask = self.enc_p(phone, None, phone_lengths, flow_head)
-                eps = noise_z.to(m_p.dtype) if (noise_z is not None and noise_z.shape == m_p.shape) else torch.randn_like(m_p)
+                eps = noise_z.to(m_p.dtype) if (noise_z is not None and noise_z.shape == m_p.shape) else torch.zeros_like(m_p)
                 z_p = (m_p + torch.exp(logs_p) * eps * noise_scale) * x_mask
                 z = self.flow(z_p, x_mask, g=g, reverse=True)
                 lpad = max(0, min(int(dec_left_pad), dec_head))
@@ -177,7 +248,7 @@ def _patch_net_g_hifi(net_g, if_f0=1):
                     n_res_dec = rl2
             else:
                 m_p, logs_p, x_mask = self.enc_p(phone, None, phone_lengths)
-                eps = noise_z.to(m_p.dtype) if (noise_z is not None and noise_z.shape == m_p.shape) else torch.randn_like(m_p)
+                eps = noise_z.to(m_p.dtype) if (noise_z is not None and noise_z.shape == m_p.shape) else torch.zeros_like(m_p)
                 z_p = (m_p + torch.exp(logs_p) * eps * noise_scale) * x_mask
                 z = self.flow(z_p, x_mask, g=g, reverse=True)
                 n_res_dec = return_length2
@@ -222,14 +293,15 @@ def create_rmvpe_model(model_path, is_half, device):
     from infer.rmvpe import RMVPE
 
     dev_str = str(device)
-    if (not is_half) and dev_str.lower().startswith("cuda"):
-        rmvpe = RMVPE(model_path, is_half=False, device="cpu")
-        rmvpe.is_half = False
-        rmvpe.device = dev_str
-        rmvpe.mel_extractor = rmvpe.mel_extractor.to(device)
-        rmvpe.model = rmvpe.model.float().to(device)
-        return rmvpe
-    return RMVPE(model_path, is_half=is_half, device=device)
+    with _torch_load_compat():
+        if (not is_half) and dev_str.lower().startswith("cuda"):
+            rmvpe = RMVPE(model_path, is_half=False, device="cpu")
+            rmvpe.is_half = False
+            rmvpe.device = dev_str
+            rmvpe.mel_extractor = rmvpe.mel_extractor.to(device)
+            rmvpe.model = rmvpe.model.float().to(device)
+            return rmvpe
+        return RMVPE(model_path, is_half=is_half, device=device)
 
 
 def load_index_bundle(index_path, device, max_gpu_bytes=GPU_INDEX_MAX_BYTES):
@@ -308,20 +380,25 @@ class FastRVC(rvc_for_realtime.RVC):
         # 显存 >= 6 GB 自动全链路 FP32（HuBERT + RMVPE + net_g）；低显存卡保持 HuBERT/RMVPE FP16 同时
         # 仍通过 is_half=False 代理配置让 net_g 保留原生 23-bit FP32 权重（零修改上游 infer/rtrvc.py）。
         fp32_cfg = types.SimpleNamespace(device=config.device, is_half=False)
-        if want_half:
-            seed_rvc = last_rvc
-            if seed_rvc is None:
-                hubert_model = load_hubert_model(config.device, True)
-                seed_rvc = types.SimpleNamespace(model=hubert_model, pth_path="")
-            super().__init__(key, formant, pth_path, index_path, 0.0, fp32_cfg, seed_rvc)
-            self.config = config
-            self.is_half = True
-        else:
-            super().__init__(key, formant, pth_path, index_path, 0.0, fp32_cfg, last_rvc)
-            self.config = config
-            self.is_half = False
+        with _torch_load_compat():
+            if want_half:
+                seed_rvc = last_rvc
+                if seed_rvc is None:
+                    hubert_model = load_hubert_model(config.device, True)
+                    seed_rvc = types.SimpleNamespace(model=hubert_model, pth_path="")
+                super().__init__(key, formant, pth_path, index_path, 0.0, fp32_cfg, seed_rvc)
+                self.config = config
+                self.is_half = True
+            else:
+                super().__init__(key, formant, pth_path, index_path, 0.0, fp32_cfg, last_rvc)
+                self.config = config
+                self.is_half = False
         if getattr(self, "net_g", None) is None:
-            raise RuntimeError("模型加载失败，请检查 .pth 文件是否完整：%s" % (pth_path or ""))
+            raise RuntimeError(
+                _diagnose_rvc_load_error(
+                    pth_path, config.device, hubert_missing=getattr(self, "model", None) is None,
+                )
+            )
         self.full_fp32 = not self.is_half
         self.index_path = index_path
         self.index_rate = 0.0
@@ -344,11 +421,13 @@ class FastRVC(rvc_for_realtime.RVC):
         _patch_net_g_hifi(self.net_g, getattr(self, "if_f0", 1))
 
         inter_ch = int(getattr(getattr(self.net_g, "enc_p", None), "out_channels", 192))
+        self._cpu_rng = np.random.default_rng()
         prev_nz = getattr(last_rvc, "cache_noise_z", None) if last_rvc is not None else None
         if prev_nz is not None and tuple(prev_nz.shape) == (1, inter_ch, 1024):
             self.cache_noise_z = prev_nz.to(device=self.device, dtype=torch.float32)
         else:
-            self.cache_noise_z = torch.randn((1, inter_ch, 1024), device=self.device, dtype=torch.float32)
+            init_nz = self._cpu_rng.standard_normal((1, inter_ch, 1024)).astype(np.float32)
+            self.cache_noise_z = torch.from_numpy(init_nz).to(device=self.device, dtype=torch.float32)
         # 缓存常驻 GPU 常量张量，消除每块 CPU->GPU 拷贝与隐式同步
         self._sid_tensor = torch.zeros(1, device=self.device, dtype=torch.long)
         self._plen_cache = {}
@@ -559,11 +638,19 @@ class FastRVC(rvc_for_realtime.RVC):
         self.last_f0_gated_frames = gated
         return self._finalize_f0(f0, f0_up_key)
 
+    def reset_flow_noise(self):
+        """使用 CPU RNG 刷新 Flow 隐变量噪声缓冲，避免触发次卡 CUDA Philox 捕获冲突。"""
+        if getattr(self, "cache_noise_z", None) is None:
+            return
+        fresh = self._cpu_rng.standard_normal(tuple(self.cache_noise_z.shape)).astype(np.float32)
+        self.cache_noise_z.copy_(torch.from_numpy(fresh).to(device=self.device, dtype=torch.float32))
+
     def get_f0_fcpe(self, x, f0_up_key):
         if not hasattr(self, "model_fcpe"):
             from infer.fcpe import FCPEInfer
 
-            self.model_fcpe = FCPEInfer(self.device)
+            with _torch_load_compat():
+                self.model_fcpe = FCPEInfer(self.device)
         f0 = self.model_fcpe.infer(
             x.unsqueeze(0).float(), sr=16000, decoder_mode="local_argmax", threshold=0.006,
         ).squeeze().detach().cpu().numpy()
@@ -653,17 +740,16 @@ class FastRVC(rvc_for_realtime.RVC):
             feats = feats * pitchff + feats0 * (1.0 - pitchff)
 
         self.cache_noise_z[:, :, :-shift] = self.cache_noise_z[:, :, shift:].clone()
-        self.cache_noise_z[:, :, -shift:].normal_()
+        new_nz = self._cpu_rng.standard_normal((1, self.cache_noise_z.shape[1], shift)).astype(np.float32)
+        self.cache_noise_z[:, :, -shift:].copy_(torch.from_numpy(new_nz).to(device=self.device, dtype=torch.float32))
         sh_v, rl_v, rl2_v = int(skip_head), int(return_length), int(return_length2)
         flow_head = max(sh_v - 24, 0)
         flow_len = p_len - flow_head
         if getattr(self, "coherent_flow_noise", True):
             noise_z = self.cache_noise_z[:, :, -flow_len:].contiguous()
         else:
-            noise_z = torch.randn(
-                (1, self.cache_noise_z.shape[1], flow_len),
-                device=self.device, dtype=torch.float32,
-            )
+            rnd = self._cpu_rng.standard_normal((1, self.cache_noise_z.shape[1], flow_len)).astype(np.float32)
+            noise_z = torch.from_numpy(rnd).to(device=self.device, dtype=torch.float32)
         lpad_v = min(4, sh_v - flow_head)
         rpad_v = min(4, max(0, p_len - (sh_v + rl_v)))
         dec_len_v = lpad_v + rl_v + rpad_v

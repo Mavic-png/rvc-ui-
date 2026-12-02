@@ -67,6 +67,9 @@ def _looks_like_cuda_error(exc):
             "device-side",
             "illegal memory",
             "out of memory",
+            "graph capture",
+            "offset increment",
+            "capturing",
         )
     )
 
@@ -133,7 +136,8 @@ def detect_cuda_graph_support(device):
             current.wait_stream(warmup)
             torch.cuda.synchronize(cuda_device)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
+            cap_stream = torch.cuda.Stream(device=cuda_device)
+            with torch.cuda.graph(graph, stream=cap_stream):
                 captured = probe.square() + 1
             probe.copy_(torch.arange(32, device=cuda_device, dtype=torch.float32))
             graph.replay()
@@ -205,8 +209,9 @@ class _CapturedCall:
             current.wait_stream(warmup)
             torch.cuda.synchronize(device)
             self.graph = torch.cuda.CUDAGraph()
+            cap_stream = torch.cuda.Stream(device=device)
             with _capture_lock:
-                with torch.cuda.graph(self.graph), torch.no_grad():
+                with torch.cuda.graph(self.graph, stream=cap_stream), torch.no_grad():
                     self.output = function(*self.inputs)
         self.capture_ms = (time.perf_counter() - started) * 1000.0
         self.done_event = None

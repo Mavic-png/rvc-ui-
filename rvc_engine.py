@@ -1818,8 +1818,10 @@ class VoiceEngine:
             if hasattr(self.rvc, "_conf_pitch_ref_semi"):
                 self.rvc._conf_pitch_ref_semi = None
                 self.rvc._conf_ref_stale_blocks = 0
-            if hasattr(self.rvc, "cache_noise_z") and self.rvc.cache_noise_z is not None:
-                self.rvc.cache_noise_z.normal_()
+            if hasattr(self.rvc, "reset_flow_noise"):
+                self.rvc.reset_flow_noise()
+            elif hasattr(self.rvc, "cache_noise_z") and self.rvc.cache_noise_z is not None:
+                self.rvc.cache_noise_z.zero_()
 
 
     def start_stream(self):

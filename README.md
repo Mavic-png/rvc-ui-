@@ -1,8 +1,17 @@
-# RVC Studio v3.0.17
+# RVC Studio v3.0.18
 
 实时变声的桌面客户端，基于 [RVC](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) 的推理引擎，界面用 PySide6 彻底重构。
 
 > 本仓库**只包含界面与实时推理引擎**，不附带 RVC 本体、预训练模型或任何声音模型。**直接合并覆盖进原版 RVC 根目录安全无冲突**：仓库不含 `configs/`、`infer/`、`assets/weights/`，且 `tools/` 内全部为 RVC Studio 专属模块（不覆盖原版 `uvr5/` / `pymss` 等文件）。
+
+## v3.0.18 更新（根治双显卡切卡 CUDA Graph RNG 报错 + 兼容 RTX 50 系 / PyTorch 2.6+ 模型加载）
+
+- **根治双显卡切换触发 `RuntimeError: Offset increment outside graph capture encountered unexpectedly`**：
+  - 将 `SineGen` 声码器高频气声激励与 `Flow` 隐变量噪声缓冲全部改为零 CUDA Philox RNG 的确定性/CPU 噪声池，彻底消除次卡（`cuda:1`）上 CUDA Graph 捕获 RNG 偏移冲突
+  - `tools/cuda_graph.py` 捕获显式绑定独立 `stream=cap_stream`，并将 `graph capture / offset increment` 纳入自动优雅回退护栏
+- **兼容 RTX 50 系整合包（PyTorch 2.6+）模型加载并输出真实报错原因**：
+  - 加载 RVC `.pth`、HuBERT、RMVPE 与 FCPE 时自动兼容 PyTorch 2.6+ 默认 `weights_only=True`（零修改上游 `infer/` 文件）
+  - 当 `.pth` 加载失败时不再笼统提示，直接诊断并显示真实原因（缺少 `hubert_base.pt` / 非 RVC 权重如 `G_*.pth` 或 GPT-SoVITS 模型 / 具体异常栈）
 
 ## v3.0.17 更新（修复切换模型后 `.index` 索引重置，并扩大索引自动扫描范围）
 
