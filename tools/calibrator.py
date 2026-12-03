@@ -402,12 +402,24 @@ def extract_hubert_spk_emb(hubert_model, wav, sr, device):
     except Exception:
         pass
     with torch.no_grad():
-        out = hubert_model(t, output_hidden_states=True)
-        hs = getattr(out, "hidden_states", None)
-        if not hs or len(hs) < 3:
+        try:
+            is_fairseq = (
+                getattr(hubert_model, "_rvc_hubert_backend", "") == "fairseq"
+                or hasattr(hubert_model, "extract_features")
+            )
+            if is_fairseq:
+                pm = torch.zeros(t.shape, dtype=torch.bool, device=device)
+                f1 = hubert_model.extract_features(source=t, padding_mask=pm, output_layer=1)[0].float().squeeze(0)
+                f2 = hubert_model.extract_features(source=t, padding_mask=pm, output_layer=2)[0].float().squeeze(0)
+            else:
+                out = hubert_model(t, output_hidden_states=True)
+                hs = getattr(out, "hidden_states", None)
+                if not hs or len(hs) < 3:
+                    return None
+                f1 = hs[1].float().squeeze(0)
+                f2 = hs[2].float().squeeze(0)
+        except Exception:
             return None
-        f1 = hs[1].float().squeeze(0)
-        f2 = hs[2].float().squeeze(0)
     n_t = f1.shape[0]
     if n_t < 4:
         return None
@@ -436,6 +448,18 @@ def hubert_voiceprint_dist(emb_a, emb_b):
     s2 = float(np.dot(emb_a[1], emb_b[1]))
     sim = 0.55 * s1 + 0.45 * s2
     return max(0.0, 1.0 - sim)
+
+
+def _apply_input_hpf_np(wav, sr):
+    """离线/校准复用与实时引擎一致的 80Hz 二阶高通滤波，滤除喷麦与桌面低频轰鸣。"""
+    arr = np.asarray(wav, dtype=np.float32).reshape(-1)
+    if arr.size < 64 or int(sr) < 8000:
+        return arr
+    try:
+        sos = sp_signal.butter(2, 80.0, btype="highpass", fs=int(sr), output="sos")
+        return sp_signal.sosfilt(sos, arr.astype(np.float64)).astype(np.float32)
+    except Exception:
+        return arr
 
 
 def _apply_chest_deboom_np(wav, sr, pitch, naturalness):
@@ -602,10 +626,25 @@ class FastBatchConverter:
             hidden = self.rmvpe.mel2hidden(mel)
             h_np = hidden.squeeze(0).float().cpu().numpy() if torch.is_tensor(hidden) else np.asarray(hidden[0], dtype=np.float32)
             f0_full = np.asarray(self.rmvpe.decode(h_np, thred=0.03), dtype=np.float32).reshape(-1)
-            if hasattr(rvc, "_gate_rmvpe_f0_by_conf"):
-                f0_full, _ = rvc._gate_rmvpe_f0_by_conf(f0_full, np.max(h_np, axis=1))
-            if hasattr(rvc, "_release_quiet_tail_f0"):
-                f0_full = rvc._release_quiet_tail_f0(f0_full, padded)
+            old_conf_ref = getattr(rvc, "_conf_pitch_ref_semi", None)
+            old_conf_stale = getattr(rvc, "_conf_ref_stale_blocks", 0)
+            old_rms_ema = getattr(rvc, "_active_rms_ema", None)
+            try:
+                if hasattr(rvc, "_conf_pitch_ref_semi"):
+                    rvc._conf_pitch_ref_semi = None
+                    rvc._conf_ref_stale_blocks = 0
+                if hasattr(rvc, "_active_rms_ema"):
+                    rvc._active_rms_ema = None
+                if hasattr(rvc, "_gate_rmvpe_f0_by_conf"):
+                    f0_full, _ = rvc._gate_rmvpe_f0_by_conf(f0_full, np.max(h_np, axis=1))
+                if hasattr(rvc, "_release_quiet_tail_f0"):
+                    f0_full = rvc._release_quiet_tail_f0(f0_full, padded)
+            finally:
+                if hasattr(rvc, "_conf_pitch_ref_semi"):
+                    rvc._conf_pitch_ref_semi = old_conf_ref
+                    rvc._conf_ref_stale_blocks = old_conf_stale
+                if hasattr(rvc, "_active_rms_ema"):
+                    rvc._active_rms_ema = old_rms_ema
             if hasattr(rvc, "_bridge_short_unvoiced"):
                 f0_full = rvc._bridge_short_unvoiced(f0_full, max_gap=3)
             if hasattr(rvc, "_clean_f0_spikes"):
@@ -622,9 +661,10 @@ class FastBatchConverter:
             self.f0_core = np.zeros(self.raw_16k.size // 160, dtype=np.float32)
 
         # 固定确定性噪声向量，确保不同参数对比无随机噪声波动
+        inter_ch = int(getattr(getattr(rvc.net_g, "enc_p", None), "out_channels", 192))
         rng = np.random.default_rng(20260718)
         self._fixed_noise = torch.from_numpy(
-            rng.standard_normal((1, 192, self.p_len)).astype(np.float32)
+            rng.standard_normal((1, inter_ch, self.p_len)).astype(np.float32)
         ).to(self.device)
         self._plen_t = torch.tensor([self.p_len], device=self.device, dtype=torch.long)
         self._sid_t = torch.tensor([0], device=self.device, dtype=torch.long)
@@ -652,7 +692,8 @@ class FastBatchConverter:
         return torch.from_numpy(out).to(device=self.device, dtype=feats.dtype).unsqueeze(0)
 
     def synthesize(self, pitch, formant=0.0, index_rate=0.0, protect=0.33,
-                   rms_mix_rate=None, deess=0.0, eq_high_db=0.0, naturalness=0.0):
+                   rms_mix_rate=None, deess=0.0, eq_high_db=0.0, naturalness=0.0,
+                   f0_ema_ref=None):
         """离线合成候选音频，不改动 live FastRVC 任何缓存状态。"""
         rvc = self.rvc
         p_len = self.p_len
@@ -676,9 +717,11 @@ class FastBatchConverter:
                 if nat > 0.005 and hasattr(rvc, "_reshape_f0_natural"):
                     old_nat, old_ema = getattr(rvc, "naturalness", 0.0), getattr(rvc, "_f0_ema_semi", None)
                     rvc.naturalness = nat
-                    rvc._f0_ema_semi = None
+                    rvc._f0_ema_semi = f0_ema_ref[0] if (f0_ema_ref is not None) else None
                     try:
                         f0_shift = rvc._reshape_f0_natural(f0_shift, float(pitch) - float(formant))
+                        if f0_ema_ref is not None:
+                            f0_ema_ref[0] = rvc._f0_ema_semi
                     finally:
                         rvc.naturalness = old_nat
                         rvc._f0_ema_semi = old_ema
@@ -801,9 +844,10 @@ def run_calibration(
     if not mic["has_speech"]:
         raise RuntimeError("未检测到有效人声，请靠近麦克风正常说 3–5 秒后再校准")
 
-    # 按推荐增益归一化到 16kHz 并裁剪最清晰人声段用于分析与试听
+    # 按推荐增益归一化、施加与实时一致的 80Hz 高通去闷轰并裁剪最清晰人声段
     gain_lin = mic["input_gain"] / 100.0
     user_clean = np.clip(np.asarray(user_wav, dtype=np.float32) * gain_lin, -0.98, 0.98)
+    user_clean = _apply_input_hpf_np(user_clean, int(user_sr))
     user_seg = select_best_speech_window(user_clean, user_sr, max_sec=MAX_CALIB_SEC)
     user_16k = _resample_np(user_seg, user_sr, TARGET_SR)
     if user_16k.size < int(TARGET_SR * 0.8):
@@ -971,7 +1015,7 @@ def run_calibration(
         best_pitch if use_ref else max(-24, best_pitch - 1),
         max(-1.4, best_formant - 0.30),
         max(0.0, best_index - 0.15) if idx_avail else 0.0,
-        min(0.68, best_rms + 0.08),
+        min(0.35, best_rms + 0.06),
         min(0.45, best_protect + 0.05),
         min(65, best_deess + 5),
         min(10, best_eq + 1),
@@ -982,7 +1026,7 @@ def run_calibration(
         min(24, best_pitch + 1) if (not use_ref or best_pitch >= 4) else best_pitch,
         min(1.4, best_formant + 0.30),
         min(0.75, best_index + 0.15) if idx_avail else 0.0,
-        max(0.25, best_rms - 0.08),
+        max(0.14, best_rms - 0.06),
         best_protect,
         max(0, best_deess - 5),
         max(0, best_eq - 1),
@@ -1116,6 +1160,7 @@ def convert_audio_offline(
     _prog(5, "准备音频与重采样…")
     pitch = float(params.get("pitch", 0))
     nat = float(params.get("naturalness", 0)) / 100.0
+    arr = _apply_input_hpf_np(arr, int(in_sr))
     if nat > 0.01 and pitch >= 4.5:
         arr = _apply_chest_deboom_np(arr, int(in_sr), pitch, nat)
     wav_16k = _resample_np(arr, int(in_sr), TARGET_SR)
@@ -1155,17 +1200,21 @@ def convert_audio_offline(
         fade_in = (0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, max(2, ov_tgt), dtype=np.float32))))
         fade_out = 1.0 - fade_in
 
+        chunk_ema = [None]
         for idx_i, st in enumerate(starts):
             if cancel_event is not None and cancel_event.is_set():
                 raise RuntimeError("已取消离线转换")
             ed = min(wav_16k.size, st + c_len)
             seg = wav_16k[st:ed]
+            if seg.size < 480 and idx_i > 0:
+                continue
             pct = 15 + int(72 * idx_i / max(1, len(starts)))
             _prog(pct, "分块高音质合成 %d / %d（%.1fs–%.1fs）…" % (idx_i + 1, len(starts), st / 16000.0, ed / 16000.0))
             conv = FastBatchConverter(rvc, seg, pad_sec=0.25)
             out_seg = conv.synthesize(
                 pitch, formant, index_rate, protect=protect,
                 rms_mix_rate=None, deess=0.0, eq_high_db=0.0, naturalness=nat,
+                f0_ema_ref=chunk_ema,
             )
             del conv
             n = out_seg.size

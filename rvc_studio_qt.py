@@ -2356,8 +2356,8 @@ class EngineLoader(QThread):
 class HotTaskWorker(QThread):
     done = Signal(bool, str)
 
-    def __init__(self, fn, label=""):
-        super().__init__()
+    def __init__(self, fn, label="", parent=None):
+        super().__init__(parent)
         self._fn = fn
         self._label = label
 
@@ -2374,8 +2374,8 @@ class EngineWorker(QThread):
     ready = Signal()
     failed = Signal(str)
 
-    def __init__(self, engine, values):
-        super().__init__()
+    def __init__(self, engine, values, parent=None):
+        super().__init__(parent)
         self.engine = engine
         self.values = values
 
@@ -2392,18 +2392,18 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.0.27")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.0.28")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.0.27"
+    APP_VERSION = "v3.0.28"
 
 
 class UpdateCheckWorker(QThread):
     loaded = Signal(list)
     failed = Signal(str)
 
-    def __init__(self, mirror_prefix=""):
-        super().__init__()
+    def __init__(self, mirror_prefix="", parent=None):
+        super().__init__(parent)
         self.mirror_prefix = mirror_prefix
 
     def run(self):
@@ -2422,8 +2422,8 @@ class UpdateInstallWorker(QThread):
     done = Signal(dict)
     failed = Signal(str)
 
-    def __init__(self, tag, install_dir, current_version, mirror_prefix="", zip_url=None):
-        super().__init__()
+    def __init__(self, tag, install_dir, current_version, mirror_prefix="", zip_url=None, parent=None):
+        super().__init__(parent)
         self.tag = tag
         self.install_dir = install_dir
         self.current_version = current_version
@@ -2451,8 +2451,8 @@ class BackupRestoreWorker(QThread):
     done = Signal(dict)
     failed = Signal(str)
 
-    def __init__(self, install_dir, backup_name, current_version):
-        super().__init__()
+    def __init__(self, install_dir, backup_name, current_version, parent=None):
+        super().__init__(parent)
         self.install_dir = install_dir
         self.backup_name = backup_name
         self.current_version = current_version
@@ -2501,8 +2501,12 @@ class Studio(QMainWindow):
         self.engine = None
         self._infer_device_pref = "auto"
         self.worker = None
+        self._starting = False
         self._hot_worker = None
+        self._hot_busy = False
         self._hot_pending = None
+        self._switching_model_ui = False
+        self._live_workers = []
         self._pending_formant = None
         self.sliders = {}
         self.value_edits = {}
@@ -2591,7 +2595,7 @@ class Studio(QMainWindow):
         self._hot_model_timer = QTimer(self)
         self._hot_model_timer.setSingleShot(True)
         self._hot_model_timer.timeout.connect(self._run_hot_model_switch)
-        self.refresh_devices()
+        self.refresh_devices(scan_models=False)
         self._load_settings()
         self._sync_mini_meta()
         self._setup_tray(app_icon)
@@ -2605,9 +2609,34 @@ class Studio(QMainWindow):
         self.engine_loader = EngineLoader(self)
         self.engine_loader.ready.connect(self._on_engine_ready)
         self.engine_loader.failed.connect(self._on_engine_failed)
+        self.engine_loader.finished.connect(lambda w=self.engine_loader: self._reap_worker(w))
+        self._live_workers.append(self.engine_loader)
         self.engine_loader.start()
         self._refresh_backups()
         QTimer.singleShot(2800, self._maybe_auto_check_update)
+
+    def _reap_worker(self, w):
+        """仅在 QThread.finished 后回收后台线程，彻底杜绝 0xC0000409 闪退。"""
+        if w is None:
+            return
+        try:
+            w.wait(500)
+        except Exception:
+            pass
+        if self.worker is w:
+            self.worker = None
+        if self._hot_worker is w:
+            self._hot_worker = None
+        if self._upd_worker is w:
+            self._upd_worker = None
+        if getattr(self, "engine_loader", None) is w:
+            self.engine_loader = None
+        if w in self._live_workers:
+            self._live_workers.remove(w)
+        try:
+            w.deleteLater()
+        except Exception:
+            pass
 
     def _on_engine_ready(self, engine):
         self.engine = engine
@@ -3531,22 +3560,22 @@ class Studio(QMainWindow):
     def _enqueue_hot_task(self, fn, label, status_hint=None):
         if not self.running or self.engine is None:
             return
-        if self._hot_worker is not None and self._hot_worker.isRunning():
+        if self._hot_busy:
             self._hot_pending = (fn, label, status_hint)
             return
         if status_hint and hasattr(self, "chip_status"):
             self.chip_status.setText(status_hint)
             set_widget_prop(self.chip_status, "state", "standby")
-        w = HotTaskWorker(fn, label)
+        w = HotTaskWorker(fn, label, parent=self)
         w.done.connect(self._on_hot_task_done)
+        w.finished.connect(lambda w=w: self._reap_worker(w))
+        self._live_workers.append(w)
         self._hot_worker = w
+        self._hot_busy = True
         w.start()
 
     def _on_hot_task_done(self, ok, label):
-        w = self._hot_worker
-        self._hot_worker = None
-        if w is not None:
-            w.wait(1000)
+        self._hot_busy = False
         if not ok and label:
             self.append_log("热切换失败：%s" % label)
         if self._hot_pending is not None:
@@ -3566,9 +3595,28 @@ class Studio(QMainWindow):
         pitch = self.sliders["pitch"].value()
         formant = self.sliders["formant"].value() / 100.0
         rate = self.sliders["index_rate"].value() / 100.0
+        rms = self.sliders["rms_mix_rate"].value() / 100.0
+        prot = self.sliders["protect"].value() / 100.0 if "protect" in self.sliders else 0.33
+        deess = self.sliders["deess"].value() / 100.0
+        eq_hi = self.sliders["eq_high"].value()
+        vsim = self.sliders["voice_sim"].value() / 100.0
+        nat = self.sliders["naturalness"].value() / 100.0 if "naturalness" in self.sliders else 0.0
         eng = self.engine
+
+        def _do_switch():
+            ok = eng.hot_switch_model(pth, idx, pitch, formant, rate)
+            if ok:
+                eng._apply_slider("rms_mix_rate", rms)
+                eng._apply_slider("protect", prot)
+                eng._apply_slider("deess", deess)
+                eng.set_eq_high(eq_hi)
+                eng.set_voice_sim(vsim)
+                if hasattr(eng, "set_naturalness"):
+                    eng.set_naturalness(nat)
+            return ok
+
         self._enqueue_hot_task(
-            lambda: eng.hot_switch_model(pth, idx, pitch, formant, rate),
+            _do_switch,
             "切换模型",
             "● 切换模型中…",
         )
@@ -3630,7 +3678,15 @@ class Studio(QMainWindow):
         if (switched or need_idx_init) and not self._preset_guard and hasattr(self, "index_combo"):
             self._set_index_combo_text(self._pick_index_for_model(name))
         if name and not self._preset_guard:
-            self._apply_preset(name)
+            # 运行中热切模型期间屏蔽滑块提前向旧模型下发参数/索引，待防抖后由 _run_hot_model_switch 原子生效
+            if switched and self.running:
+                self._switching_model_ui = True
+                try:
+                    self._apply_preset(name)
+                finally:
+                    self._switching_model_ui = False
+            else:
+                self._apply_preset(name)
         if hasattr(self, "lbl_hero_model"):
             disp = self._model_display_name(name)
             self.lbl_hero_model.setText(disp)
@@ -3852,10 +3908,10 @@ class Studio(QMainWindow):
         scroll.setWidget(inner)
         return scroll
 
-    def refresh_devices(self):
+    def refresh_devices(self, scan_models=True):
         import sounddevice as sd
 
-        if not self.running and self.worker is None and self.engine is not None:
+        if not self.running and (not self._starting) and self.engine is not None:
             try:
                 if hasattr(self.engine, "stop_audition_playback"):
                     self.engine.stop_audition_playback()
@@ -3879,7 +3935,8 @@ class Studio(QMainWindow):
             self.host_combo.setCurrentIndex(mme)
         self.host_combo.blockSignals(False)
         self._fill_devices()
-        self._fill_models()
+        if scan_models:
+            self._fill_models()
 
     def _fill_devices(self):
         import sounddevice as sd
@@ -4479,6 +4536,10 @@ class Studio(QMainWindow):
     def _on_slider(self, key, raw):
         if key in VOICE_PRESET_KEYS:
             self._remember_preset()
+        if key == "pitch":
+            self._sync_mini_meta()
+        if getattr(self, "_switching_model_ui", False) and key in VOICE_PRESET_KEYS:
+            return
         if key == "voice_sim":
             if self.engine is not None:
                 self.engine.set_voice_sim(raw / 100.0)
@@ -4496,8 +4557,6 @@ class Studio(QMainWindow):
                 self.sliders["input_gain"].value() / 100.0,
                 self.sliders["output_gain"].value() / 100.0,
             )
-        if key == "pitch":
-            self._sync_mini_meta()
         if key in BUFFER_KEYS:
             self._sync_latency_preset()
             if self.running:
@@ -4517,8 +4576,9 @@ class Studio(QMainWindow):
                 idx_path = self._abs_index()
                 if idx_path and os.path.isfile(idx_path):
                     eng = self.engine
+                    rate_val = raw / 100.0
                     self._enqueue_hot_task(
-                        lambda: eng.hot_switch_index(idx_path, self.sliders["index_rate"].value() / 100.0),
+                        lambda p=idx_path, r=rate_val: eng.hot_switch_index(p, r),
                         "加载索引",
                         "● 加载索引中…",
                     )
@@ -5056,6 +5116,7 @@ class Studio(QMainWindow):
         if data is None:
             if primary_error is not None:
                 self.append_log("设置文件读取失败，将使用默认设置：%s" % primary_error)
+            self._fill_models()
             return
 
         self.model_presets = data.get("model_presets") or {}
@@ -5088,10 +5149,7 @@ class Studio(QMainWindow):
 
         self._preset_guard = True
         try:
-            if self.extra_model_dirs:
-                self._fill_models()
-            else:
-                self._rebuild_model_list()
+            self._fill_models()
             set_combo(self.pth_combo, data.get("pth"), True)
             self._current_model = self.pth_combo.currentText().strip()
             saved_idx = data.get("index")
@@ -5102,8 +5160,10 @@ class Studio(QMainWindow):
             self._on_index_changed(self.index_combo.currentText(), from_model_switch=True)
         finally:
             self._preset_guard = False
+        prev_host = self.host_combo.currentText()
         set_combo(self.host_combo, data.get("host"), False)
-        self._fill_devices()
+        if self.host_combo.currentText() != prev_host:
+            self._fill_devices()
         set_combo(self.in_combo, data.get("input"), True)
         set_combo(self.out_combo, data.get("output"), True)
         if hasattr(self, "monitor_combo"):
@@ -5249,7 +5309,7 @@ class Studio(QMainWindow):
         return v
 
     def start_engine(self):
-        if self.running or self.worker is not None:
+        if self.running or self._starting:
             return
         if self.engine is None:
             self.append_log("引擎还在加载，请稍候…")
@@ -5282,19 +5342,18 @@ class Studio(QMainWindow):
         self.append_log("加载模型 %s …" % os.path.basename(values["pth_path"]))
         self.btn_start.setEnabled(False)
         self.btn_start.setText("正在启动…")
-        self.worker = EngineWorker(eng, values)
-        self.worker.log.connect(self.append_log)
-        self.worker.ready.connect(self._on_ready)
-        self.worker.failed.connect(self._on_failed)
-        self.worker.finished.connect(self._on_worker_finished)
-        self.worker.start()
-
-    def _on_worker_finished(self):
-        worker, self.worker = self.worker, None
-        if worker is not None:
-            worker.wait(3000)
+        self._starting = True
+        w = EngineWorker(eng, values, parent=self)
+        w.log.connect(self.append_log)
+        w.ready.connect(self._on_ready)
+        w.failed.connect(self._on_failed)
+        w.finished.connect(lambda w=w: self._reap_worker(w))
+        self._live_workers.append(w)
+        self.worker = w
+        w.start()
 
     def _on_ready(self):
+        self._starting = False
         self.running = True
         self._last_scope_seq = -1
         self._in_rms_q = []
@@ -5306,6 +5365,7 @@ class Studio(QMainWindow):
         self._poll_status()
 
     def _on_failed(self, message):
+        self._starting = False
         self.running = False
         self._active_route = None
         self._apply_run_ui(False, "● 启动失败")
@@ -5504,16 +5564,15 @@ class Studio(QMainWindow):
         self._set_upd_busy(True)
         if not silent and hasattr(self, "lbl_upd_status"):
             self.lbl_upd_status.setText("正在连接 GitHub 拉取发布版本列表…")
-        w = UpdateCheckWorker(mirror_prefix=mirror)
+        w = UpdateCheckWorker(mirror_prefix=mirror, parent=self)
         w.loaded.connect(lambda items, s=silent: self._on_releases_loaded(items, s))
         w.failed.connect(lambda err, s=silent: self._on_releases_failed(err, s))
+        w.finished.connect(lambda w=w: self._reap_worker(w))
+        self._live_workers.append(w)
         self._upd_worker = w
         w.start()
 
     def _on_releases_loaded(self, items, silent):
-        w, self._upd_worker = self._upd_worker, None
-        if w is not None:
-            w.wait(1000)
         self._releases = list(items or [])
         self._set_upd_busy(False)
         if not self._releases:
@@ -5551,9 +5610,6 @@ class Studio(QMainWindow):
             self.append_log("检测到新版本 %s（当前 %s），可在「音频设备 → 版本与自动更新」一键升级" % (latest, APP_VERSION))
 
     def _on_releases_failed(self, err, silent):
-        w, self._upd_worker = self._upd_worker, None
-        if w is not None:
-            w.wait(1000)
         self._set_upd_busy(False)
         if not silent:
             if hasattr(self, "lbl_upd_status"):
@@ -5614,11 +5670,14 @@ class Studio(QMainWindow):
         w = UpdateInstallWorker(
             tag, self._app_install_dir(), APP_VERSION,
             mirror_prefix=mirror, zip_url=(rel.get("zip_url") if rel else None),
+            parent=self,
         )
         w.stage.connect(lambda s: hasattr(self, "lbl_upd_status") and self.lbl_upd_status.setText(s))
         w.progress.connect(self._on_update_progress)
         w.done.connect(self._on_update_installed)
         w.failed.connect(self._on_update_install_failed)
+        w.finished.connect(lambda w=w: self._reap_worker(w))
+        self._live_workers.append(w)
         self._upd_worker = w
         w.start()
 
@@ -5632,9 +5691,6 @@ class Studio(QMainWindow):
             self.lbl_upd_status.setText("正在下载更新包… %.1f KB" % (done / 1024.0))
 
     def _on_update_installed(self, res):
-        w, self._upd_worker = self._upd_worker, None
-        if w is not None:
-            w.wait(1000)
         self._set_upd_busy(False)
         self._refresh_backups()
         tag = res.get("tag", "")
@@ -5651,9 +5707,6 @@ class Studio(QMainWindow):
             self._restart_self()
 
     def _on_update_install_failed(self, err):
-        w, self._upd_worker = self._upd_worker, None
-        if w is not None:
-            w.wait(1000)
         self._set_upd_busy(False)
         self.lbl_upd_status.setText("版本切换失败：%s" % err)
         self.append_log("版本切换失败：%s" % err)
@@ -5678,16 +5731,15 @@ class Studio(QMainWindow):
         self._save_settings()
         self._set_upd_busy(True)
         self.lbl_upd_status.setText("正在校验并恢复备份 %s …" % bname)
-        w = BackupRestoreWorker(self._app_install_dir(), bname, APP_VERSION)
+        w = BackupRestoreWorker(self._app_install_dir(), bname, APP_VERSION, parent=self)
         w.done.connect(self._on_backup_restored)
         w.failed.connect(self._on_update_install_failed)
+        w.finished.connect(lambda w=w: self._reap_worker(w))
+        self._live_workers.append(w)
         self._upd_worker = w
         w.start()
 
     def _on_backup_restored(self, res):
-        w, self._upd_worker = self._upd_worker, None
-        if w is not None:
-            w.wait(1000)
         self._set_upd_busy(False)
         ver = res.get("version") or res.get("backup_name", "")
         self.lbl_upd_status.setText("已恢复备份 %s，重启客户端生效" % ver)
@@ -5798,20 +5850,11 @@ class Studio(QMainWindow):
                 self.mini_bar.close()
             except Exception:
                 pass
-        # 先等待后台启动/热切线程退出，再无条件停流，彻底杜绝预热期间关闭导致声卡流泄漏
-        if self.worker is not None:
+        # 先等待全部后台线程（含引擎预加载、启动、热切与更新检查）退出，再无条件停流，杜绝析构闪退与流泄漏
+        for w in list(getattr(self, "_live_workers", ())):
             try:
-                self.worker.wait(5000)
-            except Exception:
-                pass
-        if getattr(self, "_hot_worker", None) is not None:
-            try:
-                self._hot_worker.wait(3000)
-            except Exception:
-                pass
-        if getattr(self, "_upd_worker", None) is not None:
-            try:
-                self._upd_worker.wait(3000)
+                if w is not None and w.isRunning():
+                    w.wait(10000)
             except Exception:
                 pass
         if self.running:

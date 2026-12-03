@@ -23,15 +23,86 @@ import torch.nn.functional as F
 from torchaudio.transforms import Resample
 
 from infer import rtrvc as rvc_for_realtime
-from infer.hubert import extract_hubert_features, load_hubert_model
 from tools.cuda_graph import run_cuda_graph
+
+try:
+    from infer.hubert import (
+        extract_hubert_features as _hf_extract_hubert_features,
+        load_hubert_model as _hf_load_hubert_model,
+    )
+    _HAS_INFER_HUBERT = True
+except ModuleNotFoundError as _hubert_imp_err:
+    if "infer.hubert" not in str(_hubert_imp_err):
+        raise
+    _hf_extract_hubert_features = None
+    _hf_load_hubert_model = None
+    _HAS_INFER_HUBERT = False
 
 # 默认 FP16 显存上限（256 MB ≈ 17.5 万条 768 维特征，约对应 512 MB 磁盘 .index）
 GPU_INDEX_MAX_BYTES = 256 * 1024 * 1024
+# Flow 滑动一致隐变量环形白噪表长度（4096 帧 ≈ 41 秒，零逐块 CPU RNG 与 H2D 拷贝）
+_FLOW_NOISE_RING = 4096
+_FLOW_NOISE_PAD = 1024
 # 预生成 65536 采样高保真高斯白噪表，供 SineGen 在 CUDA Graph 内零 Philox RNG 复用（彻底避免双卡切卡 Offset increment 报错）
 _SINEGEN_NOISE_CPU = torch.from_numpy(
     np.random.default_rng(1337).standard_normal(65536).astype(np.float32)
 )
+
+
+def _find_fairseq_hubert_path():
+    roots = [os.getcwd(), os.path.dirname(os.path.dirname(os.path.abspath(__file__)))]
+    for root in roots:
+        cand = os.path.join(root, "assets", "hubert", "hubert_base.pt")
+        if os.path.isfile(cand):
+            return cand
+    return os.path.join("assets", "hubert", "hubert_base.pt")
+
+
+def load_hubert_model(device, is_half=False):
+    """加载 HuBERT 底座：优先新版 Transformers (infer.hubert)，自动回退老版 fairseq 整合包。"""
+    if _HAS_INFER_HUBERT and _hf_load_hubert_model is not None:
+        return _hf_load_hubert_model(device, is_half)
+    hubert_pt = _find_fairseq_hubert_path()
+    if not os.path.isfile(hubert_pt):
+        raise RuntimeError(
+            "当前整合包缺少新版 HuBERT 模块（infer/hubert.py），也未找到老版底座 %s。\n"
+            "请确认已将客户端平铺覆盖进完整的原版 RVC 根目录，或升级至最新版原版 RVC 整合包。"
+            % hubert_pt
+        )
+    try:
+        from fairseq import checkpoint_utils
+    except Exception as exc:
+        raise RuntimeError(
+            "当前整合包缺少 infer/hubert.py 且环境中未安装 fairseq（%s: %s），无法加载 HuBERT。\n"
+            "建议下载最新版原版 RVC 整合包（含 assets/hubert_base 与 infer/hubert.py）后覆盖客户端。"
+            % (type(exc).__name__, exc)
+        )
+    with _torch_load_compat():
+        models, _, _ = checkpoint_utils.load_model_ensemble_and_task([hubert_pt], suffix="")
+    model = models[0].to(device)
+    model = model.half() if is_half else model.float()
+    model.eval()
+    model._rvc_hubert_backend = "fairseq"
+    return model
+
+
+def extract_hubert_features(model, source, version, padding_mask=None):
+    """提取 RVC v1/v2 HuBERT 特征，同时兼容新版 Transformers 与老版 fairseq 底座。"""
+    is_fairseq = (
+        getattr(model, "_rvc_hubert_backend", "") == "fairseq"
+        or (not _HAS_INFER_HUBERT)
+        or hasattr(model, "extract_features")
+    )
+    if not is_fairseq and _hf_extract_hubert_features is not None:
+        return _hf_extract_hubert_features(model, source, version, padding_mask=padding_mask)
+    if padding_mask is None:
+        padding_mask = torch.zeros(source.shape, dtype=torch.bool, device=source.device)
+    logits = model.extract_features(
+        source=source,
+        padding_mask=padding_mask,
+        output_layer=9 if version == "v1" else 12,
+    )
+    return model.final_proj(logits[0]) if version == "v1" else logits[0]
 
 
 @contextlib.contextmanager
@@ -65,9 +136,13 @@ def _diagnose_rvc_load_error(pth_path, device, hubert_missing=False):
     if os.path.getsize(p) < 1024:
         return "模型文件过小或损坏（%d 字节）：%s" % (os.path.getsize(p), p)
     if hubert_missing:
-        hubert_p = os.path.join("assets", "hubert", "hubert_base.pt")
-        if not os.path.isfile(hubert_p):
-            return "缺少底座模型 assets/hubert/hubert_base.pt，请确认已将客户端放进完整的原版 RVC 根目录"
+        hubert_hf = os.path.join("assets", "hubert_base", "config.json")
+        hubert_pt = _find_fairseq_hubert_path()
+        if (not os.path.isfile(hubert_hf)) and (not os.path.isfile(hubert_pt)):
+            return (
+                "缺少 HuBERT 底座模型（未找到 assets/hubert_base 或 assets/hubert/hubert_base.pt），"
+                "请确认已将客户端平铺覆盖进完整的原版 RVC 根目录"
+            )
     try:
         with _torch_load_compat():
             cpt = torch.load(p, map_location="cpu")
@@ -391,14 +466,14 @@ class FastRVC(rvc_for_realtime.RVC):
         # 仍通过 is_half=False 代理配置让 net_g 保留原生 23-bit FP32 权重（零修改上游 infer/rtrvc.py）。
         fp32_cfg = types.SimpleNamespace(device=config.device, is_half=False)
         with _torch_load_compat():
-            if want_half:
+            if want_half or (not _HAS_INFER_HUBERT):
                 seed_rvc = last_rvc
                 if seed_rvc is None:
-                    hubert_model = load_hubert_model(config.device, True)
+                    hubert_model = load_hubert_model(config.device, want_half)
                     seed_rvc = types.SimpleNamespace(model=hubert_model, pth_path="")
                 super().__init__(key, formant, pth_path, index_path, 0.0, fp32_cfg, seed_rvc)
                 self.config = config
-                self.is_half = True
+                self.is_half = bool(want_half)
             else:
                 super().__init__(key, formant, pth_path, index_path, 0.0, fp32_cfg, last_rvc)
                 self.config = config
@@ -434,12 +509,15 @@ class FastRVC(rvc_for_realtime.RVC):
 
         inter_ch = int(getattr(getattr(self.net_g, "enc_p", None), "out_channels", 192))
         self._cpu_rng = np.random.default_rng()
-        prev_nz = getattr(last_rvc, "cache_noise_z", None) if last_rvc is not None else None
-        if prev_nz is not None and tuple(prev_nz.shape) == (1, inter_ch, 1024):
-            self.cache_noise_z = prev_nz.to(device=self.device, dtype=torch.float32)
+        ring_total = _FLOW_NOISE_RING + _FLOW_NOISE_PAD
+        prev_ring = getattr(last_rvc, "_noise_ring", None) if last_rvc is not None else None
+        if prev_ring is not None and tuple(prev_ring.shape) == (1, inter_ch, ring_total):
+            self._noise_ring = prev_ring.to(device=self.device, dtype=torch.float32)
+            self._noise_cursor = int(getattr(last_rvc, "_noise_cursor", 0)) % _FLOW_NOISE_RING
         else:
-            init_nz = self._cpu_rng.standard_normal((1, inter_ch, 1024)).astype(np.float32)
-            self.cache_noise_z = torch.from_numpy(init_nz).to(device=self.device, dtype=torch.float32)
+            self._noise_ring = self._build_noise_ring(inter_ch)
+            self._noise_cursor = 0
+        self.cache_noise_z = self._noise_ring[:, :, :_FLOW_NOISE_PAD]
         # 缓存常驻 GPU 常量张量，消除每块 CPU->GPU 拷贝与隐式同步
         self._sid_tensor = torch.zeros(1, device=self.device, dtype=torch.long)
         self._plen_cache = {}
@@ -665,18 +743,30 @@ class FastRVC(rvc_for_realtime.RVC):
         out = np.asarray(f0, dtype=np.float32)
         if out.size < 4 or x_16k is None:
             return out
-        x_np = x_16k.detach().float().cpu().numpy() if torch.is_tensor(x_16k) else np.asarray(x_16k, dtype=np.float32)
-        x_np = x_np.reshape(-1)
-        n_f = min(out.size, x_np.size // 160)
-        if n_f < 4:
-            return out
-        frm = np.sqrt(np.mean(x_np[: n_f * 160].reshape(n_f, 160) ** 2, axis=1) + 1e-12)
+        if torch.is_tensor(x_16k):
+            x_1d = x_16k.detach().float().reshape(-1)
+            n_f = min(out.size, int(x_1d.shape[0]) // 160)
+            if n_f < 4:
+                return out
+            frm = (
+                torch.sqrt(
+                    x_1d[: n_f * 160].view(n_f, 160).square().mean(dim=1) + 1e-12
+                )
+                .cpu()
+                .numpy()
+            )
+        else:
+            x_np = np.asarray(x_16k, dtype=np.float32).reshape(-1)
+            n_f = min(out.size, x_np.size // 160)
+            if n_f < 4:
+                return out
+            frm = np.sqrt(np.mean(x_np[: n_f * 160].reshape(n_f, 160) ** 2, axis=1) + 1e-12)
         p90 = float(np.percentile(frm, 90))
         ema = getattr(self, "_active_rms_ema", None)
         if ema is None or p90 > ema:
             ema = p90 if ema is None else (0.70 * ema + 0.30 * p90)
         else:
-            ema = max(p90, 0.98 * ema)
+            ema = max(p90, 0.94 * ema)
         self._active_rms_ema = float(ema)
         thr = max(1e-4, 0.08 * ema)
         quiet = frm < thr
@@ -723,12 +813,22 @@ class FastRVC(rvc_for_realtime.RVC):
         self.last_f0_gated_frames = gated
         return self._finalize_f0(f0, f0_up_key)
 
+    def _build_noise_ring(self, inter_ch):
+        """一次性生成带尾部环绕镜像的 GPU 高斯白噪表（零逐块 CPU RNG 与 H2D 拷贝，兼容 CUDA Graph）。"""
+        base = self._cpu_rng.standard_normal((1, inter_ch, _FLOW_NOISE_RING)).astype(np.float32)
+        ring = np.concatenate((base, base[:, :, :_FLOW_NOISE_PAD]), axis=2)
+        return torch.from_numpy(ring).to(device=self.device, dtype=torch.float32)
+
     def reset_flow_noise(self):
-        """使用 CPU RNG 刷新 Flow 隐变量噪声缓冲，避免触发次卡 CUDA Philox 捕获冲突。"""
-        if getattr(self, "cache_noise_z", None) is None:
+        """刷新 Flow 隐变量环形白噪表与动态统计状态（避免预热正弦波污染首句声线）。"""
+        self._f0_ema_semi = None
+        self._active_rms_ema = None
+        self._conf_pitch_ref_semi = None
+        self._conf_ref_stale_blocks = 0
+        ring = getattr(self, "_noise_ring", None)
+        if ring is None:
             return
-        fresh = self._cpu_rng.standard_normal(tuple(self.cache_noise_z.shape)).astype(np.float32)
-        self.cache_noise_z.copy_(torch.from_numpy(fresh).to(device=self.device, dtype=torch.float32))
+        self._noise_cursor = int(self._cpu_rng.integers(0, _FLOW_NOISE_RING))
 
     def get_f0_fcpe(self, x, f0_up_key):
         if not hasattr(self, "model_fcpe"):
@@ -826,16 +926,19 @@ class FastRVC(rvc_for_realtime.RVC):
             pitchff = torch.where(cache_pitchf > 0.0, 1.0, prot).unsqueeze(-1).to(feats.dtype)
             feats = feats * pitchff + feats0 * (1.0 - pitchff)
 
-        self.cache_noise_z[:, :, :-shift] = self.cache_noise_z[:, :, shift:].clone()
-        new_nz = self._cpu_rng.standard_normal((1, self.cache_noise_z.shape[1], shift)).astype(np.float32)
-        self.cache_noise_z[:, :, -shift:].copy_(torch.from_numpy(new_nz).to(device=self.device, dtype=torch.float32))
         sh_v, rl_v, rl2_v = int(skip_head), int(return_length), int(return_length2)
         flow_head = max(sh_v - 24, 0)
         flow_len = p_len - flow_head
-        if getattr(self, "coherent_flow_noise", True):
-            noise_z = self.cache_noise_z[:, :, -flow_len:].contiguous()
+        self._noise_cursor = (int(getattr(self, "_noise_cursor", 0)) + shift) % _FLOW_NOISE_RING
+        if flow_len <= _FLOW_NOISE_PAD:
+            start_nz = (
+                self._noise_cursor
+                if getattr(self, "coherent_flow_noise", True)
+                else int(self._cpu_rng.integers(0, _FLOW_NOISE_RING))
+            )
+            noise_z = self._noise_ring[:, :, start_nz : start_nz + flow_len].contiguous()
         else:
-            rnd = self._cpu_rng.standard_normal((1, self.cache_noise_z.shape[1], flow_len)).astype(np.float32)
+            rnd = self._cpu_rng.standard_normal((1, self._noise_ring.shape[1], flow_len)).astype(np.float32)
             noise_z = torch.from_numpy(rnd).to(device=self.device, dtype=torch.float32)
         nat = float(getattr(self, "naturalness", 0.0) or 0.0)
         if nat > 0.005:

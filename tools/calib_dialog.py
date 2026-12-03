@@ -79,24 +79,27 @@ class CalibRunWorker(QThread):
         self.rvc_dir = rvc_dir
 
     def _ensure_rvc(self):
-        """复用已加载且匹配当前模型的 FastRVC，否则按当前推理显卡安全加载一份。"""
+        """复用已加载且匹配当前模型与设备的 FastRVC，否则按当前推理设备安全加载一份。"""
         from configs.config import Config
         from tools.fast_rtrvc import FastRVC
 
         eng = self.engine
+        cfg = getattr(eng, "rvc_config", None) or getattr(eng, "config", None) if eng is not None else None
+        if cfg is None:
+            cfg = Config()
         cur_rvc = getattr(eng, "rvc", None) if eng is not None else None
         pth_norm = os.path.normcase(os.path.abspath(self.pth_path))
         idx_norm = os.path.normcase(os.path.abspath(self.index_path)) if self.index_path else ""
         if cur_rvc is not None and getattr(cur_rvc, "pth_path", ""):
+            same_dev = str(getattr(cur_rvc, "device", "")) == str(getattr(cfg, "device", ""))
             same_pth = os.path.normcase(os.path.abspath(cur_rvc.pth_path)) == pth_norm
             cur_idx = getattr(cur_rvc, "_index_bundle", None)
             cur_idx_p = os.path.normcase(os.path.abspath(cur_idx.path)) if (cur_idx and cur_idx.path) else ""
-            if same_pth and (not idx_norm or cur_idx_p == idx_norm):
+            if same_dev and same_pth and (not idx_norm or cur_idx_p == idx_norm):
                 return cur_rvc, False
         self.progress.emit(4, "正在加载当前声线模型…")
-        cfg = getattr(eng, "config", None) if eng is not None else None
-        if cfg is None:
-            cfg = Config()
+        if eng is not None and hasattr(eng, "_activate_cuda_device"):
+            eng._activate_cuda_device(cfg.device)
         has_idx = bool(self.index_path and os.path.isfile(self.index_path))
         rvc = FastRVC(
             0, 0.0, self.pth_path, self.index_path if has_idx else "",
@@ -105,12 +108,14 @@ class CalibRunWorker(QThread):
         return rvc, True
 
     def run(self):
+        rvc = None
+        loaded_new = False
         try:
             ref_wav, ref_sr = None, None
             if self.ref_path:
                 self.progress.emit(3, "读取模型参考原声…")
                 ref_wav, ref_sr = cal.load_audio_mono(self.ref_path, target_sr=48000, rvc_dir=self.rvc_dir)
-            rvc, _loaded_new = self._ensure_rvc()
+            rvc, loaded_new = self._ensure_rvc()
             res = cal.run_calibration(
                 rvc,
                 self.user_wav,
@@ -124,6 +129,17 @@ class CalibRunWorker(QThread):
             self.finished_ok.emit(res)
         except Exception as exc:
             self.failed.emit("%s: %s" % (type(exc).__name__, exc))
+        finally:
+            if loaded_new and rvc is not None:
+                try:
+                    from rvc_engine import VoiceEngine
+                    from tools.cuda_graph import empty_cuda_cache_safely
+
+                    cur_rvc = getattr(self.engine, "rvc", None) if self.engine is not None else None
+                    VoiceEngine._release_old_rvc(rvc, cur_rvc)
+                    empty_cuda_cache_safely(getattr(rvc, "device", None))
+                except Exception:
+                    pass
 
 
 class _RefDropBox(QFrame):

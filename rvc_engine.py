@@ -21,12 +21,12 @@ import sounddevice as sd
 import torch
 import torch.nn.functional as F
 import torchaudio.transforms as tat
-from scipy.signal import butter, lfilter, sosfilt
+from scipy.signal import butter, lfilter, resample_poly, sosfilt
 
 from configs.config import Config
 from infer import rtrvc as rvc_for_realtime
 from tools.cuda_graph import clear_cuda_graph_cache, cuda_graph_enabled, run_cuda_graph
-from tools.fast_rtrvc import FastRVC, create_rmvpe_model, load_index_bundle
+from tools.fast_rtrvc import FastRVC, _torch_load_compat, create_rmvpe_model, load_index_bundle
 from tools.file_io import read_text
 from tools.gtcrn_denoiser import GTCRNDenoiser, create_gtcrn_denoiser
 from tools.torchgate import TorchGate
@@ -222,9 +222,13 @@ class VoiceEngine:
             os.path.dirname(os.path.abspath(__file__)), "configs", "config.json")
         self.cfg = EngineConfig()
         self.rvc_config = Config()
-        self._default_rvc_device = str(getattr(self.rvc_config, "device", "cpu"))
+        # 保留原始 device 对象（DirectML 必须传入 torch_directml.device 对象，强转 str("privateuseone:0") 会报错）
+        self._default_rvc_device = getattr(self.rvc_config, "device", "cpu")
         self._default_rvc_is_half = bool(getattr(self.rvc_config, "is_half", False))
-        self._default_rvc_dml = bool(getattr(self.rvc_config, "dml", False))
+        self._default_rvc_dml = bool(
+            getattr(self.rvc_config, "dml", False)
+            or "privateuseone" in str(self._default_rvc_device).lower()
+        )
         self.infer_device_pref = "auto"
         self.function = "vc"
         self._last_fn = "vc"
@@ -345,7 +349,8 @@ class VoiceEngine:
         self.sola_search_frame = None
         self._sola_has_energy = False
         self._zero_block = None
-        self.update_devices()
+        # 首次初始化不强行 sd._terminate()，避免与主线程 PortAudio 设备查询发生跨线程竞态
+        self.update_devices(reinit=False)
 
     # ---------- 日志 ----------
     def on_log(self, callback):
@@ -405,30 +410,39 @@ class VoiceEngine:
                 self._logger.exception("failed to write crash log: %s", path)
                 continue
 
-    def _handle_callback_error(self):
+    def _handle_callback_error(self, from_pa_callback=False):
         text = traceback.format_exc()
-        self._logger.error("audio callback failed:\n%s", text)
         self._faulted = True
         self._running = False
         lines = [ln for ln in text.strip().splitlines() if ln.strip()]
         self.last_error = (lines[-1] if lines else "音频回调异常")[:300]
-        if "CUDA" in text or "illegal memory" in text:
+        is_cuda_err = ("CUDA" in text) or ("illegal memory" in text)
+        if is_cuda_err:
             self.cuda_faulted = True
-            try:
-                from tools.cuda_graph import disable_cuda_graphs
 
-                disable_cuda_graphs("audio callback CUDA error")
-            except Exception:
-                self._logger.exception("failed to disable CUDA Graph after callback error")
-            self._log("CUDA 出错，本次运行已关闭 CUDA Graph")
-        self._write_crash_log(text)
-        cb = self._error_cb
-        if cb is not None:
-            try:
-                cb(self.last_error, bool(self.cuda_faulted))
-            except Exception:
-                self._logger.exception("engine error callback failed")
-        threading.Thread(target=self._deferred_stop, daemon=True).start()
+        def _report_and_stop():
+            self._logger.error("audio callback failed:\n%s", text)
+            if is_cuda_err:
+                try:
+                    from tools.cuda_graph import disable_cuda_graphs
+
+                    disable_cuda_graphs("audio callback CUDA error")
+                except Exception:
+                    self._logger.exception("failed to disable CUDA Graph after callback error")
+                self._log("CUDA 出错，本次运行已关闭 CUDA Graph")
+            self._write_crash_log(text)
+            cb = self._error_cb
+            if cb is not None:
+                try:
+                    cb(self.last_error, bool(self.cuda_faulted))
+                except Exception:
+                    self._logger.exception("engine error callback failed")
+            self._deferred_stop()
+
+        # 统一交由后台 Python 线程记录日志、发射 UI 信号并异步停流：
+        # 1) 严禁在 PortAudio C 回调线程内直接 emit Qt 信号（防 0xC0000409）
+        # 2) 避免 _worker_loop 持 _cb_lock 时同步调用 stop_stream() 造成自死锁
+        threading.Thread(target=_report_and_stop, name="rvc-cb-err", daemon=True).start()
 
     def _deferred_stop(self):
         # 不能在声卡回调线程里直接 abort/close 流
@@ -486,7 +500,7 @@ class VoiceEngine:
 
     @staticmethod
     def list_infer_devices():
-        """列举可用推理设备：自动默认、全部 CUDA 显卡（含显存容量）与 CPU 应急。"""
+        """列举可用推理设备：自动默认、全部 CUDA / DirectML 显卡与 CPU 应急。"""
         items = [("auto", "自动选择（默认最佳显卡）")]
         try:
             if torch.cuda.is_available():
@@ -494,6 +508,20 @@ class VoiceEngine:
                     name = torch.cuda.get_device_name(i)
                     vram_gb = torch.cuda.get_device_properties(i).total_memory / (1024 ** 3)
                     items.append(("cuda:%d" % i, "GPU %d · %s (%.1f GB)" % (i, name, vram_gb)))
+        except Exception:
+            pass
+        try:
+            import torch_directml
+
+            dml_n = int(getattr(torch_directml, "device_count", lambda: 1)())
+            for i in range(max(1, dml_n)):
+                dname = ""
+                try:
+                    dname = str(torch_directml.device_name(i) or "").strip()
+                except Exception:
+                    dname = ""
+                lbl = "DirectML GPU %d · %s" % (i, dname) if dname else ("DirectML GPU %d (AMD/Intel)" % i)
+                items.append(("dml:%d" % i, lbl))
         except Exception:
             pass
         items.append(("cpu", "CPU（无独显应急 · 延迟较高）"))
@@ -515,6 +543,17 @@ class VoiceEngine:
                 return "GPU %d · %s" % (idx, torch.cuda.get_device_name(idx))
             except Exception:
                 return s
+        if "privateuseone" in s.lower():
+            try:
+                import torch_directml
+
+                idx = int(s.split(":", 1)[1]) if ":" in s else int(torch_directml.default_device())
+                dname = str(torch_directml.device_name(idx) or "").strip()
+                if dname:
+                    return "DirectML · %s" % dname
+            except Exception:
+                pass
+            return "DirectML GPU (AMD/Intel)"
         return "CPU" if s.lower() == "cpu" else s
 
     def apply_infer_device(self, spec="auto"):
@@ -528,6 +567,15 @@ class VoiceEngine:
         target_dml = self._default_rvc_dml
         if pref.lower() == "cpu":
             target_dev, target_half, target_dml = "cpu", False, False
+        elif pref.lower().startswith("dml"):
+            try:
+                import torch_directml
+
+                idx = int(pref.split(":", 1)[1]) if ":" in pref else int(torch_directml.default_device())
+                target_dev = torch_directml.device(idx)
+                target_half, target_dml = False, True
+            except Exception:
+                self._log("DirectML 设备 %s 不可用，已回退默认设备：%s", pref, self._describe_device(target_dev))
         elif pref.lower().startswith("cuda"):
             try:
                 idx = int(pref.split(":", 1)[1]) if ":" in pref else 0
@@ -544,12 +592,14 @@ class VoiceEngine:
                     self._log("指定显卡 %s 不可用，已回退默认设备：%s", pref, self._describe_device(target_dev))
             except Exception:
                 self._log("解析推理设备 %s 失败，已回退默认设备", pref)
-        old_dev = str(getattr(self.rvc_config, "device", ""))
+        old_dev = getattr(self.rvc_config, "device", "")
+        old_dev_str = str(old_dev)
+        target_dev_str = str(target_dev)
         self.rvc_config.device = target_dev
         self.rvc_config.is_half = bool(target_half)
         self.rvc_config.dtype = torch.float16 if target_half else torch.float32
         self.rvc_config.dml = bool(target_dml)
-        if old_dev != target_dev:
+        if old_dev_str != target_dev_str:
             self._release_old_rvc(getattr(self, "rvc", None))
             self.rvc = None
             for attr in ("resampler", "resampler2"):
@@ -565,10 +615,10 @@ class VoiceEngine:
                 configure_cuda_graph(target_dev)
             except Exception:
                 pass
-            self._log("推理设备已切换为：%s（%s）", self._describe_device(target_dev), target_dev)
+            self._log("推理设备已切换为：%s（%s）", self._describe_device(target_dev), target_dev_str)
         else:
             self._activate_cuda_device(target_dev)
-        return target_dev
+        return target_dev_str
 
     def status(self):
         delay = 0.0
@@ -817,6 +867,10 @@ class VoiceEngine:
         def _resample(sig, src_sr, dst_sr):
             if dst_sr <= 0 or dst_sr == src_sr:
                 return sig, src_sr
+            g = math.gcd(int(src_sr), int(dst_sr))
+            up, down = int(dst_sr) // g, int(src_sr) // g
+            if up <= 64 and down <= 64:
+                return resample_poly(sig, up, down).astype(np.float32, copy=False), dst_sr
             n_new = max(1, int(round(sig.size * float(dst_sr) / float(src_sr))))
             out = np.interp(
                 np.linspace(0.0, sig.size - 1, n_new, dtype=np.float32),
@@ -1470,7 +1524,8 @@ class VoiceEngine:
                 elif method == "fcpe" and not hasattr(rvc, "model_fcpe"):
                     from infer.fcpe import FCPEInfer
 
-                    m = FCPEInfer(rvc.device)
+                    with _torch_load_compat():
+                        m = FCPEInfer(rvc.device)
                     with self._cb_lock:
                         if self.rvc is rvc:
                             rvc.model_fcpe = m
@@ -1876,6 +1931,10 @@ class VoiceEngine:
             if hasattr(self.rvc, "_conf_pitch_ref_semi"):
                 self.rvc._conf_pitch_ref_semi = None
                 self.rvc._conf_ref_stale_blocks = 0
+            if hasattr(self.rvc, "_f0_ema_semi"):
+                self.rvc._f0_ema_semi = None
+            if hasattr(self.rvc, "_active_rms_ema"):
+                self.rvc._active_rms_ema = None
             if hasattr(self.rvc, "reset_flow_noise"):
                 self.rvc.reset_flow_noise()
             elif hasattr(self.rvc, "cache_noise_z") and self.rvc.cache_noise_z is not None:
@@ -2075,7 +2134,7 @@ class VoiceEngine:
                 outdata.fill(0.0)
             except Exception:
                 pass
-            self._handle_callback_error()
+            self._handle_callback_error(from_pa_callback=True)
 
     def _worker_loop(self):
         """独立 GPU 推理工作线程：消费 block_frame 输入块、产出变声块并防时钟漂移积压。"""
@@ -2402,13 +2461,14 @@ class VoiceEngine:
         return y
 
 
-    def update_devices(self, hostapi_name=None):
+    def update_devices(self, hostapi_name=None, reinit=True):
         """获取设备列表（按指定音频接口 Host API 刷新输入/输出设备映射）。"""
         if self.stream is not None:
             self.stop_stream()
         self._running = False
-        sd._terminate()
-        sd._initialize()
+        if reinit:
+            sd._terminate()
+            sd._initialize()
         devices = sd.query_devices()
         hostapis = sd.query_hostapis()
         for hostapi in hostapis:

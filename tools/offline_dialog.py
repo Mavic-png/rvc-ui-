@@ -102,27 +102,33 @@ class OfflineConvertWorker(QThread):
         from tools.fast_rtrvc import FastRVC
 
         eng = self.engine
+        cfg = getattr(eng, "rvc_config", None) or getattr(eng, "config", None) if eng is not None else None
+        if cfg is None:
+            cfg = Config()
         cur_rvc = getattr(eng, "rvc", None) if eng is not None else None
         pth_norm = os.path.normcase(os.path.abspath(self.pth_path))
         idx_norm = os.path.normcase(os.path.abspath(self.index_path)) if self.index_path else ""
         need_idx = bool(idx_norm and os.path.isfile(self.index_path) and float(self.params.get("index_rate", 0)) > 0)
         if cur_rvc is not None and getattr(cur_rvc, "pth_path", ""):
+            same_dev = str(getattr(cur_rvc, "device", "")) == str(getattr(cfg, "device", ""))
             same_pth = os.path.normcase(os.path.abspath(cur_rvc.pth_path)) == pth_norm
             cur_idx = getattr(cur_rvc, "_index_bundle", None)
             cur_idx_p = os.path.normcase(os.path.abspath(cur_idx.path)) if (cur_idx and cur_idx.path) else ""
-            if same_pth and ((not need_idx) or cur_idx_p == idx_norm):
-                return cur_rvc
+            if same_dev and same_pth and ((not need_idx) or cur_idx_p == idx_norm):
+                return cur_rvc, False
         self.progress.emit(3, "正在加载模型与索引…")
-        cfg = getattr(eng, "config", None) if eng is not None else None
-        if cfg is None:
-            cfg = Config()
+        if eng is not None and hasattr(eng, "_activate_cuda_device"):
+            eng._activate_cuda_device(cfg.device)
         rate = float(self.params.get("index_rate", 0)) / 100.0 if need_idx else 0.0
-        return FastRVC(0, 0.0, self.pth_path, self.index_path if need_idx else "", rate, cfg, last_rvc=cur_rvc)
+        rvc = FastRVC(0, 0.0, self.pth_path, self.index_path if need_idx else "", rate, cfg, last_rvc=cur_rvc)
+        return rvc, True
 
     def run(self):
         t0 = time.perf_counter()
+        rvc = None
+        loaded_new = False
         try:
-            rvc = self._ensure_rvc()
+            rvc, loaded_new = self._ensure_rvc()
             outputs = []
             n_files = max(1, len(self.files))
             for i, src in enumerate(self.files):
@@ -156,6 +162,17 @@ class OfflineConvertWorker(QThread):
             self.finished_all.emit(outputs, time.perf_counter() - t0)
         except Exception as exc:
             self.failed.emit("%s: %s" % (type(exc).__name__, exc))
+        finally:
+            if loaded_new and rvc is not None:
+                try:
+                    from rvc_engine import VoiceEngine
+                    from tools.cuda_graph import empty_cuda_cache_safely
+
+                    cur_rvc = getattr(self.engine, "rvc", None) if self.engine is not None else None
+                    VoiceEngine._release_old_rvc(rvc, cur_rvc)
+                    empty_cuda_cache_safely(getattr(rvc, "device", None))
+                except Exception:
+                    pass
 
 
 class OfflineDialog(QDialog):
