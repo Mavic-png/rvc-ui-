@@ -1,8 +1,98 @@
-# RVC Studio v3.0.20
+# RVC Studio
 
-实时变声的桌面客户端，基于 [RVC](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) 的推理引擎，界面用 PySide6 彻底重构。
+实时变声的桌面客户端与机架 VST 插件，基于 [RVC](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) 推理引擎，界面采用 PySide6 彻底重构，并内置 Hi-Fi 全精度 FP32 声码器与轻量 AI 降噪。
 
-> 本仓库**只包含界面与实时推理引擎**，不附带 RVC 本体、预训练模型或任何声音模型。**直接合并覆盖进原版 RVC 根目录安全无冲突**：仓库不含 `configs/`、`infer/`、`assets/weights/`，且 `tools/` 内全部为 RVC Studio 专属模块（不覆盖原版 `uvr5/` / `pymss` 等文件）。
+> **下载前必看**：本仓库**不打包 3~5 GB 的原版 RVC 底座（PyTorch / CUDA / HuBERT / 声音模型）**，只提供轻量的客户端与高音质引擎。你只需准备一份自己已有的**原版 RVC 实时整合包**当底座，把本仓库文件平铺放进去即可，**不会替换或破坏原版任何文件**（仓库不含 `configs/`、`infer/`、`assets/weights/`、`runtime/`）。
+
+![主控台界面（炭黑夜间模式）](screenshots/main_dark.png)
+
+![主控台界面（暖纸浅色模式）](screenshots/main.png)
+
+![Mini 置顶悬浮条（暗 / 亮）](screenshots/mini_dark.png) ![Mini 置顶悬浮条（暖纸）](screenshots/mini.png)
+
+---
+
+## 快速安装教程
+
+### 1. 准备工作
+- **系统**：Windows（支持 NVIDIA CUDA / AMD & Intel DirectML / CPU）
+- **原版 RVC 整合包底座**：电脑里需先有原版 RVC 整合包（内含 `runtime/`、`assets/`、`configs/`、`infer/` 目录，推荐 2025/2026 新版实时变声整合包）
+
+### 2. 安装独立客户端（~600 KB 源码/发布包）
+1. 在右侧 [Releases](https://github.com/Mavic-png/rvc-ui-/releases) 下载最新版本的 **`Source code (zip)`**（约 600 KB）。
+2. 点进压缩包，把里面的**全部文件直接平铺解压到你自己的原版 RVC 根目录**（和 `assets/`、`configs/`、`runtime/` 在同一级，**不要多套一层子文件夹**）：
+
+```text
+原版 RVC 根目录/
+├─ assets/weights/           ← 放你的 .pth 声音模型（支持直接放子文件夹）
+├─ configs/                  ← 原版自带（本仓库不覆盖）
+├─ infer/                    ← 原版自带（本仓库不覆盖）
+├─ runtime/                  ← 原版自带 Python 环境（本仓库不覆盖）
+├─ tools/                    ← 本仓库新增 fast_rtrvc.py、gtcrn_denoiser.py、denoise/、updater.py 等
+├─ rvc_studio_qt.py          ← 本仓库主程序
+├─ rvc_engine.py             ← 本仓库实时引擎
+├─ run.bat                   ← 双击启动（缺 PySide6 会自动装进内置 runtime）
+└─ go-rvc-studio-qt-safe.bat ← 安全/诊断模式（关闭 CUDA Graph 并保留报错黑框）
+```
+
+3. 双击 **`run.bat`** 启动即可！后续更新可在软件内 **「音频设备 → 版本与自动更新」** 一键完成。
+
+> **常见问题排查**：
+> - **双击 `run.bat` 没反应 / 报错**：改双击 **`go-rvc-studio-qt-safe.bat`** 查看终端完整报错（同时会生成 `rvc_studio_qt_error.log`）。
+> - **PySide6 自动安装超时**：在 RVC 根目录打开 CMD/PowerShell（不要进 `python >>>`）执行：
+>   ```bat
+>   runtime\python.exe -m pip install PySide6 -i https://pypi.tuna.tsinghua.edu.cn/simple
+>   ```
+>   ⚠️ 不要直接运行全局 `pip install PySide6`，否则会装到系统 Python，RVC 内置 `runtime` 读取不到。
+
+### 3. 安装机架 / OBS VST 插件（可选）
+如果你希望在 **OBS、机架（StudioRack / 宿主）或 DAW** 里直接挂载 RVC 变声：
+1. 在 [Releases](https://github.com/Mavic-png/rvc-ui-/releases) 下载 **`RVCStudioVST-Win64.zip`**（同时建议完成上面第 2 步，以解锁插件内的全精度 FP32 声码器与 AI 降噪）。
+2. 按宿主类型放入插件目录：
+   - **OBS / VST2 宿主**：把 `RVC Realtime.dll` 与 `RVCRealtime.resources` 一起复制到 `C:\Program Files\VSTPlugins\`
+   - **VST3 宿主 / DAW**：把 `RVC Realtime.vst3` 复制到 `C:\Program Files\Common Files\VST3\`
+3. 在 OBS 滤镜或机架里加载 `RVC Realtime`，在插件设置中将 **RVC 根目录** 指向你的原版 RVC 文件夹、**Python 路径** 指向里面的 `runtime\python.exe`，选好 `.pth` 模型即可使用。
+
+---
+
+## 使用说明
+
+1. 选择 `.pth` 模型（支持子文件夹递归扫描；默认隐藏训练检查点，可按需勾选显示）
+2. 在「音频设备」选择麦克风与输出设备（推荐 MME 或 WASAPI）
+3. 等状态就绪后点击「开始音频转换」，可用主控台「试听」在不打扰队友的情况下自检音色
+4. 常用参数速查：
+
+| 参数 | 说明 | 生效方式 |
+|---|---|---|
+| 音调 / 声线粗细 (Formant) / 自然度 | 变调半音数、共振峰与基频自然度 | 实时 |
+| 检索占比 (Index) / 响度融合 (RMS) / 清音保护 (Protect) | 音色贴合度、动态融合与清辅音保护 | 实时 |
+| 齿音抑制 (De-Esser) / 高音衰减 EQ / 输入增益 / 输出音量 | 修饰与电平调节 | 实时 |
+| 采样长度 / 淡入淡出 / 额外推理 / 前瞻上下文 | 延迟与音质缓冲档位 | **需重启音频** |
+
+## 这个仓库是什么 / 不是什么
+
+| | |
+|---|---|
+| ✅ 包含 | PySide6 界面（`rvc_studio_qt.py`）、实时变声引擎（`rvc_engine.py`）、Hi-Fi 推理加速与 AI 降噪模块（`tools/fast_rtrvc.py`、`tools/gtcrn_denoiser.py`、`tools/denoise/gtcrn_simple.onnx`、`tools/cuda_graph.py`、`tools/calibrator.py`、`tools/offline_dialog.py`、`tools/launcher.py`、`tools/updater.py`、`tools/torchgate/`）、启动脚本（`run.bat`、`go-rvc-studio-qt-safe.bat`） |
+| ❌ 不包含 | RVC 上游 `infer/`、`configs/`、`runtime/`、HuBERT/RMVPE 预训练底座、`.pth` 声音模型、`.index` 索引 |
+| 运行方式 | 平铺放进原版 RVC 根目录运行，不是独立大包 exe |
+
+---
+
+## 更新日志
+
+### v3.0.29（兼容嵌套子目录解压与老版整合包 `rvc_for_realtime`）
+- **修复多套一层子目录解压报 `No module named 'rvc_engine'`**：启动时同时将 `APP_DIR` 与 `RVC_DIR` 加入 `sys.path` 并切换工作目录至 `RVC_DIR`，兼容 Windows 嵌入式 Python；漏拷文件时弹出中文排查指引
+- **兼容老版 RVC 整合包实时推理模块**：自动按 `infer.rtrvc` → `infer.lib.rtrvc` → `tools.rvc_for_realtime` 回退加载，并自动适配老版 `RVC.__init__`（`n_cpu`/`inp_q`/`opt_q`/无 `formant`）构造签名
+
+### v3.0.28（AMD/Intel DirectML 兼容、老版 fairseq HuBERT 回退、QThread/回调安全加固与 VST2/VST3 发布）
+- **修复 AMD/Intel 显卡（DirectML）设备对象被字符串化导致的加载崩溃**，设备列表原生展示 DirectML 显卡
+- **兼容老版 `fairseq` 整合包 HuBERT 底座**，缺少 `infer/hubert.py` 时自动回退 `assets/hubert/hubert_base.pt`
+- **全面加固 PySide6 `QThread` 与 PortAudio 回调线程安全**，杜绝 `0xC0000409` 闪退与退出竞态；GPU 环形 Flow 噪声池与纯 GPU RMS 进一步降低热路径开销
+- **同步发布 17 参数 Hi-Fi 版机架插件 `RVCStudioVST-Win64.zip`（VST2 + VST3）**
+
+<details>
+<summary>展开查看历史版本更新日志（v3.0.20 ~ v2.7 beta）</summary>
 
 ## v3.0.20 更新（修复 `assets/weights/` 子文件夹内 `.pth` 被截断路径报「模型不存在」，并支持递归扫描子目录）
 
@@ -190,90 +280,15 @@
 - 配置原子保存与 .bak 自动回退
 - 统一滚动日志：logs/rvc_studio_app.log
 
+</details>
+
+---
+
 ## 交接文档
 
 项目现状、目录职责、版本改动、诊断数据、已知问题与下一步计划见：
 
 **[docs/HANDOVER.md](docs/HANDOVER.md)**
-
-## 这个仓库是什么 / 不是什么
-
-| | |
-|---|---|
-| ✅ 包含 | PySide6 界面（`rvc_studio_qt.py`）、实时变声引擎（`rvc_engine.py`）、音质诊断（`audio_diagnostics.py`）、推理加速与 AI 降噪模块（`tools/fast_rtrvc.py`、`tools/gtcrn_denoiser.py`、`tools/denoise/gtcrn_simple.onnx`、`tools/cuda_graph.py`、`tools/file_io.py`、`tools/torchgate/`）、启动脚本（`run.bat`、`go-rvc-studio-qt-safe.bat`） |
-| ❌ 不包含 | RVC 上游 `infer/` 与其余上游 `tools/`、`configs/`、HuBERT/RMVPE 预训练模型、`.pth` 声音模型、`.index` 索引 |
-| 运行方式 | 放进已安装好的 RVC 根目录里运行，不是独立 exe |
-
-![主控台界面（炭黑夜间模式）](screenshots/main_dark.png)
-
-![主控台界面（暖纸浅色模式）](screenshots/main.png)
-
-![Mini 置顶悬浮条（暗 / 亮）](screenshots/mini_dark.png) ![Mini 置顶悬浮条（暖纸）](screenshots/mini.png)
-
-## 特性
-
-- 模型 / 索引选择，支持过滤训练检查点
-- 音频设备枚举，自动匹配常用设备
-- 实时波形（可开关，自适应增益）
-- 输入监听 / 输出变声即时切换
-- 参数热更新：音调、声线、检索占比、响度、齿音
-- 输入增益 / 输出音量
-- 记住上次选择
-- 运行日志、崩溃日志
-
-## 环境要求
-
-- Windows
-- 已安装好的原版 RVC 运行环境（Python 3.9/3.10+，含 torch、librosa、sounddevice、faiss）
-- PySide6：**直接双击 `run.bat` 会自动检测并安装到 RVC 内置 `runtime\python.exe`**；如需手动安装，请务必在 RVC 根目录的 **CMD / PowerShell** 中（注意不要先双击 `python.exe` 进入 `>>>` 交互界面）运行：
-  ```bat
-  runtime\python.exe -m pip install PySide6
-  ```
-  > ⚠️ **注意**：不要直接运行全局 `pip install PySide6`，否则会装进系统 Python，RVC 内置 `runtime` 环境读取不到。
-
-## 安装
-
-把本仓库全部文件**直接平铺覆盖**放进已安装好的原版 RVC 根目录（和 `assets/`、`configs/`、`runtime/` 同级，**不要多套一层子文件夹**，覆盖或补充 `tools/` 下的同名文件）：
-
-```
-RVC根目录/
-├─ assets/weights/           ← 放你的 .pth 模型
-├─ configs/                  ← 已存在
-├─ infer/                    ← 已存在（上游）
-├─ runtime/                  ← RVC 自带
-├─ tools/                    ← 本仓库覆盖/新增 fast_rtrvc.py、gtcrn_denoiser.py、denoise/、cuda_graph.py、file_io.py、updater.py、torchgate/
-├─ rvc_studio_qt.py          ← 本仓库
-├─ rvc_engine.py             ← 本仓库
-├─ audio_diagnostics.py      ← 本仓库
-├─ run.bat                   ← 本仓库（常规启动，缺 PySide6 自动安装）
-└─ go-rvc-studio-qt-safe.bat ← 本仓库（安全/诊断模式：关闭 CUDA Graph 并保留报错黑框）
-```
-
-然后直接双击 **`run.bat`** 即可启动！
-
-> **双击 `run.bat` 没反应或报错怎么办？**
-> 1. 确认文件已平铺在原版 RVC 根目录（同级存在 `runtime/`、`configs/`、`assets/`）。
-> 2. 双击 **`go-rvc-studio-qt-safe.bat`** 会保留终端窗口并打印完整报错，同时根目录会生成 `rvc_studio_qt_error.log`。
-> 3. 若自动安装 PySide6 网络超时，可在 RVC 根目录手动执行：`runtime\python.exe -m pip install PySide6 -i https://pypi.tuna.tsinghua.edu.cn/simple`。
-
-## 使用
-
-1. 选择 `.pth` 模型（默认只列最终模型，勾选「显示训练检查点」可查看全部）
-2. 选择音频设备（建议 MME 或 WASAPI）
-3. 等日志出现「引擎就绪」后点「开始音频转换」
-4. 需要看波形时勾选「显示波形」
-
-参数说明：
-
-| 参数 | 说明 | 是否需要重启 |
-|---|---|---|
-| 音调 | 变调半音数 | 实时 |
-| 声线粗细 | formant 偏移 | 实时 |
-| 检索占比 | index 检索强度 | 实时 |
-| 响度因子 | 响度混合比例 | 实时 |
-| 齿音抑制 | de-esser 强度 | 实时 |
-| 输入增益 / 输出音量 | 音量倍数 | 实时 |
-| 采样长度 / 淡入淡出 / 额外推理 | 缓冲区参数 | **需要重启音频** |
 
 ## 免责声明
 
