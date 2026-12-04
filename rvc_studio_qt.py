@@ -124,13 +124,13 @@ def _detect_rvc_dir():
     return here
 
 
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
 RVC_DIR = _detect_rvc_dir()
 WEIGHTS_DIR = os.path.join(RVC_DIR, "assets", "weights")
 LOGS_DIR = os.path.join(RVC_DIR, "logs")
 os.makedirs(WEIGHTS_DIR, exist_ok=True)
 os.makedirs(LOGS_DIR, exist_ok=True)
-SETTINGS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                             "rvc_studio_qt_settings.json")
+SETTINGS_PATH = os.path.join(APP_DIR, "rvc_studio_qt_settings.json")
 BUFFER_KEYS = {"block_time", "crossfade_length", "extra_time", "lookahead_time"}
 VOICE_PRESET_KEYS = {
     "pitch", "formant", "naturalness", "index_rate", "rms_mix_rate",
@@ -152,6 +152,13 @@ if not LOGGER.handlers:
         LOGGER.exception("failed to initialize rotating application log")
 if RVC_DIR not in sys.path:
     sys.path.insert(0, RVC_DIR)
+if APP_DIR not in sys.path:
+    sys.path.insert(0, APP_DIR)
+try:
+    if os.path.isdir(RVC_DIR) and os.path.abspath(os.getcwd()) != os.path.abspath(RVC_DIR):
+        os.chdir(RVC_DIR)
+except Exception:
+    pass
 
 THEMES = {
     "light": {
@@ -2345,10 +2352,23 @@ class EngineLoader(QThread):
 
     def run(self):
         try:
+            if APP_DIR not in sys.path:
+                sys.path.insert(0, APP_DIR)
+            if RVC_DIR not in sys.path:
+                sys.path.insert(0, RVC_DIR)
             import rvc_engine
 
             engine = rvc_engine.VoiceEngine()
             self.ready.emit(engine)
+        except ModuleNotFoundError as exc:
+            if getattr(exc, "name", "") == "rvc_engine":
+                self.failed.emit(
+                    "未找到核心模块 rvc_engine.py（当前程序目录：%s）。\n\n"
+                    "请确认已将 RVC Studio 压缩包内全部文件平铺解压到原版 RVC 根目录（与 assets、configs、runtime 同级），不要漏拷文件。"
+                    % APP_DIR
+                )
+            else:
+                self.failed.emit("%s: %s" % (type(exc).__name__, exc))
         except Exception as exc:  # noqa: BLE001
             self.failed.emit("%s: %s" % (type(exc).__name__, exc))
 
@@ -2392,10 +2412,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.0.28")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.0.29")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.0.28"
+    APP_VERSION = "v3.0.29"
 
 
 class UpdateCheckWorker(QThread):

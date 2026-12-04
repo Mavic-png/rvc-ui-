@@ -24,9 +24,14 @@ import torchaudio.transforms as tat
 from scipy.signal import butter, lfilter, resample_poly, sosfilt
 
 from configs.config import Config
-from infer import rtrvc as rvc_for_realtime
 from tools.cuda_graph import clear_cuda_graph_cache, cuda_graph_enabled, run_cuda_graph
-from tools.fast_rtrvc import FastRVC, _torch_load_compat, create_rmvpe_model, load_index_bundle
+from tools.fast_rtrvc import (
+    FastRVC,
+    _torch_load_compat,
+    create_rmvpe_model,
+    load_index_bundle,
+    rvc_for_realtime,
+)
 from tools.file_io import read_text
 from tools.gtcrn_denoiser import GTCRNDenoiser, create_gtcrn_denoiser
 from tools.torchgate import TorchGate

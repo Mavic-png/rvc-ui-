@@ -10,6 +10,7 @@
    - Flow 滑动一致隐变量噪声（cache_noise_z）+ HiFiGAN 右前瞻上下文解码（dec_right_pad）
 """
 import contextlib
+import importlib
 import inspect
 import math
 import os
@@ -22,8 +23,31 @@ import torch
 import torch.nn.functional as F
 from torchaudio.transforms import Resample
 
-from infer import rtrvc as rvc_for_realtime
 from tools.cuda_graph import run_cuda_graph
+
+
+def _load_rvc_for_realtime():
+    """加载原版 RVC 实时推理模块：优先新版 infer.rtrvc，自动兼容老版 tools.rvc_for_realtime / infer.lib.rtrvc。"""
+    errors = []
+    for mod_name in ("infer.rtrvc", "infer.lib.rtrvc", "tools.rvc_for_realtime"):
+        try:
+            mod = importlib.import_module(mod_name)
+            if hasattr(mod, "RVC"):
+                return mod
+            errors.append("%s（缺少 RVC 类）" % mod_name)
+        except Exception as exc:
+            errors.append("%s: %s" % (mod_name, exc))
+    raise RuntimeError(
+        "未找到原版 RVC 实时推理模块（infer/rtrvc.py 或 tools/rvc_for_realtime.py）。\n\n"
+        "原因：当前目录不是完整的原版 RVC 实时整合包根目录，或整合包缺少实时变声模块。\n"
+        "解决办法：\n"
+        "1. 确认已将本客户端全部文件平铺解压到完整的原版 RVC 根目录（与 assets、configs、infer、runtime 同级）；\n"
+        "2. 若使用的是仅含训练 WebUI 的老版整合包，请下载 2025/2026 新版原版 RVC 实时整合包作为底座。\n\n"
+        "（尝试记录：%s）" % " | ".join(errors)
+    )
+
+
+rvc_for_realtime = _load_rvc_for_realtime()
 
 try:
     from infer.hubert import (
@@ -154,11 +178,13 @@ def _diagnose_rvc_load_error(pth_path, device, hubert_missing=False):
             "该文件不是 RVC 推理权重（缺少 weight/config，当前键：%s），"
             "可能是训练检查点 G_*.pth、GPT-SoVITS 模型或未完整导出：%s" % (keys, p)
         )
-    try:
-        with _torch_load_compat():
-            rvc_for_realtime.get_synthesizer(p, device)
-    except Exception as exc:
-        return "模型实例化失败（%s: %s）：%s" % (type(exc).__name__, exc, p)
+    _get_synth = getattr(rvc_for_realtime, "get_synthesizer", None)
+    if callable(_get_synth):
+        try:
+            with _torch_load_compat():
+                _get_synth(p, device)
+        except Exception as exc:
+            return "模型实例化失败（%s: %s）：%s" % (type(exc).__name__, exc, p)
     if hubert_missing:
         return "HuBERT 底座模型加载失败（可能缺少 fairseq 或 PyTorch 版本不兼容），请双击安全模式查看详细报错"
     return "模型加载失败，请检查 .pth 文件是否完整：%s" % p
@@ -448,6 +474,37 @@ class FastRVC(rvc_for_realtime.RVC):
         except Exception:
             return False
 
+    def _call_base_init(self, key, formant, pth_path, index_path, index_rate, cfg, seed_rvc):
+        """兼容新版 infer.rtrvc.RVC 与老版 tools.rvc_for_realtime.RVC（含 n_cpu/inp_q/opt_q）的构造签名。"""
+        base_init = super().__init__
+        try:
+            params = list(inspect.signature(base_init).parameters.keys())
+        except Exception:
+            params = []
+        if "inp_q" in params or "opt_q" in params or "n_cpu" in params:
+            kwargs = {
+                "key": key,
+                "pth_path": pth_path,
+                "index_path": index_path,
+                "index_rate": index_rate,
+                "n_cpu": 1,
+                "inp_q": None,
+                "opt_q": None,
+                "config": cfg,
+                "last_rvc": seed_rvc,
+            }
+            if "formant" in params:
+                kwargs["formant"] = formant
+            base_init(**{k: v for k, v in kwargs.items() if k in params})
+            if not hasattr(self, "formant"):
+                self.formant = formant
+            return
+        if params and "formant" not in params:
+            base_init(key, pth_path, index_path, index_rate, cfg, seed_rvc)
+            self.formant = formant
+            return
+        base_init(key, formant, pth_path, index_path, index_rate, cfg, seed_rvc)
+
     def __init__(
         self, key, formant, pth_path, index_path, index_rate, config, last_rvc=None,
     ):
@@ -471,11 +528,11 @@ class FastRVC(rvc_for_realtime.RVC):
                 if seed_rvc is None:
                     hubert_model = load_hubert_model(config.device, want_half)
                     seed_rvc = types.SimpleNamespace(model=hubert_model, pth_path="")
-                super().__init__(key, formant, pth_path, index_path, 0.0, fp32_cfg, seed_rvc)
+                self._call_base_init(key, formant, pth_path, index_path, 0.0, fp32_cfg, seed_rvc)
                 self.config = config
                 self.is_half = bool(want_half)
             else:
-                super().__init__(key, formant, pth_path, index_path, 0.0, fp32_cfg, last_rvc)
+                self._call_base_init(key, formant, pth_path, index_path, 0.0, fp32_cfg, last_rvc)
                 self.config = config
                 self.is_half = False
         if getattr(self, "net_g", None) is None:
