@@ -17,11 +17,13 @@ import sys
 import tempfile
 import time
 import traceback
+from collections import deque
 
 from logging.handlers import RotatingFileHandler
 
 ERROR_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                          "rvc_studio_qt_error.log")
+REMOTE_DEFAULT_PORT = 8765
 
 
 def _show_fatal_dialog(title, message):
@@ -81,6 +83,7 @@ try:
         QSystemTrayIcon,
         QVBoxLayout,
         QWidget,
+        QSpinBox,
     )
 except Exception as _boot_exc:
     _tb = traceback.format_exc()
@@ -109,6 +112,12 @@ except Exception as _boot_exc:
         )
     _show_fatal_dialog("RVC Studio 启动失败", _hint)
     sys.exit(1)
+
+try:
+    import websockets
+except Exception:
+    websockets = None
+
 
 def _detect_rvc_dir():
     """优先 RVC_DIR 环境变量，其次脚本所在目录/上一级（需含 assets 与 configs）。"""
@@ -748,6 +757,13 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
     background: transparent;
     height: 0px;
+}}
+QLabel#sideStat[state="active"] {{
+    color: #15803D;
+    font-weight: 600;
+}}
+QLabel#sideStat[state="standby"] {{
+    color: #78756E;
 }}
 """
 
@@ -1737,7 +1753,17 @@ class TrayPopover(QWidget):
         sub.setObjectName("traySub")
         cur_disp = st._model_display_name(st.pth_combo.currentText())
         short_disp = cur_disp if len(cur_disp) <= 13 else (cur_disp[:12] + "…")
-        if st.muted:
+        if st.mode == "remote":
+            if st._remote_running and st._remote_connected:
+                sub.setText("● 远程 · 已连接")
+                set_widget_prop(sub, "state", "active")
+            elif st._remote_running:
+                sub.setText("○ 远程 · 连接中")
+                set_widget_prop(sub, "state", "idle")
+            else:
+                sub.setText("○ 远程 · 未连接")
+                set_widget_prop(sub, "state", "idle")
+        elif st.muted:
             sub.setText("● 已静音")
             set_widget_prop(sub, "state", "muted")
         elif st.running and st.rb_monitor.isChecked():
@@ -1762,13 +1788,21 @@ class TrayPopover(QWidget):
         self._body.addLayout(head)
 
         # 2) 主启停按钮 + 静音/原声双快捷胶囊
-        btn_run = QPushButton("■  停止变声" if st.running else "▶  开始变声")
-        btn_run.setObjectName("primaryRunning" if st.running else "primary")
-        btn_run.setStyleSheet("padding: 7px 12px; border-radius: 9px; font-size: 12px;")
-        btn_run.setEnabled(st.engine is not None)
-        btn_run.setCursor(Qt.PointingHandCursor)
-        btn_run.clicked.connect(lambda: self._run_and_hide(st._toggle_running))
-        self._body.addWidget(btn_run)
+        if st.mode == "remote":
+            btn_run = QPushButton("■  断开服务器" if st._remote_running else "▶  连接服务器")
+            btn_run.setObjectName("primaryRunning" if st._remote_running else "primary")
+            btn_run.setStyleSheet("padding: 7px 12px; border-radius: 9px; font-size: 12px;")
+            btn_run.setCursor(Qt.PointingHandCursor)
+            btn_run.clicked.connect(lambda: self._run_and_hide(st._toggle_running))
+            self._body.addWidget(btn_run)
+        else:
+            btn_run = QPushButton("■  停止变声" if st.running else "▶  开始变声")
+            btn_run.setObjectName("primaryRunning" if st.running else "primary")
+            btn_run.setStyleSheet("padding: 7px 12px; border-radius: 9px; font-size: 12px;")
+            btn_run.setEnabled(st.engine is not None)
+            btn_run.setCursor(Qt.PointingHandCursor)
+            btn_run.clicked.connect(lambda: self._run_and_hide(st._toggle_running))
+            self._body.addWidget(btn_run)
 
         qrow = QHBoxLayout()
         qrow.setSpacing(6)
@@ -2493,7 +2527,8 @@ class Studio(QMainWindow):
     engine_log = Signal(str)
     engine_error = Signal(str, bool)
     audition_finished = Signal(str)
-
+    remote_models_ready = Signal()
+    
     def __init__(self):
         super().__init__()
         self.setWindowTitle("RVC Studio %s" % APP_VERSION)
@@ -2519,6 +2554,7 @@ class Studio(QMainWindow):
         self._hotkey_filter = None
         self.tray = None
         self.engine = None
+        self.engine_loader = None
         self._infer_device_pref = "auto"
         self.worker = None
         self._starting = False
@@ -2547,7 +2583,24 @@ class Studio(QMainWindow):
         self._in_rms_q = []
         self._out_rms_q = []
         self._last_delay_ms = 0
-
+        # ---- 本地 / 远程 双模式 ----
+        self.mode = "local"
+        self.remote_url = "ws://127.0.0.1:%d" % REMOTE_DEFAULT_PORT
+        self._remote_running = False
+        self._remote_connected = False
+        self._remote_thread = None
+        self._remote_stop = None
+        self._remote_in_q = None
+        self._remote_out_q = None
+        self._remote_stream = None
+        self._remote_ws = None
+        self._remote_loop = None
+        
+        self._remote_models = []
+        self._remote_indexes = []
+        
+        self._remote_bypass = False
+        
         root = QWidget()
         root.setObjectName("winRoot")
         self.setCentralWidget(root)
@@ -2601,10 +2654,16 @@ class Studio(QMainWindow):
         self.setWindowIcon(app_icon)
         self.mini_bar.setWindowIcon(app_icon)
 
+        
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(300)
+        self._save_timer.timeout.connect(self._save_settings_now)
+        
         self.status_timer = QTimer(self)
         self.status_timer.timeout.connect(self._poll_status)
         self.device_timer = QTimer(self)
-        self.device_timer.setInterval(2500)
+        self.device_timer.setInterval(7000)
         self.device_timer.timeout.connect(self._check_devices)
         self.wave_timer = QTimer(self)
         self.wave_timer.setInterval(30)
@@ -2624,7 +2683,55 @@ class Studio(QMainWindow):
         self.engine_log.connect(self.append_log)
         self.engine_error.connect(self._handle_engine_error)
         self.audition_finished.connect(self._on_audition_finished)
+        self.remote_models_ready.connect(self._rebuild_remote_model_list)
         self.btn_start.setEnabled(False)
+        # 远程模式不加载引擎，切到本地再懒加载
+        if self.mode == "local":
+            QTimer.singleShot(0, self._ensure_engine_loader)
+        self._refresh_backups()
+        QTimer.singleShot(2800, self._maybe_auto_check_update)
+
+    def _on_probe_done(self, url, ok, err):
+        if ok:
+            self.lbl_remote_hint.setText(f"✓ 连接成功：{url}")
+            QMessageBox.information(self, "测试连接成功", f"服务器可连接：\n\n{url}")
+        else:
+            self.lbl_remote_hint.setText(f"✗ 连接失败：{err}")
+            QMessageBox.warning(self, "测试连接失败", f"无法连接服务器：\n\n{url}\n\n{err}")
+            
+    def _apply_buffer_params(self):
+        if self.mode == "remote":
+            if not self._remote_running:
+                self.append_log("远程模式未连接服务器，无法应用缓冲参数")
+                return
+            self._sync_remote_params()
+            self.append_log("缓冲参数已发送，服务器正在重建音频流…")
+            if hasattr(self, "lbl_restart"):
+                self.lbl_restart.setVisible(False)
+            self.btn_apply_buffer.setEnabled(False)
+            return
+        if not self.running or self.engine is None:
+            self.append_log("本地模式未运行，缓冲参数将在下次开始变声时生效")
+            if hasattr(self, "lbl_restart"):
+                self.lbl_restart.setVisible(False)
+            self.btn_apply_buffer.setEnabled(False)
+            return
+        values = self._collect_values()
+        self.append_log("正在按新缓冲参数重启音频流…")
+        self.engine.stop_stream()
+        try:
+            self.engine.set_values(values)
+            self.engine.start_stream()
+            self.append_log("音频流已按新缓冲参数重启")
+            if hasattr(self, "lbl_restart"):
+                self.lbl_restart.setVisible(False)
+            self.btn_apply_buffer.setEnabled(False)
+        except Exception as exc:
+            self.append_log("重启音频流失败：%s" % exc)
+            
+    def _ensure_engine_loader(self):
+        if self.mode != "local" or self.engine is not None or self.engine_loader is not None:
+            return
         self.append_log("正在加载音频引擎…（首次约 5–10 秒）")
         self.engine_loader = EngineLoader(self)
         self.engine_loader.ready.connect(self._on_engine_ready)
@@ -2668,7 +2775,7 @@ class Studio(QMainWindow):
             engine.apply_infer_device(getattr(self, "_infer_device_pref", "auto"))
         self.btn_start.setEnabled(True)
         self.append_log("引擎就绪（推理设备：%s）" % engine._describe_device(engine.rvc_config.device))
-        if hasattr(self, "chk_auto_start") and self.chk_auto_start.isChecked():
+        if hasattr(self, "chk_auto_start") and self.chk_auto_start.isChecked() and self.mode == "local":
             QTimer.singleShot(120, self.start_engine)
 
     def _fill_infer_devices(self):
@@ -2745,6 +2852,13 @@ class Studio(QMainWindow):
         self.lbl_page_title = QLabel("主控台")
         self.lbl_page_title.setObjectName("pageTitle")
         lay.addWidget(self.lbl_page_title)
+        self.btn_mode = QPushButton("本地")
+        self.btn_mode.setObjectName("ghost")
+        self.btn_mode.setStyleSheet("padding: 2px 10px; font-size: 11px;")
+        self.btn_mode.setCursor(Qt.PointingHandCursor)
+        self.btn_mode.setToolTip("切换 本地推理 / 远程服务器推理")
+        self.btn_mode.clicked.connect(self._toggle_mode)
+        lay.addWidget(self.btn_mode)
         lay.addStretch(1)
         self.btn_theme = ThemeToggleButton(dark=False)
         self.btn_theme.setFixedSize(28, 24)
@@ -2778,6 +2892,713 @@ class Studio(QMainWindow):
         lay.addWidget(b_cls)
         return bar
 
+    # ---------- 本地 / 远程 双模式 ----------
+    def _toggle_mode(self):
+        if self.running or self._remote_running:
+            QMessageBox.information(self, "请先停止", "请先停止变声/远程连接，再切换模式。")
+            return
+        self._apply_mode("remote" if self.mode == "local" else "local")
+        self._save_settings()
+
+    def _apply_mode(self, mode):
+        self.mode = "remote" if mode == "remote" else "local"
+        is_remote = self.mode == "remote"
+        if hasattr(self, "btn_mode"):
+            self.btn_mode.setText("远程" if is_remote else "本地")
+            self.btn_mode.setToolTip(
+                "当前：远程服务器推理（点此切回本地）" if is_remote
+                else "当前：本地推理（点此切到远程服务器）")
+        for name in ("gpu_combo",
+                     "btn_model_dirs", "chk_ckpt","btn_pth",
+                     ):
+            w = getattr(self, name, None)
+            if w is not None:
+                w.setEnabled(not is_remote)
+        if hasattr(self, "btn_start"):
+            self.btn_start.setText("▶  连接服务器" if is_remote else "▶  开始变声")
+            self._apply_run_ui(False, "●  待机")
+        if is_remote:
+            self._remote_models = []
+            self._remote_indexes = []
+            self.append_log("已切换到远程模式，等待服务器下发模型清单…")
+        else:
+            self._ensure_engine_loader()
+
+    def _start_remote(self):
+        if websockets is None:
+            QMessageBox.critical(self, "缺少依赖",
+                "远程模式需要 websockets，请先安装：\n\nruntime\\python.exe -m pip install websockets")
+            return
+        if self._remote_running:
+            self._stop_remote()
+            return
+        self._remote_running = True
+        self._remote_models = []
+        self._remote_indexes = []
+        self._remote_connected = False
+        self.append_log("正在连接服务器 %s …" % self.remote_url)
+        self.btn_start.setText("■  断开服务器")
+        self.btn_start.setObjectName("primaryRunning")
+        self.btn_start.style().unpolish(self.btn_start)
+        self.btn_start.style().polish(self.btn_start)
+        self.status_timer.start(200)
+        self.wave_timer.start(30)
+        import threading
+        self._remote_stop = threading.Event()
+        self._remote_thread = threading.Thread(
+            target=self._remote_worker, name="rvc-remote-client", daemon=True)
+        self._remote_thread.start()
+
+    def _stop_remote(self):
+        self._remote_running = False
+        self._remote_connected = False
+        self.status_timer.stop()
+        self.wave_timer.stop()
+        if self._remote_stop is not None:
+            self._remote_stop.set()
+        t = self._remote_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=2.0)
+        self._remote_thread = None
+        stream, self._remote_stream = self._remote_stream, None
+        if stream is not None:
+            try:
+                stream.abort(); stream.close()
+            except Exception:
+                pass
+        self._remote_ws = None
+        self._remote_loop = None
+        self._apply_run_ui(False, "●  已停止")
+        self.btn_start.setText("▶  连接服务器" if self.mode == "remote" else "▶  开始变声")
+        self.btn_start.setObjectName("primary")
+        self.btn_start.style().unpolish(self.btn_start)
+        self.btn_start.style().polish(self.btn_start)
+        self.append_log("远程模式已停止")
+        
+    def _remote_worker(self):
+        import asyncio, queue
+        import sounddevice as sd
+
+        self._last_remote_infer_ms = 0
+        self._last_remote_qdepth = 0
+
+        def _find_dev(name, kind, host_name=""):
+            if not name:
+                return None
+            try:
+                devs = sd.query_devices()
+                apis = sd.query_hostapis()
+                target_api = None
+                if host_name:
+                    for i, a in enumerate(apis):
+                        if a.get("name", "") == host_name:
+                            target_api = i
+                            break
+
+                def _ok(d):
+                    if kind == "in" and d.get("max_input_channels", 0) <= 0:
+                        return False
+                    if kind == "out" and d.get("max_output_channels", 0) <= 0:
+                        return False
+                    return True
+
+                if target_api is not None:
+                    for i, d in enumerate(devs):
+                        if d.get("hostapi") == target_api and _ok(d) and d["name"] == name:
+                            return i
+                    for i, d in enumerate(devs):
+                        if d.get("hostapi") == target_api and _ok(d) and (
+                            d["name"].startswith(name) or name.startswith(d["name"])
+                        ):
+                            return i
+                for i, d in enumerate(devs):
+                    if _ok(d) and d["name"] == name:
+                        return i
+                for i, d in enumerate(devs):
+                    if _ok(d) and (d["name"].startswith(name) or name.startswith(d["name"])):
+                        return i
+            except Exception:
+                pass
+            return None
+
+        host_name = self.host_combo.currentText() if hasattr(self, "host_combo") else ""
+        in_dev = _find_dev(self.in_combo.currentText(), "in", host_name)
+        out_dev = _find_dev(self.out_combo.currentText(), "out", host_name)
+
+        sd._terminate()
+        sd._initialize()
+
+        if in_dev is not None:
+            sd.default.device[0] = in_dev
+        if out_dev is not None:
+            sd.default.device[1] = out_dev
+
+        in_q = queue.Queue(maxsize=32)
+        out_q = queue.Queue(maxsize=32)
+        self._remote_in_q, self._remote_out_q = in_q, out_q
+        stop_evt = self._remote_stop
+        sr = 48000
+        chunk = max(160, sr * 50 // 1000)
+        bypass_q = queue.Queue(maxsize=8)
+        play_buf = np.zeros(0, dtype=np.float32)
+        prebuffer_frames = sr * 500 // 1000   # 先攒 500ms 再开播，吸收网络抖动
+        prebuffer_ok = False
+        max_play_ms = 400                     # 播放缓冲水位上限，超过则慢慢排水防延迟累积
+        stat = {"mic": 0, "recv": 0, "spk": 0}
+
+        remote_scope_in_q = deque(maxlen=12)
+        remote_scope_out_q = deque(maxlen=12)
+
+        self._remote_scope_in_q = remote_scope_in_q
+        self._remote_scope_out_q = remote_scope_out_q
+
+        # 噪声门参数，每次 worker 启动就重置
+        voice_hang = 0
+        HANG_FRAMES = 20
+        noise_floor = 0.0005
+        rms_smooth = 0.0
+        alpha_rms = 0.15
+        alpha_up = 0.001
+        alpha_down = 0.02
+        gate_ratio = 1.8
+        hold_ratio = 1.2    # 长音维持门限，低于激活门
+        min_floor = 0.0003
+        silent_tick = [0]
+        
+        def mic_cb(indata, frames, t, status):
+            nonlocal voice_hang, noise_floor, rms_smooth
+            x = np.asarray(indata, dtype=np.float32).reshape(-1).copy()
+            remote_scope_in_q.append(x)
+
+            if self._remote_bypass:
+                if bypass_q.full():
+                    try:
+                        bypass_q.get_nowait()
+                    except queue.Empty:
+                        pass
+                    bypass_q.put_nowait(x)
+                    return
+
+            rms_raw = np.sqrt(np.mean(x * x))
+            rms_smooth = alpha_rms * rms_raw + (1.0 - alpha_rms) * rms_smooth
+
+            thresh_attack = max(min_floor, noise_floor * gate_ratio)
+            thresh_hold   = max(min_floor, noise_floor * hold_ratio)
+
+            if rms_smooth >= thresh_attack:
+                voice_hang = HANG_FRAMES
+                silent_tick[0] = 0
+            elif voice_hang > 0:
+                # 还在维持区间，刷新 hang，长音稳住
+                if rms_smooth >= thresh_hold:
+                    voice_hang = HANG_FRAMES
+                else:
+                    voice_hang -= 1
+            else:
+                # 完全静音，才更新噪声底
+                if rms_smooth > noise_floor:
+                    noise_floor = noise_floor + alpha_up * (rms_smooth - noise_floor)
+                else:
+                    noise_floor = noise_floor + alpha_down * (rms_smooth - noise_floor)
+
+            noise_floor = max(noise_floor, min_floor)
+
+            # 静音门控：只有检测到语音（含句尾维持期）才发送
+            # voice_hang > 0 表示语音刚结束的维持期，继续发送保证句尾不被截断
+            if voice_hang <= 0 and rms_smooth < thresh_attack:
+                silent_tick[0] += 1
+                if silent_tick[0] >= 40:   # 50ms × 40 ≈ 2 秒发一个心跳空包
+                    silent_tick[0] = 0
+                    if in_q.full():
+                        try:
+                            in_q.get_nowait()
+                        except queue.Empty:
+                            pass
+                    in_q.put_nowait(np.zeros(1, dtype=np.float32))
+                return
+
+            if in_q.full():
+                try:
+                    in_q.get_nowait()
+                except queue.Empty:
+                    pass
+            in_q.put_nowait(x)
+
+
+        def spk_cb(outdata, frames, t, status):
+            nonlocal play_buf, prebuffer_ok
+            try:
+                if self.muted:
+                    outdata.fill(0.0)
+                    return
+                if self._remote_bypass:
+                    if bypass_q.empty():
+                        outdata.fill(0.0)
+                        return
+                    src = bypass_q.get_nowait()
+                else:
+                    # 预缓冲：攒够 150ms 再开播
+                    if not prebuffer_ok:
+                        pending = play_buf.size + out_q.qsize() * chunk
+                        if pending < prebuffer_frames:
+                            outdata.fill(0.0)
+                            return
+                        prebuffer_ok = True
+                    # 尽量把队列搬进 play_buf（水位上限 400ms），保持平滑
+                    max_buf = sr * max_play_ms // 1000
+                    while play_buf.size < max_buf and not out_q.empty():
+                        try:
+                            y = out_q.get_nowait()
+                        except queue.Empty:
+                            break
+                        play_buf = np.concatenate([play_buf, y]) if play_buf.size else y
+                    if play_buf.size < frames:
+                        outdata.fill(0.0)
+                        return
+                    else:
+                        src = play_buf[:frames]
+                        play_buf = play_buf[frames:]
+                        # 水位过高（>400ms）时每次多排水 5ms，把延迟慢慢拉回
+                        excess = play_buf.size - max_buf
+                        if excess > chunk:
+                            drain = max(1, chunk // 4)
+                            play_buf = play_buf[drain:]
+                n = min(len(src), frames)
+                spk_cb.last_tail = src[:n].copy()
+                remote_scope_out_q.append(src[:n].copy())
+                if outdata.ndim == 1:
+                    outdata[:n] = src[:n]
+                    if n < frames:
+                        outdata[n:] = 0.0
+                else:
+                    outdata[:n, 0] = src[:n]
+                    if outdata.shape[1] > 1:
+                        outdata[:n, 1] = src[:n]
+                    if n < frames:
+                        outdata[n:] = 0.0
+            except Exception:
+                try:
+                    outdata.fill(0.0)
+                except Exception:
+                    pass
+
+
+        spk_cb.last_tail = np.zeros(0, dtype=np.float32)
+        
+        async def run():
+            self._remote_connected = False
+            self._remote_ws = None
+            self._remote_loop = None
+            send_q = asyncio.Queue(maxsize=64)
+            self._remote_send_q = send_q
+
+            try:
+                self.append_log(f"[remote] 尝试连接：{self.remote_url}")
+                ws = await asyncio.wait_for(
+                    websockets.connect(self.remote_url, max_size=None),
+                    timeout=8
+                )
+            except asyncio.TimeoutError:
+                self.append_log("[remote] 握手超时")
+                return
+            except Exception as e:
+                self.append_log(f"[remote] 握手失败：{type(e).__name__}: {e}")
+                return
+
+            try:
+                async with ws:
+                    self._remote_connected = True
+                    self._remote_ws = ws
+                    self._remote_loop = asyncio.get_running_loop()
+                    self.append_log(f"[remote] 已连接服务器 {self.remote_url}")
+
+                    async def sender():
+                        while not stop_evt.is_set():
+                            try:
+                                kind, data = await asyncio.wait_for(send_q.get(), timeout=0.15)
+                            except asyncio.TimeoutError:
+                                continue
+                            except Exception:
+                                break
+                            try:
+                                if kind == "param":
+                                    await ws.send(data)
+                                else:
+                                    await ws.send(data.astype(np.float32).tobytes())
+                            except Exception as exc:
+                                self.append_log(f"[remote] 发送中断：{exc}")
+                                break
+
+                    async def audio_pump():
+                        last_send = time.time()
+                        while not stop_evt.is_set():
+                            try:
+                                x = await asyncio.get_running_loop().run_in_executor(
+                                    None, in_q.get, True, 0.1
+                                )
+                            except queue.Empty:
+                                # 队列空：超过 2 秒没发过任何数据，就发一个心跳空包
+                                if time.time() - last_send >= 2.0:
+                                    try:
+                                        send_q.put_nowait(("audio", np.zeros(1, dtype=np.float32)))
+                                        last_send = time.time()
+                                    except Exception:
+                                        pass
+                                continue
+                            # 攒 2 块（约 40ms）一起发，减少网络包数量、增强抗抖动
+                            try:
+                                x2 = in_q.get_nowait()
+                                x = np.concatenate([x, x2])
+                            except queue.Empty:
+                                pass
+                            if send_q.full():
+                                try:
+                                    send_q.get_nowait()
+                                except Exception:
+                                    pass
+                            try:
+                                send_q.put_nowait(("audio", x))
+                                last_send = time.time()
+                            except Exception:
+                                pass
+
+
+
+                    async def receiver():
+                        try:
+                            send_q.put_nowait(("param", self._params_json()))
+                            self.append_log("[remote] 已发送初始参数")
+                        except Exception as exc:
+                            self.append_log(f"[remote] 初始参数入队失败：{exc}")
+                        async for msg in ws:
+                            if stop_evt.is_set():
+                                break
+                            if isinstance(msg, str):
+                                try:
+                                    data = json.loads(msg)
+                                except Exception:
+                                    continue
+                                if data.get("type") == "models":
+                                    payload = data.get("payload") or []
+                                    self._remote_models = payload
+                                    self._remote_indexes = sorted(
+                                        {i for m in payload for i in (m.get("indexes") or [])}
+                                    )
+                                    self.remote_models_ready.emit()
+                                    continue
+                                elif data.get("type") == "params_ok":
+                                    if data.get("rebuild_pending"):
+                                        self.append_log("服务器提示：缓冲参数需重连生效")
+                                    continue
+                                elif data.get("type") == "stats":
+                                    p = data.get("payload") or {}
+                                    infer_ms = int(p.get("infer_ms") or 0)
+                                    q_depth = int(p.get("out_queue") or 0)
+                                    if infer_ms:
+                                        self._last_remote_infer_ms = infer_ms
+                                    if q_depth:
+                                        self._last_remote_qdepth = q_depth
+                                    continue
+                                continue
+                            y = np.frombuffer(msg, dtype=np.float32)
+                            if y.size == 0:
+                                continue
+                            if out_q.full():
+                                try:
+                                    out_q.get_nowait()
+                                except Exception:
+                                    pass
+                            out_q.put_nowait(y)
+
+                    await asyncio.gather(sender(), audio_pump(), receiver())
+            finally:
+                self._remote_connected = False
+                self._remote_ws = None
+                self._remote_loop = None
+                self._remote_send_q = None
+                self.append_log("[remote] 连接会话结束")
+
+        try:
+            in_stream = sd.InputStream(callback=mic_cb, channels=1, samplerate=sr,
+                                       blocksize=chunk, dtype="float32")
+            out_stream = sd.OutputStream(callback=spk_cb, channels=1, samplerate=sr,
+                                         blocksize=chunk, dtype="float32")
+            in_stream.start()
+            out_stream.start()
+        except Exception as exc:
+            for s in ("in_stream", "out_stream"):
+                st = locals().get(s)
+                if st is not None:
+                    try:
+                        st.stop()
+                        st.close()
+                    except Exception:
+                        pass
+            self.append_log("远程模式打开音频设备失败：%s" % exc)
+            self._remote_running = False
+            self._remote_connected = False
+            QTimer.singleShot(0, lambda: self._apply_run_ui(False, "●  音频设备失败"))
+            QTimer.singleShot(0, lambda: self.btn_start.setText(
+                "▶  连接服务器" if self.mode == "remote" else "▶  开始变声"
+            ))
+            return
+
+        retry_delay = 1.0
+        while not stop_evt.is_set():
+            for _q in (in_q, out_q, bypass_q):
+                while True:
+                    try:
+                        _q.get_nowait()
+                    except queue.Empty:
+                        break
+            play_buf = np.zeros(0, dtype=np.float32)
+            prebuffer_ok = False
+            spk_cb.last_tail = np.zeros(0, dtype=np.float32)
+            try:
+                asyncio.run(run())
+            except Exception as exc:
+                self.append_log("[remote] run() 异常:%s" % exc)
+                continue
+            finally:
+                try:
+                    in_stream.stop()
+                except Exception:
+                    pass
+                try:
+                    in_stream.close()
+                except Exception:
+                    pass
+                try:
+                    out_stream.stop()
+                except Exception:
+                    pass
+                try:
+                    out_stream.close()
+                except Exception:
+                    pass
+            if stop_evt.is_set() or not self._remote_running:
+                break
+            self.append_log("与服务器断开，%0.1f 秒后自动重连…" % retry_delay)
+            time.sleep(retry_delay)
+            retry_delay = min(5.0, retry_delay * 1.5)
+            try:
+                in_stream = sd.InputStream(callback=mic_cb, channels=1, samplerate=sr,
+                                           blocksize=chunk, dtype="float32")
+                out_stream = sd.OutputStream(callback=spk_cb, channels=1, samplerate=sr,
+                                             blocksize=chunk, dtype="float32")
+                in_stream.start()
+                out_stream.start()
+            except Exception as exc:
+                self.append_log("重连时打开音频设备失败：%s" % exc)
+                break
+
+    def _params_json(self):
+        payload = {
+            "pitch": self.sliders["pitch"].value() if "pitch" in self.sliders else 0,
+            "formant": self.sliders["formant"].value() / 100.0 if "formant" in self.sliders else 0.0,
+            "index_rate": self.sliders["index_rate"].value() / 100.0 if "index_rate" in self.sliders else 0.0,
+            "rms_mix_rate": self.sliders["rms_mix_rate"].value() / 100.0 if "rms_mix_rate" in self.sliders else 0.0,
+            "protect": self.sliders["protect"].value() / 100.0 if "protect" in self.sliders else 0.33,
+            "deess": self.sliders["deess"].value() / 100.0 if "deess" in self.sliders else 0.0,
+            "threhold": self.sliders["threhold"].value() if "threhold" in self.sliders else -60,
+            "eq_high": self.sliders["eq_high"].value() if "eq_high" in self.sliders else 0,
+            "voice_sim": self.sliders["voice_sim"].value() / 100.0 if "voice_sim" in self.sliders else 0.0,
+            "naturalness": self.sliders["naturalness"].value() / 100.0 if "naturalness" in self.sliders else 0.0,
+            "input_gain": self.sliders["input_gain"].value() / 100.0 if "input_gain" in self.sliders else 1.0,
+            "output_gain": self.sliders["output_gain"].value() / 100.0 if "output_gain" in self.sliders else 1.0,
+            "I_noise_reduce": self.chk_in_nr.isChecked() if hasattr(self, "chk_in_nr") else False,
+            "O_noise_reduce": self.chk_out_nr.isChecked() if hasattr(self, "chk_out_nr") else False,
+            "auto_gain": self.chk_auto_gain.isChecked() if hasattr(self, "chk_auto_gain") else True,
+            "f0method": "pm" if self.rb_pm.isChecked() else ("fcpe" if self.rb_fcpe.isChecked() else "rmvpe"),
+            "function": "im" if self.rb_monitor.isChecked() else "vc",
+            "block_time": self.sliders["block_time"].value() / 100.0 if "block_time" in self.sliders else 0.25,
+            "crossfade_length": self.sliders["crossfade_length"].value() / 100.0 if "crossfade_length" in self.sliders else 0.05,
+            "extra_time": self.sliders["extra_time"].value() / 100.0 if "extra_time" in self.sliders else 2.5,
+            "lookahead_time": self.sliders["lookahead_time"].value() / 100.0 if "lookahead_time" in self.sliders else 0.04,
+        }
+        if self.mode == "remote":
+            pth_data = self.pth_combo.currentData()
+            payload["pth_name"] = str(pth_data).strip() if pth_data else self.pth_combo.currentText().strip()
+            idx_data = self.index_combo.currentData()
+            if idx_data:
+                payload["index_name"] = str(idx_data).strip()
+            else:
+                idx_txt = self.index_combo.currentText().strip()
+                payload["index_name"] = "" if idx_txt in ("", "（不使用索引）") else idx_txt
+        else:
+            payload["pth_path"] = self._abs_pth()
+            payload["index_path"] = self._abs_index()
+
+        # ← 调试日志：看模型相关字段和 pth_combo 状态
+        self.append_log(
+            "[DEBUG] params pth_name=%r | combo.currentText=%r | combo.currentData=%r | _current_model=%r | index_name=%r"
+            % (
+                payload.get("pth_name"),
+                self.pth_combo.currentText(),
+                self.pth_combo.currentData(),
+                getattr(self, "_current_model", None),
+                payload.get("index_name"),
+            )
+        )
+
+        return json.dumps({"type": "params", "payload": payload}, ensure_ascii=False)
+
+    def _compose_remote_url(self):
+        host = self.edit_remote_host.text().strip()
+        port = self.spin_remote_port.value()
+        if not host:
+            return ""
+
+        # 拆分协议 + 剩余部分
+        proto = "ws://"
+        rest = host
+        if host.startswith("wss://"):
+            proto = "wss://"
+            rest = host[6:]
+        elif host.startswith("ws://"):
+            rest = host[5:]
+
+        # 拆分 host部分、端口、路径
+        m = re.match(r"^([^:/]+)(?::(\d+))?(.*)$", rest)
+        if not m:
+            return f"{proto}{rest}:{port}"
+
+        host_part = m.group(1)
+        existing_port = m.group(2)
+        path = m.group(3) or ""
+
+        if existing_port:
+            return f"{proto}{host_part}:{existing_port}{path}"
+        else:
+            return f"{proto}{host_part}:{port}{path}"
+
+    def _apply_remote_url_from_ui(self):
+        url = self._compose_remote_url()
+        if not url:
+            return
+        if url == self.remote_url:
+            return
+        self.remote_url = url
+        self._save_settings()
+        if self._remote_running:
+            self.append_log(f"远程地址已修改为 {url}，请断开后重新连接生效")
+
+    def _load_remote_url_to_ui(self):
+        if not hasattr(self, "edit_remote_host"):
+            return
+        url = self.remote_url or ""
+        proto = "ws://"
+        if url.startswith("wss://"):
+            proto = "wss://"
+            url = url[6:]
+        elif url.startswith("ws://"):
+            url = url[5:]
+
+        m = re.match(r"^([^:/]+)(?::(\d+))?(.*)$", url)
+        self.edit_remote_host.blockSignals(True)
+        self.spin_remote_port.blockSignals(True)
+        if m:
+            host_part = m.group(1) or ""
+            port_str = m.group(2)
+            self.edit_remote_host.setText(host_part)
+            if port_str:
+                self.spin_remote_port.setValue(int(port_str))
+            else:
+                # 保留 spin 默认值
+                pass
+        else:
+            self.edit_remote_host.setText(url)
+        self.edit_remote_host.blockSignals(False)
+        self.spin_remote_port.blockSignals(False)
+
+    def _test_remote_server(self):
+        import threading
+        import asyncio
+        import websockets
+        url = self._compose_remote_url()
+        if not url:
+            self.lbl_remote_hint.setText("请先填写服务器地址")
+            return
+        self._apply_remote_url_from_ui()
+        self.lbl_remote_hint.setText(f"正在连接 {url} …")
+
+        def _probe():
+            ok = False
+            err = ""
+            try:
+                from websockets.sync.client import connect
+                with connect(url, open_timeout=8):
+                    ok = True
+            except Exception as exc:
+                err = f"{type(exc).__name__}: {exc}"
+
+            QTimer.singleShot(0, self, lambda: self._on_probe_done(url, ok, err))
+
+        threading.Thread(target=_probe, daemon=True).start()
+            
+    def _sync_remote_params(self):
+        if self.mode != "remote" or not self._remote_running:
+            return
+        q = getattr(self, "_remote_send_q", None)
+        loop = getattr(self, "_remote_loop", None)
+        if q is None or loop is None:
+            return
+        import asyncio
+        payload_str = self._params_json()
+        try:
+            asyncio.run_coroutine_threadsafe(
+                self._enqueue_remote_param(q, payload_str), loop)
+        except Exception as exc:
+            self.append_log("[remote] 参数入队失败：%s" % exc)
+
+    @staticmethod
+    async def _enqueue_remote_param(q, payload_str):
+        if q.full():
+            try:
+                q.get_nowait()
+            except Exception:
+                pass
+        try:
+            q.put_nowait(("param", payload_str))
+        except Exception:
+            pass
+    
+    def _rebuild_remote_model_list(self):
+        """远程模式下，用服务器下发的模型清单重建左侧列表与索引下拉。"""
+        if self.mode != "remote" or not self._remote_models:
+            return
+        names = [m["name"] for m in self._remote_models]
+        self._all_models = list(names)
+        self._model_categories = {}
+        self.pinned_models = [p for p in self.pinned_models if p in names]
+        self.pth_combo.blockSignals(True)
+        self.pth_combo.clear()
+        for n in names:
+            self.pth_combo.addItem(n, n)   # 显示文本 = 真实值
+        cur = self._current_model
+        if cur in names:
+            idx = self.pth_combo.findData(cur)
+            if idx < 0:
+                idx = self.pth_combo.findText(cur)
+            if idx >= 0:
+                self.pth_combo.setCurrentIndex(idx)
+        elif names:
+            self.pth_combo.setCurrentIndex(0)
+        self.pth_combo.blockSignals(False)
+        self._on_model_changed(self.pth_combo.currentText())
+
+        self.index_combo.blockSignals(True)
+        self.index_combo.clear()
+        self.index_combo.addItem("（不使用索引）", "")
+        for i in self._remote_indexes:
+            self.index_combo.addItem(i, i)   # 显示文本 = 真实值
+        self.index_combo.blockSignals(False)
+
+        self._rebuild_model_list()
+        self._current_model = str(self.pth_combo.currentData() or self.pth_combo.currentText()).strip()
+        self._sync_remote_params()
+        self.append_log("服务器模型清单已同步：%d 个模型 / %d 个索引"
+                        % (len(names), len(self._remote_indexes)))
     def _toggle_theme(self):
         self._apply_theme("dark" if self.theme == "light" else "light", animate=True)
         self._save_settings()
@@ -3062,7 +3883,14 @@ class Studio(QMainWindow):
         if cur is None:
             return
         real = cur.data(Qt.UserRole)
-        if real and real != self.pth_combo.currentText():
+        if not real:
+            return
+        if real == self.pth_combo.currentText():
+            return
+        idx = self.pth_combo.findData(real)
+        if idx >= 0:
+            self.pth_combo.setCurrentIndex(idx)
+        else:
             self.pth_combo.setCurrentText(real)
 
     def _toggle_pin_model(self, fname):
@@ -3166,6 +3994,20 @@ class Studio(QMainWindow):
             self._open_model_location(fname)
 
     def _rebuild_model_list(self):
+        if self.mode == "remote":
+            names = [m["name"] for m in self._remote_models] or list(self._all_models)
+            q = (self.model_search.text() if hasattr(self, "model_search") else "").strip().lower()
+            self.model_list.blockSignals(True)
+            self.model_list.clear()
+            for n in names:
+                if q and q not in n.lower():
+                    continue
+                it = QListWidgetItem(("★ " if n in self.pinned_models else "") + n)
+                it.setData(Qt.UserRole, n)
+                self.model_list.addItem(it)
+            self.model_list.blockSignals(False)
+            self._sync_model_list_selection(self.pth_combo.currentText())
+            return
         if not hasattr(self, "model_list"):
             return
         q = (self.model_search.text() if hasattr(self, "model_search") else "").strip().lower()
@@ -3642,6 +4484,9 @@ class Studio(QMainWindow):
         )
 
     def _on_f0_changed(self, method):
+        if self.mode == "remote":
+            self._sync_remote_params()
+            return
         if not self.running or self.engine is None:
             return
         eng = self.engine
@@ -3667,7 +4512,9 @@ class Studio(QMainWindow):
         if not from_model_switch and not getattr(self, "_preset_guard", False):
             self._remember_preset()
             self._save_settings()
-            if self.running and self.engine is not None:
+            if self.mode == "remote":
+                self._sync_remote_params()
+            elif self.running and self.engine is not None:
                 idx_path = self._abs_index()
                 rate = self.sliders["index_rate"].value() / 100.0
                 eng = self.engine
@@ -3694,9 +4541,15 @@ class Studio(QMainWindow):
         if switched and not self._preset_guard:
             self._capture_preset(old)
         self._current_model = name or ""
-        need_idx_init = (not old) and hasattr(self, "index_combo") and self.index_combo.currentText() in ("", "（不使用索引）")
-        if (switched or need_idx_init) and not self._preset_guard and hasattr(self, "index_combo"):
-            self._set_index_combo_text(self._pick_index_for_model(name))
+
+        if hasattr(self, "lbl_hero_model"):
+            self.lbl_hero_model.setText(self._model_display_name(name))
+            self.lbl_hero_model.setToolTip(name or "")
+        if hasattr(self, "stat_model"):
+            self.stat_model.setText(name or "—")
+        self._sync_model_list_selection(name)
+        self._update_pin_button(name)
+
         if name and not self._preset_guard:
             # 运行中热切模型期间屏蔽滑块提前向旧模型下发参数/索引，待防抖后由 _run_hot_model_switch 原子生效
             if switched and self.running:
@@ -3707,19 +4560,19 @@ class Studio(QMainWindow):
                     self._switching_model_ui = False
             else:
                 self._apply_preset(name)
-        if hasattr(self, "lbl_hero_model"):
-            disp = self._model_display_name(name)
-            self.lbl_hero_model.setText(disp)
-            self.lbl_hero_model.setToolTip(name or "")
-        if hasattr(self, "stat_model"):
-            self.stat_model.setText(name or "—")
-        self._sync_model_list_selection(name)
-        self._update_pin_button(name)
+
+        need_idx_init = (not old) and hasattr(self, "index_combo") and self.index_combo.currentText() in ("", "（不使用索引）")
+        if (switched or need_idx_init) and not self._preset_guard and hasattr(self, "index_combo"):
+            self._set_index_combo_text(self._pick_index_for_model(name))
+
         self._on_index_changed(
             self.index_combo.currentText() if hasattr(self, "index_combo") else "",
             from_model_switch=True,
         )
         self._sync_mini_meta()
+        if self.mode == "remote":
+            self._sync_remote_params()
+            return
         if switched and self.running and self.engine is not None:
             self._formant_timer.stop()
             self._pending_formant = None
@@ -4134,6 +4987,17 @@ class Studio(QMainWindow):
         gb.addWidget(t_la, 1, 1)
         l_buf.addLayout(gb)
 
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        self.btn_apply_buffer = QPushButton("应用缓冲参数")
+        self.btn_apply_buffer.setEnabled(False)
+        self.btn_apply_buffer.setObjectName("ghost")
+        self.btn_apply_buffer.setCursor(Qt.PointingHandCursor)
+        self.btn_apply_buffer.setToolTip("四个缓冲参数改动后点此应用（本地重启音频流 / 远程发给服务器）")
+        self.btn_apply_buffer.clicked.connect(self._apply_buffer_params)
+        btn_row.addWidget(self.btn_apply_buffer)
+        l_buf.addLayout(btn_row)
+        
         nr_row = QHBoxLayout()
         nr_row.setSpacing(18)
         self.chk_in_nr = QCheckBox("输入 AI 降噪 (GTCRN)")
@@ -4170,6 +5034,32 @@ class Studio(QMainWindow):
         l_buf.addLayout(gpu_row)
         lay.addWidget(c_buf)
 
+        c_remote, l_remote = card("远程服务器", "标题栏切换本地/远程模式，此处配置连接地址")
+        self.edit_remote_host = QLineEdit()
+        self.edit_remote_host.setPlaceholderText("服务器 IP 或域名，如 192.168.1.20 或 ws://host")
+        self.spin_remote_port = QSpinBox()
+        self.spin_remote_port.setRange(1, 65535)
+        self.spin_remote_port.setValue(REMOTE_DEFAULT_PORT)
+        self.spin_remote_port.setFixedWidth(96)
+        row_r = QHBoxLayout()
+        row_r.setSpacing(10)
+        row_r.addLayout(field_row("服务器地址", self.edit_remote_host), 1)
+        row_r.addLayout(field_row("端口", self.spin_remote_port, label_w=40))
+        self.btn_remote_test = QPushButton("测试连接")
+        self.btn_remote_test.setObjectName("ghost")
+        self.btn_remote_test.setCursor(Qt.PointingHandCursor)
+        self.btn_remote_test.clicked.connect(self._test_remote_server)
+        row_r.addWidget(self.btn_remote_test)
+        l_remote.addLayout(row_r)
+        self.lbl_remote_hint = QLabel("")
+        self.lbl_remote_hint.setObjectName("hint")
+        self.lbl_remote_hint.setWordWrap(True)
+        l_remote.addWidget(self.lbl_remote_hint)
+        lay.addWidget(c_remote)
+
+        self.edit_remote_host.editingFinished.connect(self._apply_remote_url_from_ui)
+        self.spin_remote_port.valueChanged.connect(lambda _v: self._apply_remote_url_from_ui())
+        
         c_stat, l_stat = card("实时性能指标")
 
         mg = QGridLayout()
@@ -4453,7 +5343,8 @@ class Studio(QMainWindow):
         if not name:
             return
         entry = {
-            k: s.value() for k, s in self.sliders.items() if k in VOICE_PRESET_KEYS
+            k: s.value() for k, s in self.sliders.items()
+            if k in VOICE_PRESET_KEYS or k in BUFFER_KEYS
         }
         if hasattr(self, "index_combo"):
             entry["index"] = self.index_combo.currentText().strip() or "（不使用索引）"
@@ -4476,7 +5367,9 @@ class Studio(QMainWindow):
         self._preset_guard = True
         try:
             for k, v in preset.items():
-                if k not in VOICE_PRESET_KEYS:
+                if k == "index":
+                    continue
+                if k not in VOICE_PRESET_KEYS and k not in BUFFER_KEYS:
                     continue
                 s = self.sliders.get(k)
                 if s is not None:
@@ -4536,10 +5429,14 @@ class Studio(QMainWindow):
         if self.running:
             self.lbl_restart.setText("缓冲参数已修改，重启音频后生效")
             self.lbl_restart.setVisible(True)
+        if self.mode == "remote":
+            self._sync_remote_params()
 
     def _on_auto_gain_toggled(self, checked):
         if self.engine is not None and hasattr(self.engine, "set_auto_gain"):
             self.engine.set_auto_gain(bool(checked))
+        if self.mode == "remote":
+            self._sync_remote_params()
 
     def _on_nr_toggled(self, in_nr=None, out_nr=None):
         if self.engine is not None and hasattr(self.engine, "set_noise_reduce"):
@@ -4547,6 +5444,8 @@ class Studio(QMainWindow):
                 self.engine.set_noise_reduce(in_nr=in_nr, out_nr=out_nr)
             except Exception:
                 pass
+        if self.mode == "remote":
+            self._sync_remote_params()
 
     def _on_device_setting_changed(self, *_args):
         self._update_sr_health()
@@ -4554,35 +5453,45 @@ class Studio(QMainWindow):
             self.lbl_dev_restart.setVisible(True)
 
     def _on_slider(self, key, raw):
-        if key in VOICE_PRESET_KEYS:
+        if key in VOICE_PRESET_KEYS or key in BUFFER_KEYS:
             self._remember_preset()
-        if key == "pitch":
-            self._sync_mini_meta()
+        self._save_settings()
         if getattr(self, "_switching_model_ui", False) and key in VOICE_PRESET_KEYS:
             return
         if key == "voice_sim":
             if self.engine is not None:
                 self.engine.set_voice_sim(raw / 100.0)
+            if self.mode == "remote":
+                self._sync_remote_params()
             return
         if key == "naturalness":
             if self.engine is not None and hasattr(self.engine, "set_naturalness"):
                 self.engine.set_naturalness(raw / 100.0)
+            if self.mode == "remote":
+                self._sync_remote_params()
             return
         if key == "eq_high":
             if self.engine is not None:
                 self.engine.set_eq_high(raw)
+            if self.mode == "remote":
+                self._sync_remote_params()
             return
         if self.engine is not None and key in ("input_gain", "output_gain"):
             self.engine.set_gain(
                 self.sliders["input_gain"].value() / 100.0,
                 self.sliders["output_gain"].value() / 100.0,
             )
+        if key == "pitch":
+            self._sync_mini_meta()
         if key in BUFFER_KEYS:
             self._sync_latency_preset()
-            if self.running:
-                self.lbl_restart.setText("缓冲参数已修改，重启音频后生效")
+            if self.running or self._remote_running:
+                self.lbl_restart.setText("缓冲参数已修改，点「应用缓冲参数」生效")
                 self.lbl_restart.setVisible(True)
+                self.btn_apply_buffer.setEnabled(True)
             return
+        if self.mode == "remote":
+            self._sync_remote_params()
         if not self.running:
             return
         if key == "formant":
@@ -4644,6 +5553,56 @@ class Studio(QMainWindow):
         return main_vis, mini_vis
 
     def _poll_wave(self):
+        if self.mode == "remote":
+            if not self._remote_running:
+                return
+            try:
+                main_vis, mini_vis = self._ui_wave_visible()
+                if not main_vis and not mini_vis:
+                    return
+                in_q = getattr(self, "_remote_scope_in_q", None)
+                out_q = getattr(self, "_remote_scope_out_q", None)
+                if in_q is None or out_q is None:
+                    return
+                in_chunks = list(in_q); in_q.clear()
+                out_chunks = list(out_q); out_q.clear()
+                in_chunk = np.concatenate(in_chunks) if in_chunks else None
+                out_chunk = np.concatenate(out_chunks) if out_chunks else None
+                if out_chunk is not None and out_chunk.size:
+                    out_rms = float(np.sqrt(np.mean(out_chunk * out_chunk) + 1e-12))
+                    if main_vis and self.wave_out.enabled:
+                        self.wave_out.push(out_chunk)
+                else:
+                    out_rms = 0.0
+                if in_chunk is not None and in_chunk.size:
+                    in_rms = float(np.sqrt(np.mean(in_chunk * in_chunk) + 1e-12))
+                    if main_vis and self.wave_in.enabled:
+                        self.wave_in.push(in_chunk)
+                else:
+                    in_rms = 0.0
+                raw_mode = self.rb_monitor.isChecked()
+                if main_vis:
+                    self.bar_in.set_rms(in_rms)
+                    self.bar_out.set_rms(0.0 if self.muted else out_rms)
+                    self.hero_wave_pill.feed_rms(0.0 if self.muted else out_rms, running=not self.muted)
+                    if self.muted:
+                        txt, st = "⊘ 已静音", "muted"
+                    elif raw_mode:
+                        txt, st = ("● 原声输出" if self.hero_wave_pill.active else "○ 原声待机"), "raw"
+                    elif self.hero_wave_pill.active:
+                        txt, st = "● 正在输出", "active"
+                    else:
+                        txt, st = "○ 可松麦", "idle"
+                    if self.lbl_hero_ptt.text() != txt:
+                        self.lbl_hero_ptt.setText(txt)
+                    set_widget_prop(self.lbl_hero_ptt, "state", st)
+                if mini_vis:
+                    self.mini_bar.update_audio(in_rms, out_rms, True, muted=self.muted, raw_mode=raw_mode)
+            except Exception:
+                return
+            return
+
+        # ---- 本地模式 ----
         if self.engine is None or not self.running:
             return
         try:
@@ -4696,9 +5655,19 @@ class Studio(QMainWindow):
     def _set_function(self, fn):
         if self.engine is not None:
             self.engine.set_function(fn)
+        self._remote_bypass = (fn == "im")
         self.append_log("音频路由：%s" % ("原声直通" if fn == "im" else "变声输出"))
+        if self.mode == "remote":
+            self._sync_remote_params()
 
     def _toggle_mute(self):
+        if self.mode == "remote":
+            self.muted = not self.muted
+            if hasattr(self, "btn_mute"):
+                self.btn_mute.setText("已静音" if self.muted else "静音")
+                set_widget_prop(self.btn_mute, "muted", "true" if self.muted else "false")
+            self.append_log("麦克风：%s" % ("已静音" if self.muted else "已解除静音"))
+            return
         self.muted = not self.muted
         if self.engine is not None and hasattr(self.engine, "set_muted"):
             self.engine.set_muted(self.muted)
@@ -4926,6 +5895,12 @@ class Studio(QMainWindow):
             self.start_engine()
 
     def _toggle_running(self):
+        if self.mode == "remote":
+            if self._remote_running:
+                self._stop_remote()
+            else:
+                self._start_remote()
+            return
         if self.running:
             self.stop_engine()
         else:
@@ -4956,7 +5931,7 @@ class Studio(QMainWindow):
         self.hide()
         self.mini_bar.show()
         self.mini_bar.raise_()
-        if not self.running:
+        if not self.running and not self._remote_running:
             self.mini_bar.update_audio(0.0, 0.0, False, muted=self.muted)
 
     def _exit_mini_mode(self):
@@ -5068,13 +6043,17 @@ class Studio(QMainWindow):
         if not hasattr(self, "mini_bar"):
             return
         pitch = self.sliders["pitch"].value() if "pitch" in self.sliders else 0
+        running = self.running or self._remote_running
         self.mini_bar.sync_meta(
             self._model_display_name(self.pth_combo.currentText()), pitch, self.running, self._last_delay_ms
         )
 
     def _apply_run_ui(self, running, status_text=None):
-        self.btn_start.setEnabled(self.engine is not None)
-        self.btn_start.setText("■  停止变声" if running else "▶  开始变声")
+        self.btn_start.setEnabled(self.engine is not None or self.mode == "remote")
+        if self.mode == "remote":
+            self.btn_start.setText("■  断开服务器" if running else "▶  连接服务器")
+        else:
+            self.btn_start.setText("■  停止变声" if running else "▶  开始变声")
         self.btn_start.setObjectName("primaryRunning" if running else "primary")
         self.btn_start.style().unpolish(self.btn_start)
         self.btn_start.style().polish(self.btn_start)
@@ -5158,6 +6137,11 @@ class Studio(QMainWindow):
         self._update_dir_button_hint()
         self._apply_theme(data.get("theme", "light"))
 
+        self.mode = str(data.get("mode") or "local")
+        self.remote_url = str(data.get("remote_url") or ("ws://127.0.0.1:%d" % REMOTE_DEFAULT_PORT))
+        self._load_remote_url_to_ui()
+        QTimer.singleShot(0, lambda: self._apply_mode(self.mode))
+
         def set_combo(combo, value, editable):
             if not value:
                 return
@@ -5238,8 +6222,15 @@ class Studio(QMainWindow):
                 except Exception:
                     pass
         self._sync_latency_preset()
+        self._remember_preset()
 
     def _save_settings(self):
+        if getattr(self, "_save_timer", None) is not None:
+            self._save_timer.start()
+        else:
+            self._save_settings_now()
+            
+    def _save_settings_now(self):
         data = {
             "pth": self.pth_combo.currentText(),
             "index": self.index_combo.currentText(),
@@ -5263,12 +6254,14 @@ class Studio(QMainWindow):
             "mini_pos": self._mini_pos,
             "mini_opacity": round(float(self._mini_opacity), 2),
             "infer_device": getattr(self, "_infer_device_pref", "auto"),
-            "sliders": {k: s.value() for k, s in self.sliders.items()},
+            "sliders": {k: s.value() for k, s in self.sliders.items()} if self.sliders else {},
             "model_presets": self.model_presets,
             "pinned_models": self.pinned_models,
             "model_aliases": self.model_aliases,
             "extra_model_dirs": list(self.extra_model_dirs),
             "theme": self.theme,
+            "mode": self.mode,
+            "remote_url": self.remote_url,
         }
         tmp = SETTINGS_PATH + ".tmp"
         try:
@@ -5329,7 +6322,10 @@ class Studio(QMainWindow):
         return v
 
     def start_engine(self):
-        if self.running or self._starting:
+        if self.mode == "remote":
+            self._start_remote()
+            return
+        if self.running or self.worker is not None:
             return
         if self.engine is None:
             self.append_log("引擎还在加载，请稍候…")
@@ -5424,6 +6420,8 @@ class Studio(QMainWindow):
         self._apply_run_ui(False, "● 待机")
 
     def _check_devices(self):
+        if self.mode == "remote":
+            return
         if not self.running or self.engine is None:
             return
         route = getattr(self, "_active_route", None)
@@ -5491,6 +6489,22 @@ class Studio(QMainWindow):
                 pass
 
     def _poll_status(self):
+        if self.mode == "remote":
+            if self._remote_running and self._remote_connected:
+                infer_ms = int(getattr(self, "_last_remote_infer_ms", 0) or 0)
+                qd = int(getattr(self, "_last_remote_qdepth", 0) or 0)
+                self.lbl_side_stat.setText(
+                    "● 远程推理中 · 推理 %d ms · 队列 %d" % (infer_ms, qd)
+                    if infer_ms else "● 远程推理中 · 已连接"
+                )
+                set_widget_prop(self.lbl_side_stat, "state", "active")
+            elif self._remote_running:
+                self.lbl_side_stat.setText("○ 正在连接服务器…")
+                set_widget_prop(self.lbl_side_stat, "state", "standby")
+            else:
+                self.lbl_side_stat.setText("○ 远程模式 · 未连接")
+                set_widget_prop(self.lbl_side_stat, "state", "standby")
+            return
         if self.engine is None:
             return
         try:
@@ -5855,6 +6869,8 @@ class Studio(QMainWindow):
                 return
         self._unregister_hotkeys()
         self._save_settings()
+        if self._remote_running:
+            self._stop_remote()
         if getattr(self, "_tray_popover", None) is not None:
             try:
                 self._tray_popover.close()

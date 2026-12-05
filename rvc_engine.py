@@ -24,15 +24,9 @@ import torchaudio.transforms as tat
 from scipy.signal import butter, lfilter, resample_poly, sosfilt
 
 from configs.config import Config
+from infer import rtrvc as rvc_for_realtime
 from tools.cuda_graph import clear_cuda_graph_cache, cuda_graph_enabled, run_cuda_graph
-from tools.fast_rtrvc import (
-    FastRVC,
-    _torch_load_compat,
-    create_fcpe_model,
-    create_rmvpe_model,
-    load_index_bundle,
-    rvc_for_realtime,
-)
+from tools.fast_rtrvc import FastRVC, _torch_load_compat, create_rmvpe_model, load_index_bundle
 from tools.file_io import read_text
 from tools.gtcrn_denoiser import GTCRNDenoiser, create_gtcrn_denoiser
 from tools.torchgate import TorchGate
@@ -1229,7 +1223,7 @@ class VoiceEngine:
         prev_g = float(getattr(self, "_agc_gain", 1.0))
         if rms > 0.0080:  # 约 -42 dBFS 以上才视为有效人声，避免抬升气口与细微呼吸
             target_rms = 0.125  # -18 dBFS：HuBERT 与 RMVPE 最稳区间，保持近场贴耳电平
-            want_g = max(0.55, min(2.9, target_rms / rms))
+            want_g = max(0.3, min(2.9, target_rms / rms))
             alpha = 0.30 if want_g < prev_g else 0.15
             new_g = prev_g + (want_g - prev_g) * alpha
         else:
@@ -1595,6 +1589,13 @@ class VoiceEngine:
                 getattr(sin_gen, "__dict__", {}).pop("forward", None)
             getattr(old_net_g, "__dict__", {}).pop("infer", None)
             old_rvc.net_g = None
+        import gc
+        gc.collect()
+        try:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
 
     def hot_switch_model(self, pth_path, index_path="", pitch=None, formant=None, index_rate=None):
         """运行中热切声音模型（复用已加载的 HuBERT / F0 模型，支持中文路径，无需重启声卡流）。"""
@@ -1655,9 +1656,12 @@ class VoiceEngine:
         return True
 
 
-    def start_vc(self):
+    def init_engine(self):
+        """只加载模型与推理缓冲，不打开任何声卡。本地模式与远程服务器端共用。"""
         if self.stream is not None:
             self.stop_stream()
+        if not self.cfg.pth_path or not os.path.isfile(self.cfg.pth_path):
+            raise ValueError("pth_path 无效: %r" % self.cfg.pth_path)
         self._faulted = False
         self.cuda_faulted = False
         self.last_error = None
@@ -1678,11 +1682,17 @@ class VoiceEngine:
             self._release_old_rvc(old_rvc)
             self.rvc = None
             old_rvc = None
+            import gc
+            gc.collect()
+            try:
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
         elif old_rvc is not None and getattr(old_rvc, "net_g", None) is not None:
             clear_cuda_graph_cache(old_rvc.net_g)
         try:
             from tools.cuda_graph import empty_cuda_cache_safely
-
             empty_cuda_cache_safely(old_dev or self.rvc_config.device)
         except Exception:
             try:
@@ -1871,6 +1881,119 @@ class VoiceEngine:
         elif self.cfg.I_noise_reduce:
             self._log("GTCRN 权重不可用，输入降噪回退为 TorchGate")
         self.prewarm_cuda_graph()
+
+    def infer_chunk(self, indata):
+        x = np.asarray(indata, dtype=np.float32).reshape(-1)
+        if not hasattr(self, "_remote_pending"):
+            self._remote_pending = np.zeros(0, dtype=np.float32)
+        if x.size:
+            self._remote_pending = (
+                np.concatenate([self._remote_pending, x])
+                if self._remote_pending.size else x.copy()
+            )
+        max_pending = int(self.cfg.samplerate * 2)
+        if self._remote_pending.size > max_pending:
+            drop = self._remote_pending.size - max_pending
+            self._remote_pending = self._remote_pending[-max_pending:]
+            print("[ENG] _remote_pending 超限，丢弃 %d 采样" % drop)
+        outs = []
+        n = int(self.block_frame)
+        while self._remote_pending.size >= n:
+            block = self._remote_pending[:n]
+            self._remote_pending = self._remote_pending[n:]
+            y = self._process_block(block)
+            outs.append(y)
+        if not outs:
+            return None
+        return np.concatenate(outs) if len(outs) > 1 else outs[0]
+
+    def apply_remote_params(self, params):
+        p = dict(params or {})
+        print("[ENG] apply_remote_params: ", p)
+
+        rebuild_map = {
+            "block_time": "block_time",
+            "crossfade_length": "crossfade_length",
+            "extra_time": "extra_time",
+            "lookahead_time": "lookahead_time",
+        }
+        need_rebuild = False
+        for remote_key, cfg_attr in rebuild_map.items():
+            if remote_key in p:
+                old = float(getattr(self.cfg, cfg_attr, 0) or 0)
+                new = float(p[remote_key])
+                if abs(old - new) > 1e-6:
+                    setattr(self.cfg, cfg_attr, new)
+                    need_rebuild = True
+
+        # 2) 模型切换
+        new_pth = (p.get("pth_path") or "").strip()
+        if new_pth and new_pth != self.cfg.pth_path:
+            ok = False
+            if getattr(self, "_running", False) and getattr(self, "rvc", None) is not None:
+                ok = self.hot_switch_model(
+                    new_pth, p.get("index_path", self.cfg.index_path),
+                    p.get("pitch"), p.get("formant"), p.get("index_rate"),
+                )
+            if not ok:
+                # 远程模式（无声卡流）或热切失败：走完整重载
+                self.cfg.pth_path = new_pth
+                if "index_path" in p:
+                    self.cfg.index_path = p["index_path"] or ""
+                if p.get("index_rate") is not None:
+                    self.cfg.index_rate = float(p["index_rate"])
+                self.init_engine()   # 会按新 cfg.pth_path 重新加载模型
+        elif "index_path" in p or "index_rate" in p:
+            self.hot_switch_index(
+                p.get("index_path", self.cfg.index_path),
+                float(p.get("index_rate", self.cfg.index_rate)),
+            )
+
+        # 3) 滑块参数
+        for k in ("pitch", "formant", "threhold", "rms_mix_rate", "protect"):
+            if k in p:
+                self._apply_slider(k, float(p[k]))
+
+        # 4) 其他开关
+        if "deess" in p:
+            self.deesser_amount = float(p["deess"])
+            if self.deesser is not None:
+                self.deesser.set_amount(self.deesser_amount)
+        if "I_noise_reduce" in p or "O_noise_reduce" in p:
+            self.set_noise_reduce(in_nr=p.get("I_noise_reduce"), out_nr=p.get("O_noise_reduce"))
+        if "function" in p:
+            self.set_function(p["function"])
+        if "eq_high" in p:
+            self.set_eq_high(float(p["eq_high"]))
+        if "voice_sim" in p:
+            self.set_voice_sim(float(p["voice_sim"]))
+        if "naturalness" in p:
+            self.set_naturalness(float(p["naturalness"]))
+        if "auto_gain" in p:
+            self.set_auto_gain(bool(p["auto_gain"]))
+        if "input_gain" in p or "output_gain" in p:
+            self.set_gain(p.get("input_gain"), p.get("output_gain"))
+        if "f0method" in p:
+            self.set_f0_method(str(p["f0method"]))
+
+        # 5) 缓冲参数变更 -> 重启音频流
+        if need_rebuild:
+            try:
+                was_running = self._running
+                self.stop_stream()
+                self.init_engine()
+                if was_running:
+                    self.start_stream()
+                self._last_remote_rebuild_pending = False
+            except Exception as exc:
+                self._last_remote_rebuild_pending = True
+        else:
+            self._last_remote_rebuild_pending = False
+        return True
+
+    def start_vc(self):
+        """本地模式：初始化引擎 + 打开声卡。与原来行为完全一致。"""
+        self.init_engine()
         self.start_stream()
 
 
@@ -2028,8 +2151,10 @@ class VoiceEngine:
                 self._logger.exception("PortAudio stream close failed")
         if self._in_ring is not None:
             self._in_ring.clear()
+            self._in_ring = None
         if self._out_ring is not None:
             self._out_ring.clear()
+            self._out_ring = None
         if self.ai_denoiser is not None:
             self.ai_denoiser.reset()
         self.stat_running = False
@@ -2039,6 +2164,10 @@ class VoiceEngine:
         self.out_rms_last = 0.0
         self.scope_in = None
         self.scope_out = None
+        self._hp_state = None
+        self._eq_coeffs = None
+        self._eq_zi = None
+        self._eq_sr = 0
         with self._scope_lock:
             self._scope_in_q.clear()
             self._scope_out_q.clear()
@@ -2170,7 +2299,9 @@ class VoiceEngine:
             if chunk is None:
                 self._in_event.wait(timeout=0.02)
                 self._in_event.clear()
-                continue
+                chunk = in_ring.read_exact(self.block_frame)
+                if chunk is None:
+                    continue
             now = time.perf_counter()
             with self._lat_lock:
                 if self._last_cb_at:
@@ -2203,7 +2334,7 @@ class VoiceEngine:
         if thr_db > -60.0:
             is_silent_block = (self._gate_gain <= 0.01 and block_rms < 1.5e-3)
         elif getattr(self, "auto_gain", True):
-            is_silent_block = (block_rms < 2.2e-3)  # < -53 dBFS 纯底噪静默
+            is_silent_block = (self._gate_gain <= 0.01 and block_rms < 2.2e-3)
         else:
             is_silent_block = False
         if is_silent_block:
@@ -2286,6 +2417,7 @@ class VoiceEngine:
             and is_silent_block
             and self._out_gate_gain <= 1e-4
             and self._silent_samples >= self.input_wav.shape[0]
+            and block_rms < 5e-4   # 只有真正的底噪才跳过推理
         )
         if silence_bypass and not getattr(self, "_sola_has_energy", True):
             # 长静音且 SOLA 尾音缓冲已归零：零 GPU 分配、零 D2H 拷贝、跳过全部无意义后处理
