@@ -28,6 +28,7 @@ from tools.cuda_graph import clear_cuda_graph_cache, cuda_graph_enabled, run_cud
 from tools.fast_rtrvc import (
     FastRVC,
     _torch_load_compat,
+    create_fcpe_model,
     create_rmvpe_model,
     load_index_bundle,
     rvc_for_realtime,
@@ -1527,10 +1528,7 @@ class VoiceEngine:
                         if self.rvc is rvc:
                             rvc.model_rmvpe = m
                 elif method == "fcpe" and not hasattr(rvc, "model_fcpe"):
-                    from infer.fcpe import FCPEInfer
-
-                    with _torch_load_compat():
-                        m = FCPEInfer(rvc.device)
+                    m = create_fcpe_model(rvc.device)
                     with self._cb_lock:
                         if self.rvc is rvc:
                             rvc.model_fcpe = m

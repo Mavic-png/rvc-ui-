@@ -399,9 +399,48 @@ class IndexBundle:
         self.use_fp16_dist = True
 
 
+def _load_rmvpe_class():
+    """加载 RMVPE 类：优先新版 infer.rmvpe，自动兼容老版整合包 infer.lib.rmvpe / rmvpe。"""
+    errors = []
+    for mod_name in ("infer.rmvpe", "infer.lib.rmvpe", "rmvpe"):
+        try:
+            mod = importlib.import_module(mod_name)
+            cls = getattr(mod, "RMVPE", None)
+            if cls is not None:
+                return cls
+            errors.append("%s（缺少 RMVPE 类）" % mod_name)
+        except Exception as exc:
+            errors.append("%s: %s" % (mod_name, exc))
+    raise RuntimeError(
+        "未找到 RMVPE 音高模块（infer/rmvpe.py 或 infer/lib/rmvpe.py）。\n"
+        "可在主控台将音高算法切换为 PM，或使用完整版原版 RVC 整合包。\n（%s）" % " | ".join(errors)
+    )
+
+
+def create_fcpe_model(device):
+    """加载 FCPE 音高模型：优先新版 infer.fcpe，自动兼容 infer.lib.fcpe，缺失时给出中文提示。"""
+    errors = []
+    for mod_name in ("infer.fcpe", "infer.lib.fcpe"):
+        try:
+            mod = importlib.import_module(mod_name)
+            cls = getattr(mod, "FCPEInfer", None)
+            if cls is not None:
+                with _torch_load_compat():
+                    return cls(device)
+            errors.append("%s（缺少 FCPEInfer 类）" % mod_name)
+        except Exception as exc:
+            errors.append("%s: %s" % (mod_name, exc))
+    raise RuntimeError(
+        "当前 RVC 整合包未内置 FCPE 音高模块（infer/fcpe.py）。\n"
+        "请将主控台「音高算法」切换为 RMVPE 或 PM，或升级至最新版原版 RVC 整合包。\n（%s）" % " | ".join(errors)
+    )
+
+
 def create_rmvpe_model(model_path, is_half, device):
     """创建 RMVPE 模型；需要 FP32 时绕过上游 infer/rmvpe.py 在 CUDA 下强行覆盖 is_half=True 的逻辑（零改上游）。"""
-    from infer.rmvpe import RMVPE
+    RMVPE = _load_rmvpe_class()
+    if model_path and (not os.path.isfile(model_path)) and os.path.isfile("rmvpe.pt"):
+        model_path = "rmvpe.pt"
 
     dev_str = str(device)
     with _torch_load_compat():
@@ -889,10 +928,7 @@ class FastRVC(rvc_for_realtime.RVC):
 
     def get_f0_fcpe(self, x, f0_up_key):
         if not hasattr(self, "model_fcpe"):
-            from infer.fcpe import FCPEInfer
-
-            with _torch_load_compat():
-                self.model_fcpe = FCPEInfer(self.device)
+            self.model_fcpe = create_fcpe_model(self.device)
         f0 = self.model_fcpe.infer(
             x.unsqueeze(0).float(), sr=16000, decoder_mode="local_argmax", threshold=0.006,
         ).squeeze().detach().cpu().numpy()

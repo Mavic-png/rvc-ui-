@@ -2412,10 +2412,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.0.29")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.0.30")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.0.29"
+    APP_VERSION = "v3.0.30"
 
 
 class UpdateCheckWorker(QThread):
