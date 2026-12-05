@@ -10,6 +10,27 @@ import sys
 import numpy as np
 import websockets
 
+import time
+
+_warm_state = {"last": 0.0}
+
+def _warmup_infer(engine):
+    """用零音频走一遍真实推理链，保持 GPU/CUDA 热状态，消除开口冷启动咔哒。
+    节流：至少间隔 1 秒，避免心跳太密空烧。"""
+    now = time.time()
+    if now - _warm_state["last"] < 1.0:
+        return
+    _warm_state["last"] = now
+    try:
+        # 与 build_engine 里的配置对齐
+        sr = 48000
+        chunk_sec = engine.cfg.block_time          # 服务器实际的块长（0.25）
+        silent = np.zeros(int(sr * chunk_sec), dtype=np.float32)
+        # 直接调真实推理入口，f0/转换/后处理整条链都会执行
+        engine.infer_chunk(silent)
+    except Exception as e:
+        print("warmup skipped:", e)
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from rvc_engine import VoiceEngine  # noqa: E402
 
@@ -110,7 +131,7 @@ def build_engine(registry):
     engine.cfg.samplerate = 48000
     engine.cfg.block_time = 0.25
     engine.cfg.crossfade_time = 0.05
-    engine.cfg.extra_time = 2.5
+    engine.cfg.extra_time = 1.0
     engine.cfg.lookahead_time = 0.04
     engine.cfg.protect = 0.33
     engine.cfg.I_noise_reduce = False
@@ -133,8 +154,10 @@ async def handle(ws, *, engine, registry, infer_lock):
         return
 
     audio_q = asyncio.Queue(maxsize=512)
+    last_params_key = None          # ← 去重：放在循环外，只定义一次
 
     async def receiver():
+        nonlocal last_params_key
         try:
             async for msg in ws:
                 if isinstance(msg, bytes):
@@ -142,6 +165,11 @@ async def handle(ws, *, engine, registry, infer_lock):
                         await ws.send(json.dumps({"type": "error", "payload": "bad chunk size"}))
                         continue
                     pcm = np.frombuffer(msg, dtype=np.float32)
+                    if pcm.size <= 2:
+                        async with infer_lock:
+                            await asyncio.get_running_loop().run_in_executor(
+                                None, _warmup_infer, engine)
+                        continue
                     if pcm.size == 0:
                         continue
                     if audio_q.full():
@@ -156,14 +184,17 @@ async def handle(ws, *, engine, registry, infer_lock):
                     t = data.get("type")
                     if t == "params":
                         payload = data.get("payload") or {}
-                        resolved = resolve_params(payload, registry)
-                        engine.apply_remote_params(resolved)
-                        await ws.send(json.dumps({"type": "params_ok"}))
-                    elif t == "rescan":
-                        models = registry.rescan()
-                        await ws.send(json.dumps({"type": "models", "payload": models}, ensure_ascii=False))
-                    else:
-                        await ws.send(json.dumps({"type": "error", "payload": "unknown type: %r" % t}))
+                        key = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+                        if key == last_params_key:
+                            await ws.send(json.dumps({"type": "params_ok"}))
+                            continue          # ← 重复参数：直接跳过，不打印不重载
+                        last_params_key = key
+                        try:
+                            resolved = resolve_params(payload, registry)
+                            engine.apply_remote_params(resolved)
+                            await ws.send(json.dumps({"type": "params_ok"}))
+                        except Exception as exc:
+                            await ws.send(json.dumps({"type": "error", "payload": str(exc)}, ensure_ascii=False))
         except websockets.exceptions.ConnectionClosedError:
             print("客户端异常断开")
         except websockets.exceptions.ConnectionClosedOK:

@@ -2979,6 +2979,9 @@ class Studio(QMainWindow):
         import asyncio, queue
         import sounddevice as sd
 
+        self._last_remote_infer_ms = 0
+        self._last_remote_qdepth = 0
+
         def _find_dev(name, kind, host_name=""):
             if not name:
                 return None
@@ -3005,7 +3008,8 @@ class Studio(QMainWindow):
                             return i
                     for i, d in enumerate(devs):
                         if d.get("hostapi") == target_api and _ok(d) and (
-                            d["name"].startswith(name) or name.startswith(d["name"])):
+                            d["name"].startswith(name) or name.startswith(d["name"])
+                        ):
                             return i
                 for i, d in enumerate(devs):
                     if _ok(d) and d["name"] == name:
@@ -3021,8 +3025,6 @@ class Studio(QMainWindow):
         in_dev = _find_dev(self.in_combo.currentText(), "in", host_name)
         out_dev = _find_dev(self.out_combo.currentText(), "out", host_name)
 
-        # ---- 本地模式里做过的初始化，远程模式也做一遍 ----
-
         sd._terminate()
         sd._initialize()
 
@@ -3036,32 +3038,95 @@ class Studio(QMainWindow):
         self._remote_in_q, self._remote_out_q = in_q, out_q
         stop_evt = self._remote_stop
         sr = 48000
-        chunk = max(160, sr * 20 // 1000)
+        chunk = max(160, sr * 50 // 1000)
         bypass_q = queue.Queue(maxsize=8)
         play_buf = np.zeros(0, dtype=np.float32)
+        prebuffer_frames = sr * 500 // 1000   # 先攒 500ms 再开播，吸收网络抖动
+        prebuffer_ok = False
+        max_play_ms = 400                     # 播放缓冲水位上限，超过则慢慢排水防延迟累积
         stat = {"mic": 0, "recv": 0, "spk": 0}
-        
+
         remote_scope_in_q = deque(maxlen=12)
         remote_scope_out_q = deque(maxlen=12)
-        
+
         self._remote_scope_in_q = remote_scope_in_q
         self._remote_scope_out_q = remote_scope_out_q
+
+        # 噪声门参数，每次 worker 启动就重置
+        voice_hang = 0
+        HANG_FRAMES = 20
+        noise_floor = 0.0005
+        rms_smooth = 0.0
+        alpha_rms = 0.15
+        alpha_up = 0.001
+        alpha_down = 0.02
+        gate_ratio = 1.8
+        hold_ratio = 1.2    # 长音维持门限，低于激活门
+        min_floor = 0.0003
+        silent_tick = [0]
+        
         def mic_cb(indata, frames, t, status):
+            nonlocal voice_hang, noise_floor, rms_smooth
             x = np.asarray(indata, dtype=np.float32).reshape(-1).copy()
             remote_scope_in_q.append(x)
+
             if self._remote_bypass:
                 if bypass_q.full():
-                    try: bypass_q.get_nowait()
-                    except queue.Empty: pass
-                bypass_q.put_nowait(x)
+                    try:
+                        bypass_q.get_nowait()
+                    except queue.Empty:
+                        pass
+                    bypass_q.put_nowait(x)
+                    return
+
+            rms_raw = np.sqrt(np.mean(x * x))
+            rms_smooth = alpha_rms * rms_raw + (1.0 - alpha_rms) * rms_smooth
+
+            thresh_attack = max(min_floor, noise_floor * gate_ratio)
+            thresh_hold   = max(min_floor, noise_floor * hold_ratio)
+
+            if rms_smooth >= thresh_attack:
+                voice_hang = HANG_FRAMES
+                silent_tick[0] = 0
+            elif voice_hang > 0:
+                # 还在维持区间，刷新 hang，长音稳住
+                if rms_smooth >= thresh_hold:
+                    voice_hang = HANG_FRAMES
+                else:
+                    voice_hang -= 1
+            else:
+                # 完全静音，才更新噪声底
+                if rms_smooth > noise_floor:
+                    noise_floor = noise_floor + alpha_up * (rms_smooth - noise_floor)
+                else:
+                    noise_floor = noise_floor + alpha_down * (rms_smooth - noise_floor)
+
+            noise_floor = max(noise_floor, min_floor)
+
+            # 静音门控：只有检测到语音（含句尾维持期）才发送
+            # voice_hang > 0 表示语音刚结束的维持期，继续发送保证句尾不被截断
+            if voice_hang <= 0 and rms_smooth < thresh_attack:
+                silent_tick[0] += 1
+                if silent_tick[0] >= 40:   # 50ms × 40 ≈ 2 秒发一个心跳空包
+                    silent_tick[0] = 0
+                    if in_q.full():
+                        try:
+                            in_q.get_nowait()
+                        except queue.Empty:
+                            pass
+                    in_q.put_nowait(np.zeros(1, dtype=np.float32))
                 return
+
             if in_q.full():
-                try: in_q.get_nowait()
-                except queue.Empty: pass
+                try:
+                    in_q.get_nowait()
+                except queue.Empty:
+                    pass
             in_q.put_nowait(x)
 
+
         def spk_cb(outdata, frames, t, status):
-            nonlocal play_buf
+            nonlocal play_buf, prebuffer_ok
             try:
                 if self.muted:
                     outdata.fill(0.0)
@@ -3072,32 +3137,54 @@ class Studio(QMainWindow):
                         return
                     src = bypass_q.get_nowait()
                 else:
-                    while play_buf.size < frames and not out_q.empty():
-                        try: y = out_q.get_nowait()
-                        except queue.Empty: break
+                    # 预缓冲：攒够 150ms 再开播
+                    if not prebuffer_ok:
+                        pending = play_buf.size + out_q.qsize() * chunk
+                        if pending < prebuffer_frames:
+                            outdata.fill(0.0)
+                            return
+                        prebuffer_ok = True
+                    # 尽量把队列搬进 play_buf（水位上限 400ms），保持平滑
+                    max_buf = sr * max_play_ms // 1000
+                    while play_buf.size < max_buf and not out_q.empty():
+                        try:
+                            y = out_q.get_nowait()
+                        except queue.Empty:
+                            break
                         play_buf = np.concatenate([play_buf, y]) if play_buf.size else y
-                    max_buf = sr // 5  # 200ms 上限，防止积压导致延迟无限增长
-                    if play_buf.size > max_buf:
-                        play_buf = play_buf[-max_buf:]
                     if play_buf.size < frames:
                         outdata.fill(0.0)
                         return
-                    src = play_buf[:frames]
-                    play_buf = play_buf[frames:]
+                    else:
+                        src = play_buf[:frames]
+                        play_buf = play_buf[frames:]
+                        # 水位过高（>400ms）时每次多排水 5ms，把延迟慢慢拉回
+                        excess = play_buf.size - max_buf
+                        if excess > chunk:
+                            drain = max(1, chunk // 4)
+                            play_buf = play_buf[drain:]
                 n = min(len(src), frames)
+                spk_cb.last_tail = src[:n].copy()
                 remote_scope_out_q.append(src[:n].copy())
                 if outdata.ndim == 1:
                     outdata[:n] = src[:n]
-                    if n < frames: outdata[n:] = 0.0
+                    if n < frames:
+                        outdata[n:] = 0.0
                 else:
                     outdata[:n, 0] = src[:n]
                     if outdata.shape[1] > 1:
                         outdata[:n, 1] = src[:n]
-                    if n < frames: outdata[n:] = 0.0
-            except Exception as e:
-                try: outdata.fill(0.0)
-                except Exception: pass
+                    if n < frames:
+                        outdata[n:] = 0.0
+            except Exception:
+                try:
+                    outdata.fill(0.0)
+                except Exception:
+                    pass
 
+
+        spk_cb.last_tail = np.zeros(0, dtype=np.float32)
+        
         async def run():
             self._remote_connected = False
             self._remote_ws = None
@@ -3143,13 +3230,27 @@ class Studio(QMainWindow):
                                 break
 
                     async def audio_pump():
+                        last_send = time.time()
                         while not stop_evt.is_set():
                             try:
                                 x = await asyncio.get_running_loop().run_in_executor(
                                     None, in_q.get, True, 0.1
                                 )
                             except queue.Empty:
+                                # 队列空：超过 2 秒没发过任何数据，就发一个心跳空包
+                                if time.time() - last_send >= 2.0:
+                                    try:
+                                        send_q.put_nowait(("audio", np.zeros(1, dtype=np.float32)))
+                                        last_send = time.time()
+                                    except Exception:
+                                        pass
                                 continue
+                            # 攒 2 块（约 40ms）一起发，减少网络包数量、增强抗抖动
+                            try:
+                                x2 = in_q.get_nowait()
+                                x = np.concatenate([x, x2])
+                            except queue.Empty:
+                                pass
                             if send_q.full():
                                 try:
                                     send_q.get_nowait()
@@ -3157,10 +3258,18 @@ class Studio(QMainWindow):
                                     pass
                             try:
                                 send_q.put_nowait(("audio", x))
+                                last_send = time.time()
                             except Exception:
                                 pass
 
+
+
                     async def receiver():
+                        try:
+                            send_q.put_nowait(("param", self._params_json()))
+                            self.append_log("[remote] 已发送初始参数")
+                        except Exception as exc:
+                            self.append_log(f"[remote] 初始参数入队失败：{exc}")
                         async for msg in ws:
                             if stop_evt.is_set():
                                 break
@@ -3172,12 +3281,24 @@ class Studio(QMainWindow):
                                 if data.get("type") == "models":
                                     payload = data.get("payload") or []
                                     self._remote_models = payload
-                                    self._remote_indexes = sorted({i for m in payload for i in (m.get("indexes") or [])})
+                                    self._remote_indexes = sorted(
+                                        {i for m in payload for i in (m.get("indexes") or [])}
+                                    )
                                     self.remote_models_ready.emit()
                                     continue
                                 elif data.get("type") == "params_ok":
                                     if data.get("rebuild_pending"):
                                         self.append_log("服务器提示：缓冲参数需重连生效")
+                                    continue
+                                elif data.get("type") == "stats":
+                                    p = data.get("payload") or {}
+                                    infer_ms = int(p.get("infer_ms") or 0)
+                                    q_depth = int(p.get("out_queue") or 0)
+                                    if infer_ms:
+                                        self._last_remote_infer_ms = infer_ms
+                                    if q_depth:
+                                        self._last_remote_qdepth = q_depth
+                                    continue
                                 continue
                             y = np.frombuffer(msg, dtype=np.float32)
                             if y.size == 0:
@@ -3189,12 +3310,6 @@ class Studio(QMainWindow):
                                     pass
                             out_q.put_nowait(y)
 
-                    try:
-                        send_q.put_nowait(("param", self._params_json()))
-                        self.append_log("[remote] 已发送初始参数")
-                    except Exception as exc:
-                        self.append_log(f"[remote] 初始参数入队失败：{exc}")
-
                     await asyncio.gather(sender(), audio_pump(), receiver())
             finally:
                 self._remote_connected = False
@@ -3203,9 +3318,7 @@ class Studio(QMainWindow):
                 self._remote_send_q = None
                 self.append_log("[remote] 连接会话结束")
 
-
         try:
-            # 不传 device=，走 sd.default.device，和本地模式一致
             in_stream = sd.InputStream(callback=mic_cb, channels=1, samplerate=sr,
                                        blocksize=chunk, dtype="float32")
             out_stream = sd.OutputStream(callback=spk_cb, channels=1, samplerate=sr,
@@ -3216,18 +3329,22 @@ class Studio(QMainWindow):
             for s in ("in_stream", "out_stream"):
                 st = locals().get(s)
                 if st is not None:
-                    try: st.stop(); st.close()
-                    except Exception: pass
+                    try:
+                        st.stop()
+                        st.close()
+                    except Exception:
+                        pass
             self.append_log("远程模式打开音频设备失败：%s" % exc)
             self._remote_running = False
             self._remote_connected = False
             QTimer.singleShot(0, lambda: self._apply_run_ui(False, "●  音频设备失败"))
             QTimer.singleShot(0, lambda: self.btn_start.setText(
-                "▶  连接服务器" if self.mode == "remote" else "▶  开始变声"))
+                "▶  连接服务器" if self.mode == "remote" else "▶  开始变声"
+            ))
             return
+
         retry_delay = 1.0
         while not stop_evt.is_set():
-            # 重连前清空队列，保持声卡回调与 run() 引用同一组对象（不重建，避免闭包写旧队列）
             for _q in (in_q, out_q, bypass_q):
                 while True:
                     try:
@@ -3235,20 +3352,30 @@ class Studio(QMainWindow):
                     except queue.Empty:
                         break
             play_buf = np.zeros(0, dtype=np.float32)
+            prebuffer_ok = False
+            spk_cb.last_tail = np.zeros(0, dtype=np.float32)
             try:
                 asyncio.run(run())
             except Exception as exc:
                 self.append_log("[remote] run() 异常:%s" % exc)
                 continue
             finally:
-                try: in_stream.stop()
-                except Exception: pass
-                try: in_stream.close()
-                except Exception: pass
-                try: out_stream.stop()
-                except Exception: pass
-                try: out_stream.close()
-                except Exception: pass
+                try:
+                    in_stream.stop()
+                except Exception:
+                    pass
+                try:
+                    in_stream.close()
+                except Exception:
+                    pass
+                try:
+                    out_stream.stop()
+                except Exception:
+                    pass
+                try:
+                    out_stream.close()
+                except Exception:
+                    pass
             if stop_evt.is_set() or not self._remote_running:
                 break
             self.append_log("与服务器断开，%0.1f 秒后自动重连…" % retry_delay)
@@ -3264,7 +3391,7 @@ class Studio(QMainWindow):
             except Exception as exc:
                 self.append_log("重连时打开音频设备失败：%s" % exc)
                 break
-                
+
     def _params_json(self):
         payload = {
             "pitch": self.sliders["pitch"].value() if "pitch" in self.sliders else 0,
@@ -6364,7 +6491,12 @@ class Studio(QMainWindow):
     def _poll_status(self):
         if self.mode == "remote":
             if self._remote_running and self._remote_connected:
-                self.lbl_side_stat.setText("● 远程推理中 · 已连接")
+                infer_ms = int(getattr(self, "_last_remote_infer_ms", 0) or 0)
+                qd = int(getattr(self, "_last_remote_qdepth", 0) or 0)
+                self.lbl_side_stat.setText(
+                    "● 远程推理中 · 推理 %d ms · 队列 %d" % (infer_ms, qd)
+                    if infer_ms else "● 远程推理中 · 已连接"
+                )
                 set_widget_prop(self.lbl_side_stat, "state", "active")
             elif self._remote_running:
                 self.lbl_side_stat.setText("○ 正在连接服务器…")

@@ -1929,11 +1929,20 @@ class VoiceEngine:
         # 2) 模型切换
         new_pth = (p.get("pth_path") or "").strip()
         if new_pth and new_pth != self.cfg.pth_path:
-            ok = self.hot_switch_model(
-                new_pth,
-                p.get("index_path", self.cfg.index_path),
-                p.get("pitch"), p.get("formant"), p.get("index_rate"),
-            )
+            ok = False
+            if getattr(self, "_running", False) and getattr(self, "rvc", None) is not None:
+                ok = self.hot_switch_model(
+                    new_pth, p.get("index_path", self.cfg.index_path),
+                    p.get("pitch"), p.get("formant"), p.get("index_rate"),
+                )
+            if not ok:
+                # 远程模式（无声卡流）或热切失败：走完整重载
+                self.cfg.pth_path = new_pth
+                if "index_path" in p:
+                    self.cfg.index_path = p["index_path"] or ""
+                if p.get("index_rate") is not None:
+                    self.cfg.index_rate = float(p["index_rate"])
+                self.init_engine()   # 会按新 cfg.pth_path 重新加载模型
         elif "index_path" in p or "index_rate" in p:
             self.hot_switch_index(
                 p.get("index_path", self.cfg.index_path),
