@@ -23,7 +23,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 
-APP_VERSION = "v3.1.4"
+APP_VERSION = "v3.1.5"
 GITHUB_OWNER = "Mavic-png"
 GITHUB_REPO = "rvc-ui-"
 RELEASES_API = "https://api.github.com/repos/%s/%s/releases?per_page=30" % (GITHUB_OWNER, GITHUB_REPO)

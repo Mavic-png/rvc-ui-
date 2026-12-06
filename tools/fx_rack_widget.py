@@ -4,8 +4,8 @@ import copy
 import math
 import time
 
-from PySide6.QtCore import QMimeData, QPoint, QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QDrag, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
+from PySide6.QtCore import QMimeData, QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QDrag, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -48,6 +48,20 @@ def _cat_color(mid):
         return "#18181B"
     cat = FX_SPECS.get(mid, {}).get("category", "dynamics")
     return FX_CAT_COLORS.get(cat, "#10B981")
+
+
+def _make_cat_dot_icon(color_hex):
+    """分类筛选按钮上的 7px 彩色圆点图例（与效果器卡左侧色条一一对应）。"""
+    pm = QPixmap(16, 16)
+    pm.setDevicePixelRatio(2.0)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(color_hex))
+    p.drawEllipse(QRectF(1.0, 1.0, 6.0, 6.0))
+    p.end()
+    return QIcon(pm)
 
 
 def _module_summary(mid, ms, gr_db=0.0):
@@ -925,11 +939,12 @@ class FxRackPage(QScrollArea):
 
     state_changed = Signal(dict)
 
-    def __init__(self, theme_getter, card_factory, slider_factory=None, parent=None):
+    def __init__(self, theme_getter, card_factory, slider_factory=None, modern=False, parent=None):
         super().__init__(parent)
         self._t = theme_getter
         self._card_factory = card_factory
         self._slider_factory = slider_factory
+        self._modern = bool(modern)
         self._state = default_rack_state()
         self._selected_id = "deesser"
         self._active_cat = "all"
@@ -948,10 +963,12 @@ class FxRackPage(QScrollArea):
         lay.setSpacing(12)
 
         # 1. 顶部精简总控条 + 凹槽信号流导轨（合体成一张高级工作室主卡）
-        self._rail_card, l_rail = card_factory(
-            "效果机架 · 信号流轨道",
-            "按住效果块左右拖过 ⚡ RVC 核心自由排前后级 · 0 ms 额外延迟",
+        rail_tip = (
+            "拖拽效果块排序，拖过 ⚡ RVC 核心可切前/后级 · 0 ms 额外延迟"
+            if self._modern else
+            "按住效果块左右拖过 ⚡ RVC 核心自由排前后级 · 0 ms 额外延迟"
         )
+        self._rail_card, l_rail = card_factory("效果机架 · 信号流轨道", rail_tip)
         ctrl = QHBoxLayout()
         ctrl.setSpacing(8)
         self.btn_master = QPushButton("● 机架开启")
@@ -1011,9 +1028,13 @@ class FxRackPage(QScrollArea):
         well_lay.addWidget(self._chain_scroll)
         l_rail.addWidget(self._rail_well)
 
-        self.lbl_chain_hint = QLabel("提示：可直接从下方「效果器库」点 + 添加，或按住直接拖放到上方轨道的任意位置。")
+        self.lbl_chain_hint = QLabel(
+            "" if self._modern else "提示：可直接从下方「效果器库」点 + 添加，或按住直接拖放到上方轨道的任意位置。"
+        )
         self.lbl_chain_hint.setObjectName("sectionHint")
         self.lbl_chain_hint.setWordWrap(True)
+        if self._modern:
+            self.lbl_chain_hint.setVisible(False)
         l_rail.addWidget(self.lbl_chain_hint)
         lay.addWidget(self._rail_card)
 
@@ -1023,12 +1044,14 @@ class FxRackPage(QScrollArea):
         lay.addWidget(self._insp_card)
 
         # 3. 底部自选效果器库（12 款，4 分类筛选）
-        c_lib, l_lib = card_factory(
-            "效果器库（12 款广播级模块）",
-            "点「+ 添加」加入机架，或按住直接拖到上方导轨（可拖至 ⚡ RVC 左侧作前级）",
+        lib_tip = (
+            "点「+ 添加」或直接拖入上方轨道"
+            if self._modern else
+            "点「+ 添加」加入机架，或按住直接拖到上方导轨（可拖至 ⚡ RVC 左侧作前级）"
         )
+        self._lib_card, l_lib = card_factory("效果器库（12 款广播级模块）", lib_tip)
         self._build_library(l_lib)
-        lay.addWidget(c_lib)
+        lay.addWidget(self._lib_card)
 
         lay.addStretch(1)
         self.setWidget(inner)
@@ -1139,7 +1162,10 @@ class FxRackPage(QScrollArea):
         cat_row = QHBoxLayout()
         cat_row.setSpacing(6)
         for ck, clabel in FX_CATEGORIES:
-            b = QPushButton(clabel)
+            b = QPushButton((" " + clabel) if (self._modern and ck in FX_CAT_COLORS) else clabel)
+            if self._modern and ck in FX_CAT_COLORS:
+                b.setIcon(_make_cat_dot_icon(FX_CAT_COLORS[ck]))
+                b.setIconSize(QSize(8, 8))
             b.setCursor(Qt.PointingHandCursor)
             b.setFixedHeight(26)
             b.clicked.connect(lambda _c=False, _k=ck: self._set_cat_filter(_k))
@@ -1331,6 +1357,22 @@ class FxRackPage(QScrollArea):
         self.chain_board.sync_order_and_cards(self._state, self._selected_id, self._meters)
         self._emit_state()
 
+    def _set_chain_hint(self, text):
+        self.lbl_chain_hint.setText(text)
+        if self._modern:
+            self.lbl_chain_hint.setVisible(bool(text))
+
+    def focus_module(self, mid, fallback_cat=None):
+        """外部跳转聚焦：已挂载则选中精调，未挂载则切到对应分类便于一键添加。"""
+        if mid in self._state.get("order", []):
+            self._select_module(mid)
+            self.ensureWidgetVisible(self._insp_card, 0, 16)
+            return
+        if fallback_cat and fallback_cat in self._cat_btns:
+            self._set_cat_filter(fallback_cat)
+            if hasattr(self, "_lib_card"):
+                self.ensureWidgetVisible(self._lib_card, 0, 16)
+
     def _mount_module(self, mid):
         if mid not in FX_SPECS:
             return
@@ -1341,7 +1383,7 @@ class FxRackPage(QScrollArea):
             order.insert(ins, mid)
             self._state["order"] = normalize_order(order)
             self._state["modules"][mid]["enabled"] = True
-            self.lbl_chain_hint.setText("已挂载「%s」，可拖动其位置自由调整前后级。" % FX_SPECS[mid]["name"])
+            self._set_chain_hint("已挂载「%s」，可拖动其位置自由调整前后级。" % FX_SPECS[mid]["name"])
         self._selected_id = mid
         self._refresh_all_views(rebuild_sliders=True)
         self._emit_state()
@@ -1350,14 +1392,14 @@ class FxRackPage(QScrollArea):
         if mid not in FX_SPECS or mid not in self._state["order"]:
             return
         self._state["order"] = [m for m in self._state["order"] if m != mid]
-        self.lbl_chain_hint.setText("已从机架移出「%s」（参数保留，随时可在下方重新添加）。" % FX_SPECS[mid]["name"])
+        self._set_chain_hint("已从机架移出「%s」（参数保留，随时可在下方重新添加）。" % FX_SPECS[mid]["name"])
         self._refresh_all_views(rebuild_sliders=True)
         self._emit_state()
 
     def _clear_rack(self):
         self._state["order"] = [FX_CORE_ID]
         self._selected_id = ""
-        self.lbl_chain_hint.setText("已清空机架（当前仅 RVC 核心直出，可在下方效果器库自由选配）。")
+        self._set_chain_hint("已清空机架（当前仅 RVC 核心直出，可在下方效果器库自由选配）。")
         self._refresh_all_views(rebuild_sliders=True)
         self._emit_state()
 
@@ -1387,7 +1429,7 @@ class FxRackPage(QScrollArea):
             if select_id not in was_mounted:
                 self._state["modules"][select_id]["enabled"] = True
             self._selected_id = select_id
-        self.lbl_chain_hint.setText(hint or "已更新信号流顺序并实时热生效。")
+        self._set_chain_hint(hint or "已更新信号流顺序并实时热生效。")
         self._refresh_all_views(rebuild_sliders=True)
         self._emit_state()
 
@@ -1405,7 +1447,7 @@ class FxRackPage(QScrollArea):
         fixed = normalize_order(order)
         if fixed == self._state["order"]:
             if not FX_SPECS[mid]["allow_pre"]:
-                self.lbl_chain_hint.setText("「%s」仅支持放在 RVC 后级。" % FX_SPECS[mid]["name"])
+                self._set_chain_hint("「%s」仅支持放在 RVC 后级。" % FX_SPECS[mid]["name"])
             return
         self._state["order"] = fixed
         self._refresh_all_views(rebuild_sliders=False)
@@ -1425,7 +1467,7 @@ class FxRackPage(QScrollArea):
         self._state = normalize_state(st)
         mounted = self._mounted_fx_ids()
         self._selected_id = mounted[0] if mounted else ""
-        self.lbl_chain_hint.setText("已应用预设：%s" % preset["label"])
+        self._set_chain_hint("已应用预设：%s" % preset["label"])
         self._refresh_all_views(rebuild_sliders=True)
         self._emit_state()
 

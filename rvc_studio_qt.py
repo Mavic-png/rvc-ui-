@@ -45,7 +45,7 @@ def _show_fatal_dialog(title, message):
 try:
     import numpy as np
     from PySide6.QtCore import (
-        QAbstractNativeEventFilter, QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRectF, Qt,
+        QAbstractNativeEventFilter, QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRectF, QSize, Qt,
         QThread, QTimer, QUrl, QVariantAnimation, Signal,
     )
     from PySide6.QtGui import (
@@ -137,6 +137,21 @@ VOICE_PRESET_KEYS = {
     "pitch", "formant", "naturalness", "index_rate", "rms_mix_rate",
     "protect", "deess", "eq_high", "voice_sim",
 }
+LAYOUT_MODES = ("classic", "modern")
+
+
+def _read_layout_pref():
+    """启动建界面前先读布局偏好（classic 原布局 / modern 新布局），默认保持原布局。"""
+    for candidate in (SETTINGS_PATH, SETTINGS_PATH + ".bak"):
+        try:
+            with open(candidate, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                mode = str(data.get("layout_mode") or "classic")
+                return mode if mode in LAYOUT_MODES else "classic"
+        except Exception:
+            continue
+    return "classic"
 
 APP_LOG = os.path.join(LOGS_DIR, "rvc_studio_app.log")
 LOGGER = logging.getLogger("rvc_studio")
@@ -750,6 +765,50 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
     background: transparent;
     height: 0px;
 }}
+/* ---------- 新布局（modern）专属样式，仅作用于带 modern 属性的控件 ---------- */
+QListWidget#modelList[modern="true"]::item:selected {{
+    background: {t["CARD"]};
+    color: {t["INK"]};
+    border: 1px solid {t["LINE"]};
+    font-weight: 600;
+}}
+QPushButton#navBtn[modern="true"] {{
+    padding: 6px 10px;
+}}
+QPushButton#primary[modern="true"]:disabled {{
+    background: {t["TRACK"]};
+    color: {t["SECOND"]};
+    border: 1px solid {t["LINE"]};
+}}
+QLabel#indexPill {{
+    background: {t["SUBTILE"]};
+    color: {t["HELPER"]};
+    border: 1px solid {t["LINE"]};
+    border-radius: 7px;
+    padding: 2px 7px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+QLabel#indexPill[state="on"] {{
+    background: {t["GREEN_BG"]};
+    color: {t["GREEN"]};
+    border-color: {t["GREEN_BD"]};
+}}
+QPushButton#linkBtn {{
+    background: transparent;
+    border: none;
+    color: {t["SECOND"]};
+    font-size: 11px;
+    padding: 2px 4px;
+}}
+QPushButton#linkBtn:hover {{ color: {t["INK"]}; text-decoration: underline; }}
+QLabel#meterTag {{ color: {t["HELPER"]}; font-size: 11px; }}
+QLabel#meterDb {{ color: {t["SECOND"]}; font-family: Consolas; font-size: 11px; }}
+QLabel#customTag {{
+    color: {t["AMBER"]};
+    font-size: 11px;
+    padding: 0 4px;
+}}
 """
 
 
@@ -787,11 +846,12 @@ def _parse_filename_pitch(model_name):
 class DesignSlider(QSlider):
     """扁平轨道 + 强调色填充 + 描边圆钮；bipolar=True 时从中心填充。"""
 
-    def __init__(self, lo, hi, val, bipolar=False):
+    def __init__(self, lo, hi, val, bipolar=False, flush=False):
         super().__init__(Qt.Horizontal)
         self.setRange(lo, hi)
         self.setValue(val)
         self.bipolar = bipolar
+        self.flush = bool(flush)
         self._hover = False
         self.setFixedHeight(26)
         self.setCursor(Qt.PointingHandCursor)
@@ -817,7 +877,13 @@ class DesignSlider(QSlider):
         p.setRenderHint(QPainter.Antialiasing)
         w, h = self.width(), self.height()
         cy = h / 2.0
-        left, right = 11.0, w - 11.0
+        if self.flush:
+            # 轨道左右贴齐上方标签与右侧数值，圆钮中心留 8px 防止裁切
+            left, right = 8.0, max(9.0, w - 8.0)
+            track_l, track_r = 2.0, max(4.0, w - 2.0)
+        else:
+            left, right = 11.0, w - 11.0
+            track_l, track_r = left, right
         span = max(1.0, right - left)
         rng = max(1, self.maximum() - self.minimum())
         ratio = (self.value() - self.minimum()) / rng
@@ -825,13 +891,13 @@ class DesignSlider(QSlider):
 
         p.setPen(Qt.NoPen)
         p.setBrush(QColor(T["TRACK"]))
-        p.drawRoundedRect(int(left), int(cy - 2), int(span), 4, 2, 2)
+        p.drawRoundedRect(QRectF(track_l, cy - 2.0, max(1.0, track_r - track_l), 4.0), 2.0, 2.0)
 
-        start = left + span / 2.0 if self.bipolar else left
+        start = left + span / 2.0 if self.bipolar else track_l
         p.setBrush(QColor(T["INK"]))
         if abs(pos - start) > 0.5:
             x0, x1 = sorted((start, pos))
-            p.drawRoundedRect(int(x0), int(cy - 2), int(x1 - x0), 4, 2, 2)
+            p.drawRoundedRect(QRectF(x0, cy - 2.0, x1 - x0, 4.0), 2.0, 2.0)
 
         radius = 7.0 if not self._hover else 7.8
         p.setPen(QPen(QColor(T["CARD"]), 2.0))
@@ -871,6 +937,71 @@ def make_arrow_icon(path, color="#78756E"):
     p.end()
     img.save(path)
     return path
+
+
+def make_nav_icon(kind, color):
+    """新布局侧栏导航矢量小图标（2x 像素密度绘制，随主题色实时更新）。"""
+    pm = QPixmap(32, 32)
+    pm.setDevicePixelRatio(2.0)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    col = QColor(color)
+    pen = QPen(col, 1.45, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+    if kind == "studio":
+        # 调音台三轨滑块
+        for y, kx in ((4.0, 6.0), (8.0, 11.0), (12.0, 7.5)):
+            p.drawLine(QPointF(2.5, y), QPointF(13.5, y))
+            p.setBrush(col)
+            p.drawEllipse(QPointF(kx, y), 1.6, 1.6)
+            p.setBrush(Qt.NoBrush)
+    elif kind == "fx":
+        # 串联信号块
+        p.drawRoundedRect(QRectF(2.2, 4.5, 4.4, 7.0), 1.5, 1.5)
+        p.drawRoundedRect(QRectF(9.4, 4.5, 4.4, 7.0), 1.5, 1.5)
+        p.drawLine(QPointF(6.8, 8.0), QPointF(9.2, 8.0))
+    elif kind == "device":
+        # 极简麦克风
+        p.drawRoundedRect(QRectF(5.8, 2.2, 4.4, 6.8), 2.2, 2.2)
+        p.drawArc(QRectF(3.6, 5.4, 8.8, 6.2), 200 * 16, 140 * 16)
+        p.drawLine(QPointF(8.0, 11.8), QPointF(8.0, 13.8))
+        p.drawLine(QPointF(5.6, 13.8), QPointF(10.4, 13.8))
+    elif kind == "perf":
+        # 实时脉冲折线
+        p.drawPolyline([
+            QPointF(2.0, 8.8), QPointF(4.8, 8.8), QPointF(6.5, 3.6),
+            QPointF(9.2, 12.2), QPointF(11.0, 7.6), QPointF(14.0, 7.6),
+        ])
+    else:
+        # 极简齿轮
+        p.drawEllipse(QPointF(8.0, 8.0), 2.4, 2.4)
+        for deg in range(0, 360, 45):
+            rad = math.radians(deg)
+            p.drawLine(
+                QPointF(8.0 + math.cos(rad) * 4.2, 8.0 + math.sin(rad) * 4.2),
+                QPointF(8.0 + math.cos(rad) * 5.8, 8.0 + math.sin(rad) * 5.8),
+            )
+    p.end()
+    return QIcon(pm)
+
+
+def make_spinner_icon(angle_deg, color):
+    """引擎加载时的矢量圆弧旋转图标（2x 像素密度，随主题着色）。"""
+    pm = QPixmap(28, 28)
+    pm.setDevicePixelRatio(2.0)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    c_bg = QColor(color)
+    c_bg.setAlpha(65)
+    p.setPen(QPen(c_bg, 1.8, Qt.SolidLine, Qt.RoundCap))
+    p.drawEllipse(QRectF(2.5, 2.5, 9.0, 9.0))
+    p.setPen(QPen(QColor(color), 1.8, Qt.SolidLine, Qt.RoundCap))
+    p.drawArc(QRectF(2.5, 2.5, 9.0, 9.0), int(-angle_deg * 16), -110 * 16)
+    p.end()
+    return QIcon(pm)
 
 
 class ThemeToggleButton(QPushButton):
@@ -1219,9 +1350,13 @@ class SmoothWavePill(QWidget):
         self.phase = 0.0
         self.active = False
         self._idle_drawn = False
+        self.placeholder = ""
+        self._live = False
         self.setFixedHeight(height)
 
     def feed_rms(self, rms, running=True):
+        if running:
+            self._live = True
         if not running:
             if self.env == 0.0 and not self.active and self._idle_drawn:
                 return
@@ -1252,6 +1387,7 @@ class SmoothWavePill(QWidget):
         self.env = 0.0
         self.active = False
         self._idle_drawn = False
+        self._live = False
         self.update()
 
     def paintEvent(self, _event):
@@ -1278,6 +1414,13 @@ class SmoothWavePill(QWidget):
         p.setBrush(Qt.NoBrush)
         p.setPen(pen)
         if amp < 0.25:
+            if self.placeholder and not self._live:
+                p.setPen(QColor(T["HELPER"]))
+                f = p.font()
+                f.setPixelSize(11)
+                p.setFont(f)
+                p.drawText(rect, Qt.AlignCenter, self.placeholder)
+                return
             p.drawLine(QPointF(pad_x, mid), QPointF(pad_x + span, mid))
             return
         path = QPainterPath()
@@ -2419,10 +2562,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.1.4")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.1.5")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.1.4"
+    APP_VERSION = "v3.1.5"
 
 
 _ORPHAN_STUDIO_WORKERS = []
@@ -2575,6 +2718,9 @@ class Studio(QMainWindow):
         self._in_rms_q = []
         self._out_rms_q = []
         self._last_delay_ms = 0
+        self.layout_mode = _read_layout_pref()
+        self._layout_pref = self.layout_mode
+        self._modern = self.layout_mode == "modern"
 
         class _ShadowRoot(QWidget):
             """在 12 px 外边距上直接绘制柔和多层圆角投影，替代全窗体 QGraphicsDropShadowEffect 消除 60 FPS CPU 模糊卡顿。"""
@@ -2633,6 +2779,8 @@ class Studio(QMainWindow):
         self.pages.addWidget(self._page_fx_rack())
         self.pages.addWidget(self._page_device())
         self.pages.addWidget(self._page_perf())
+        if self._modern:
+            self.pages.addWidget(self._page_settings())
         rlay.addWidget(self.pages, 1)
 
         grip_row = QHBoxLayout()
@@ -2675,6 +2823,16 @@ class Studio(QMainWindow):
         self.engine_error.connect(self._handle_engine_error)
         self.audition_finished.connect(self._on_audition_finished)
         self.btn_start.setEnabled(False)
+        self._load_anim_timer = None
+        self._load_anim_deg = 0
+        if self._modern:
+            self.btn_start.setText(" 引擎加载中…")
+            self.btn_start.setIconSize(QSize(14, 14))
+            self.btn_start.setIcon(make_spinner_icon(0, T["SECOND"]))
+            self._load_anim_timer = QTimer(self)
+            self._load_anim_timer.setInterval(90)
+            self._load_anim_timer.timeout.connect(self._tick_load_spinner)
+            self._load_anim_timer.start()
         self.append_log("正在加载音频引擎…（首次约 5–10 秒）")
         self.engine_loader = EngineLoader(self)
         self.engine_loader.ready.connect(self._on_engine_ready)
@@ -2719,6 +2877,9 @@ class Studio(QMainWindow):
         if hasattr(engine, "apply_infer_device"):
             engine.apply_infer_device(getattr(self, "_infer_device_pref", "auto"))
         self.btn_start.setEnabled(True)
+        self._stop_load_spinner()
+        if self._modern and not self.running:
+            self.btn_start.setText("▶  开始变声")
         self.append_log("引擎就绪（推理设备：%s）" % engine._describe_device(engine.rvc_config.device))
         if hasattr(self, "chk_auto_start") and self.chk_auto_start.isChecked():
             QTimer.singleShot(120, self.start_engine)
@@ -2750,8 +2911,25 @@ class Studio(QMainWindow):
         elif self.engine is not None and hasattr(self.engine, "apply_infer_device"):
             self.engine.apply_infer_device(pref)
 
+    def _tick_load_spinner(self):
+        if self.engine is not None or not hasattr(self, "btn_start"):
+            self._stop_load_spinner()
+            return
+        self._load_anim_deg = (self._load_anim_deg + 30) % 360
+        self.btn_start.setIcon(make_spinner_icon(self._load_anim_deg, T["SECOND"]))
+
+    def _stop_load_spinner(self):
+        tmr = getattr(self, "_load_anim_timer", None)
+        if tmr is not None:
+            tmr.stop()
+        if hasattr(self, "btn_start"):
+            self.btn_start.setIcon(QIcon())
+
     def _on_engine_failed(self, message):
         self.append_log("引擎加载失败：%s" % message)
+        self._stop_load_spinner()
+        if self._modern:
+            self.btn_start.setText("引擎加载失败 · 见日志")
         QMessageBox.critical(self, "引擎加载失败", message)
 
     def _on_engine_error(self, message, is_cuda):
@@ -2898,6 +3076,9 @@ class Studio(QMainWindow):
             self.btn_theme.set_dark(name == "dark")
             self.btn_theme.setToolTip("切换到暖纸浅色模式" if name == "dark" else "切换到炭黑夜间模式")
         self._update_pin_button(self.pth_combo.currentText() if hasattr(self, "pth_combo") else "")
+        self._refresh_nav_icons()
+        if self._modern and self.engine is None and getattr(self, "_load_anim_timer", None) is not None and self._load_anim_timer.isActive():
+            self.btn_start.setIcon(make_spinner_icon(self._load_anim_deg, T["SECOND"]))
         if hasattr(self, "fx_rack_page") and self.fx_rack_page is not None:
             self.fx_rack_page.apply_theme(T)
         for w in self.findChildren(QWidget):
@@ -2968,8 +3149,12 @@ class Studio(QMainWindow):
         side.setObjectName("sidebar")
         side.setFixedWidth(226)
         lay = QVBoxLayout(side)
-        lay.setContentsMargins(14, 18, 14, 14)
-        lay.setSpacing(12)
+        if self._modern:
+            lay.setContentsMargins(14, 15, 14, 12)
+            lay.setSpacing(10)
+        else:
+            lay.setContentsMargins(14, 18, 14, 14)
+            lay.setSpacing(12)
 
         brand_row = QHBoxLayout()
         brand_row.setSpacing(10)
@@ -3004,16 +3189,26 @@ class Studio(QMainWindow):
 
         self.btn_start = QPushButton("▶  开始变声")
         self.btn_start.setObjectName("primary")
+        if self._modern:
+            self.btn_start.setProperty("modern", "true")
         self.btn_start.setCursor(Qt.PointingHandCursor)
         self.btn_start.clicked.connect(self._toggle_running)
         lay.addWidget(self.btn_start)
 
         nav_box = QVBoxLayout()
-        nav_box.setSpacing(3)
+        nav_box.setSpacing(2 if self._modern else 3)
         self.nav_buttons = []
-        for idx, text in enumerate(("主控台", "效果机架", "音频设备", "性能与日志")):
-            b = QPushButton(text)
+        self._nav_icon_kinds = ["studio", "fx", "device", "perf"]
+        nav_items = ("主控台", "效果机架", "音频设备", "性能与日志")
+        if self._modern:
+            nav_items = nav_items + ("设置",)
+            self._nav_icon_kinds.append("settings")
+        for idx, text in enumerate(nav_items):
+            b = QPushButton((" " + text) if self._modern else text)
             b.setObjectName("navBtn")
+            if self._modern:
+                b.setProperty("modern", "true")
+                b.setIconSize(QSize(15, 15))
             b.setCursor(Qt.PointingHandCursor)
             b.clicked.connect(lambda _c=False, i=idx: self._switch_page(i))
             nav_box.addWidget(b)
@@ -3080,12 +3275,15 @@ class Studio(QMainWindow):
         self.model_list.setContextMenuPolicy(Qt.CustomContextMenu)
         self.model_list.customContextMenuRequested.connect(self._show_model_menu)
         self.model_list.currentItemChanged.connect(self._on_model_item_changed)
+        if self._modern:
+            self.model_list.setProperty("modern", "true")
         lay.addWidget(self.model_list, 1)
 
         self.chk_ckpt = QCheckBox("显示训练检查点")
         self.chk_ckpt.setStyleSheet("font-size: 11px;")
         self.chk_ckpt.toggled.connect(lambda _v: self._fill_models())
-        lay.addWidget(self.chk_ckpt)
+        if not self._modern:
+            lay.addWidget(self.chk_ckpt)
 
         self.lbl_side_stat = QLabel("待机 · 延迟 0 ms · 溢出 0")
         self.lbl_side_stat.setObjectName("sideStat")
@@ -3094,13 +3292,24 @@ class Studio(QMainWindow):
 
     def _switch_page(self, index):
         self.pages.setCurrentIndex(index)
-        titles = ("主控台", "效果机架", "音频设备与路由", "性能与日志")
+        titles = ("主控台", "效果机架", "音频设备与路由", "性能与日志", "设置")
         if hasattr(self, "lbl_page_title") and 0 <= index < len(titles):
             self.lbl_page_title.setText(titles[index])
         for i, btn in enumerate(self.nav_buttons):
             btn.setProperty("active", "true" if i == index else "false")
             btn.style().unpolish(btn)
             btn.style().polish(btn)
+        self._refresh_nav_icons(active_index=index)
+
+    def _refresh_nav_icons(self, active_index=None):
+        if not self._modern or not hasattr(self, "nav_buttons"):
+            return
+        cur = self.pages.currentIndex() if active_index is None else active_index
+        kinds = getattr(self, "_nav_icon_kinds", ())
+        for i, btn in enumerate(self.nav_buttons):
+            if i < len(kinds):
+                col = T["INK"] if i == cur else T["SECOND"]
+                btn.setIcon(make_nav_icon(kinds[i], col))
 
     def _model_display_name(self, fname):
         if not fname:
@@ -3721,9 +3930,34 @@ class Studio(QMainWindow):
         except Exception:
             pass
 
+    def _update_index_badge(self, idx_text=None, backend=None):
+        badge = getattr(self, "lbl_index_badge", None)
+        if badge is None:
+            return
+        if backend is not None:
+            if backend == "gpu_fp16":
+                badge.setText("GPU 索引")
+                set_widget_prop(badge, "state", "on")
+                badge.setToolTip("索引正在 GPU (FP16) 上实时加速检索")
+            elif backend == "cpu_faiss":
+                badge.setText("CPU 索引")
+                set_widget_prop(badge, "state", "on")
+                badge.setToolTip("索引正在 CPU (FAISS) 上实时检索")
+            else:
+                badge.setText("未使用")
+                set_widget_prop(badge, "state", "off")
+                badge.setToolTip("当前未加载特征索引")
+            return
+        txt = self.index_combo.currentText() if idx_text is None else idx_text
+        active = txt not in ("", "（不使用索引）")
+        badge.setText("已选索引" if active else "未使用")
+        set_widget_prop(badge, "state", "on" if active else "off")
+        badge.setToolTip("已选定索引文件（检索占比 > 0 时生效）" if active else "未选择索引文件")
+
     def _on_index_changed(self, idx_text, from_model_switch=False):
         if hasattr(self, "stat_index"):
             self.stat_index.setText("关闭" if idx_text in ("", "（不使用索引）") else "已启用")
+        self._update_index_badge(idx_text=idx_text)
         if not from_model_switch and not getattr(self, "_preset_guard", False):
             self._remember_preset()
             self._save_settings()
@@ -3830,7 +4064,12 @@ class Studio(QMainWindow):
         b = QPushButton("重载设备列表")
         b.setObjectName("ghost")
         b.clicked.connect(lambda _checked=False: self.refresh_devices(scan_models=True))
-        row.addWidget(b)
+        if self._modern:
+            b.setStyleSheet("padding: 3px 9px; font-size: 11px;")
+            b.setCursor(Qt.PointingHandCursor)
+            f._head_layout.addWidget(b)
+        else:
+            row.addWidget(b)
         self.rb_sr_model = QRadioButton("使用模型采样率")
         self.rb_sr_dev = QRadioButton("使用设备采样率")
         self.grp_sr = QButtonGroup(self)
@@ -3873,7 +4112,34 @@ class Studio(QMainWindow):
         self.rb_sr_model.toggled.connect(self._on_device_setting_changed)
         self.rb_sr_dev.toggled.connect(self._on_device_setting_changed)
         lay.addWidget(f)
+        self._device_scroll = scroll
+        if self._modern:
+            # 新布局：本页只保留设备路由，快捷键 / 更新等移至「设置」页
+            card_lay.addWidget(self._audition_tip_label())
+            lay.addStretch(1)
+            scroll.setWidget(inner)
+            return scroll
 
+        lay.addWidget(self._build_hotkey_card(modern=False))
+        lay.addWidget(self._build_layout_card())
+        upd_card = self._build_update_card(modern=False)
+        self._update_card = upd_card
+        lay.addWidget(upd_card)
+        lay.addStretch(1)
+        scroll.setWidget(inner)
+        return scroll
+
+    def _audition_tip_label(self):
+        tlab = QLabel(
+            "· 试听小贴士：Voicemeeter 监听含全频直听+骨传导，游戏语音会做 ~8 kHz 编码压缩；"
+            "用主控台「试听」直接耳机回放（静音也能悄声自检），可配合「语音听感」提前模拟队友听到的音色。"
+        )
+        tlab.setObjectName("hint")
+        tlab.setWordWrap(True)
+        return tlab
+
+    def _build_hotkey_card(self, modern=False):
+        lw = 78 if modern else 64
         hk_card, hk_lay = card("全局快捷键与系统托盘", "游戏全屏时生效 · 无键盘钩子不触反作弊")
         hk_row = QHBoxLayout()
         hk_row.setSpacing(18)
@@ -3881,7 +4147,7 @@ class Studio(QMainWindow):
         self.hk_mute.changed.connect(lambda s: self._on_hotkey_rebound("mute", s))
         self.hk_raw = HotkeyButton(self._hotkey_specs["raw"])
         self.hk_raw.changed.connect(lambda s: self._on_hotkey_rebound("raw", s))
-        hk_row.addLayout(field_row("一键静音", self.hk_mute, label_w=64))
+        hk_row.addLayout(field_row("一键静音", self.hk_mute, label_w=lw))
         hk_row.addLayout(field_row("变声/原声", self.hk_raw, label_w=68))
         hk_row.addStretch(1)
         hk_lay.addLayout(hk_row)
@@ -3902,21 +4168,17 @@ class Studio(QMainWindow):
         self.rb_close_quit.clicked.connect(lambda: self._set_close_action("quit"))
         self.chk_auto_start = QCheckBox("启动后自动开始变声")
         self.chk_auto_start.setChecked(False)
-        tray_row.addLayout(field_row("关闭按钮", close_seg, label_w=64))
+        tray_row.addLayout(field_row("关闭按钮", close_seg, label_w=lw))
         tray_row.addSpacing(8)
         tray_row.addWidget(self.chk_auto_start)
         tray_row.addStretch(1)
         hk_lay.addLayout(tray_row)
+        if not modern:
+            hk_lay.addWidget(self._audition_tip_label())
+        return hk_card
 
-        tlab = QLabel(
-            "· 试听小贴士：Voicemeeter 监听含全频直听+骨传导，游戏语音会做 ~8 kHz 编码压缩；"
-            "用主控台「试听」直接耳机回放（静音也能悄声自检），可配合「语音听感」提前模拟队友听到的音色。"
-        )
-        tlab.setObjectName("hint")
-        tlab.setWordWrap(True)
-        hk_lay.addWidget(tlab)
-        lay.addWidget(hk_card)
-
+    def _build_update_card(self, modern=False):
+        lw = 78 if modern else 64
         upd_card, upd_lay = card("版本与自动更新", "当前 %s · 仅更新客户端模块，保留模型与配置" % APP_VERSION)
         self.chk_auto_update = QCheckBox("启动时自动检查更新")
         self.chk_auto_update.setChecked(True)
@@ -3943,7 +4205,7 @@ class Studio(QMainWindow):
         self.btn_open_rel.setObjectName("ghost")
         self.btn_open_rel.setCursor(Qt.PointingHandCursor)
         self.btn_open_rel.clicked.connect(self._open_releases_page)
-        ver_row.addLayout(field_row("目标版本", self.ver_combo, label_w=64), 1)
+        ver_row.addLayout(field_row("目标版本", self.ver_combo, label_w=lw), 1)
         ver_row.addWidget(self.btn_check_upd)
         ver_row.addWidget(self.btn_apply_upd)
         ver_row.addWidget(self.btn_open_rel)
@@ -3963,11 +4225,15 @@ class Studio(QMainWindow):
         self.edit_mirror.setPlaceholderText("可选下载镜像，如 https://gh-proxy.com/（留空直连）")
         self.edit_mirror.setToolTip("国内直连 GitHub 缓慢时可填镜像前缀，留空自动使用系统代理直连")
         self.edit_mirror.editingFinished.connect(self._on_mirror_edited)
-        bak_row.addLayout(field_row("本地备份", self.backup_combo, label_w=64), 1)
+        bak_row.addLayout(field_row("本地备份", self.backup_combo, label_w=lw), 1)
         bak_row.addWidget(self.btn_restore_bak)
-        bak_row.addSpacing(6)
-        bak_row.addLayout(field_row("加速镜像", self.edit_mirror, label_w=60), 1)
-        upd_lay.addLayout(bak_row)
+        if modern:
+            upd_lay.addLayout(bak_row)
+            upd_lay.addLayout(field_row("加速镜像", self.edit_mirror, label_w=lw))
+        else:
+            bak_row.addSpacing(6)
+            bak_row.addLayout(field_row("加速镜像", self.edit_mirror, label_w=60), 1)
+            upd_lay.addLayout(bak_row)
 
         self.lbl_upd_status = QLabel("点击「检查更新」拉取全部历史版本（支持任意升级 / 回退并自动备份）")
         self.lbl_upd_status.setObjectName("hint")
@@ -3980,9 +4246,97 @@ class Studio(QMainWindow):
         self.upd_notes.setPlaceholderText("选择版本后可在此预览对应 Release 更新日志…")
         self.upd_notes.setVisible(False)
         upd_lay.addWidget(self.upd_notes)
+        return upd_card
 
+    def _build_layout_card(self):
+        """界面布局切换：原布局 / 新布局（重建界面需重启客户端）。"""
+        lay_card, ll = card("界面布局", "原布局保持不变 · 切换后重启客户端生效")
+        self.rb_layout_classic = QPushButton("原布局")
+        self.rb_layout_modern = QPushButton("新布局")
+        self.rb_layout_classic.setToolTip("保持当前熟悉的四页布局")
+        self.rb_layout_modern.setToolTip(
+            "新增「设置」页、主控台按功能分组、电平表放大、音色修饰与效果机架联动标注"
+        )
+        seg = make_seg_bar([self.rb_layout_classic, self.rb_layout_modern])
+        grp = QButtonGroup(self)
+        grp.setExclusive(True)
+        grp.addButton(self.rb_layout_classic)
+        grp.addButton(self.rb_layout_modern)
+        (self.rb_layout_modern if self._layout_pref == "modern" else self.rb_layout_classic).setChecked(True)
+        self.rb_layout_classic.clicked.connect(lambda: self._on_layout_pref_changed("classic"))
+        self.rb_layout_modern.clicked.connect(lambda: self._on_layout_pref_changed("modern"))
+        self.lbl_layout_hint = QLabel("")
+        self.lbl_layout_hint.setObjectName("amberHint")
+        self.lbl_layout_hint.setVisible(False)
+        self.btn_layout_restart = QPushButton("立即重启")
+        self.btn_layout_restart.setObjectName("ghost")
+        self.btn_layout_restart.setCursor(Qt.PointingHandCursor)
+        self.btn_layout_restart.setVisible(False)
+        self.btn_layout_restart.clicked.connect(self._restart_for_layout)
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        row.addLayout(field_row("布局方案", seg, label_w=78 if self._modern else 64))
+        row.addWidget(self.lbl_layout_hint)
+        row.addStretch(1)
+        row.addWidget(self.btn_layout_restart)
+        ll.addLayout(row)
+        return lay_card
+
+    def _on_layout_pref_changed(self, mode):
+        self._layout_pref = mode if mode in LAYOUT_MODES else "classic"
+        self._save_settings()
+        pending = self._layout_pref != self.layout_mode
+        name = "新布局" if self._layout_pref == "modern" else "原布局"
+        self.lbl_layout_hint.setText("已选择%s，重启客户端后生效" % name)
+        self.lbl_layout_hint.setVisible(pending)
+        self.btn_layout_restart.setVisible(pending)
+
+    def _restart_for_layout(self):
+        if self.running:
+            ans = QMessageBox.question(
+                self, "重启客户端", "当前正在变声，重启会短暂中断音频，确定立即重启以应用新布局吗？"
+            )
+            if ans != QMessageBox.Yes:
+                return
+        self._restart_self()
+
+    def _page_settings(self):
+        """新布局专属「设置」页：界面布局 / 快捷键与托盘 / 模型库 / 版本更新。"""
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        inner = QWidget()
+        lay = QVBoxLayout(inner)
+        lay.setContentsMargins(20, 8, 20, 14)
+        lay.setSpacing(14)
+
+        lay.addWidget(self._build_layout_card())
+        lay.addWidget(self._build_hotkey_card(modern=True))
+
+        lib_card, lib_lay = card("模型库", "左侧模型列表的扫描范围与显示选项")
+        lib_row = QHBoxLayout()
+        lib_row.setSpacing(12)
+        lib_lbl = QLabel("扫描目录")
+        lib_lbl.setObjectName("fieldLabel")
+        lib_lbl.setFixedWidth(78)
+        btn_dirs = QPushButton("管理模型文件夹…")
+        btn_dirs.setObjectName("ghost")
+        btn_dirs.setCursor(Qt.PointingHandCursor)
+        btn_dirs.setToolTip("添加额外模型文件夹（支持多目录递归扫描与子文件夹分类）")
+        btn_dirs.clicked.connect(self._manage_model_dirs)
+        lib_row.addWidget(lib_lbl)
+        lib_row.addWidget(btn_dirs)
+        lib_row.addSpacing(8)
+        self.chk_ckpt.setStyleSheet("")
+        self.chk_ckpt.setToolTip("在模型列表中同时显示训练过程中保存的 G_/D_ 检查点文件")
+        lib_row.addWidget(self.chk_ckpt)
+        lib_row.addStretch(1)
+        lib_lay.addLayout(lib_row)
+        lay.addWidget(lib_card)
+
+        upd_card = self._build_update_card(modern=True)
         self._update_card = upd_card
-        self._device_scroll = scroll
+        self._settings_scroll = scroll
         lay.addWidget(upd_card)
         lay.addStretch(1)
         scroll.setWidget(inner)
@@ -4172,7 +4526,7 @@ class Studio(QMainWindow):
         lay.setContentsMargins(20, 8, 20, 14)
         lay.setSpacing(14)
 
-        c_buf, l_buf = card("缓冲与降噪")
+        c_buf, l_buf = card("缓冲与推理" if self._modern else "缓冲与降噪")
         self._lat_presets = []
         buf_btns = []
         for label, vals, tip in (
@@ -4190,6 +4544,12 @@ class Studio(QMainWindow):
         lat_bar = make_seg_bar(buf_btns)
         for pb in buf_btns:
             self.grp_lat_preset.addButton(pb)
+        if self._modern:
+            self.lbl_lat_custom = QLabel("自定义")
+            self.lbl_lat_custom.setObjectName("customTag")
+            self.lbl_lat_custom.setToolTip("当前缓冲参数与三档预设都不一致")
+            self.lbl_lat_custom.setVisible(False)
+            c_buf._head_layout.addWidget(self.lbl_lat_custom)
         c_buf._head_layout.addWidget(lat_bar)
         gb = QGridLayout()
         gb.setHorizontalSpacing(22)
@@ -4202,24 +4562,18 @@ class Studio(QMainWindow):
         gb.addWidget(t_la, 1, 1)
         l_buf.addLayout(gb)
 
-        nr_row = QHBoxLayout()
-        nr_row.setSpacing(18)
-        self.chk_in_nr = QCheckBox("输入 AI 降噪 (GTCRN)")
-        self.chk_in_nr.setToolTip(
-            "16 kHz 因果轻量 AI 降噪（~32 dB 底噪抑制、无水声伪影；运行中实时热生效，权重缺失时回退 TorchGate）"
-        )
-        self.chk_out_nr = QCheckBox("输出降噪 (TorchGate)")
-        self.chk_out_nr.setToolTip("后级频谱门限降噪（运行中实时热生效）")
-        self.chk_in_nr.toggled.connect(lambda on: self._on_nr_toggled(in_nr=on))
-        self.chk_out_nr.toggled.connect(lambda on: self._on_nr_toggled(out_nr=on))
         self.lbl_restart = QLabel("缓冲参数已修改，重启音频后生效")
         self.lbl_restart.setObjectName("amberHint")
         self.lbl_restart.setVisible(False)
-        nr_row.addWidget(self.chk_in_nr)
-        nr_row.addWidget(self.chk_out_nr)
-        nr_row.addStretch(1)
-        nr_row.addWidget(self.lbl_restart)
-        l_buf.addLayout(nr_row)
+        if not self._modern:
+            self._make_nr_checkboxes()
+            nr_row = QHBoxLayout()
+            nr_row.setSpacing(18)
+            nr_row.addWidget(self.chk_in_nr)
+            nr_row.addWidget(self.chk_out_nr)
+            nr_row.addStretch(1)
+            nr_row.addWidget(self.lbl_restart)
+            l_buf.addLayout(nr_row)
 
         gpu_row = QHBoxLayout()
         gpu_row.setSpacing(10)
@@ -4234,8 +4588,14 @@ class Studio(QMainWindow):
         lbl_gpu_tip.setObjectName("helper")
         gpu_row.addWidget(lbl_gpu)
         gpu_row.addWidget(self.gpu_combo, 1)
-        gpu_row.addWidget(lbl_gpu_tip)
+        if self._modern:
+            self.gpu_combo.setToolTip(self.gpu_combo.toolTip() + "\n" + lbl_gpu_tip.text())
+            lbl_gpu.setFixedWidth(78)
+        else:
+            gpu_row.addWidget(lbl_gpu_tip)
         l_buf.addLayout(gpu_row)
+        if self._modern:
+            l_buf.addWidget(self.lbl_restart)
         lay.addWidget(c_buf)
 
         c_stat, l_stat = card("实时性能指标")
@@ -4251,7 +4611,7 @@ class Studio(QMainWindow):
             ("stat_cb_p99", "处理 P99", "—"),
             ("stat_overrun", "溢出 / 欠载", "0 / 0"),
             ("stat_sr", "当前采样率", "— Hz"),
-            ("stat_index", "索引状态", "关闭"),
+            ("stat_precision", "声码器精度", "—") if self._modern else ("stat_index", "索引状态", "关闭"),
         ]
         for idx, (attr, title, init_v) in enumerate(specs):
             tile, vlab = self._metric_tile(title, init_v)
@@ -4280,7 +4640,7 @@ class Studio(QMainWindow):
         top.setSpacing(6)
         lab = QLabel(label)
         lab.setObjectName("fieldLabel")
-        s = DesignSlider(lo, hi, val, bipolar=bipolar)
+        s = DesignSlider(lo, hi, val, bipolar=bipolar, flush=getattr(self, "_modern", False))
         s.valueChanged.connect(lambda v, k=key: self._on_slider(k, v))
         value = QLineEdit(fmt(val) + suffix)
         value.setObjectName("valueEdit")
@@ -4344,8 +4704,11 @@ class Studio(QMainWindow):
         self.chip_status = QLabel("● 待机")
         self.chip_status.setObjectName("statusPill")
         set_widget_prop(self.chip_status, "state", "standby")
-        self.lbl_hero_ptt = QLabel("○ 可松麦")
+        self.lbl_hero_ptt = QLabel("○ 待机" if self._modern else "○ 可松麦")
         self.lbl_hero_ptt.setObjectName("statusPill")
+        if self._modern:
+            self.lbl_hero_ptt.setToolTip("输出状态：变声尾音播完后显示「可松开按键」，按键说话（PTT）时可放心松手")
+            self.lbl_hero_ptt.setVisible(False)
         set_widget_prop(self.lbl_hero_ptt, "state", "standby")
         title_row.addWidget(self.lbl_hero_model)
         title_row.addWidget(self.chip_status)
@@ -4359,6 +4722,8 @@ class Studio(QMainWindow):
 
         self.hero_wave_pill = SmoothWavePill(height=38)
         self.hero_wave_pill.setFixedWidth(185)
+        if self._modern:
+            self.hero_wave_pill.placeholder = "未开始变声"
         h_top.addWidget(self.hero_wave_pill)
 
         self.rb_vc = QPushButton("变声")
@@ -4416,13 +4781,40 @@ class Studio(QMainWindow):
         self.chk_scope.toggled.connect(self._on_scope_toggled)
         h_idx.addWidget(idx_lab)
         h_idx.addWidget(self.index_combo, 1)
-        h_idx.addWidget(btn_idx)
-        h_idx.addWidget(self.btn_mute)
-        h_idx.addWidget(self.btn_audition)
-        h_idx.addWidget(self.btn_calibrate)
-        h_idx.addWidget(self.btn_offline)
-        h_idx.addSpacing(4)
-        h_idx.addWidget(self.chk_scope)
+        if self._modern:
+            # 新布局：索引状态胶囊紧邻索引下拉框；静音归入顶部监听控制；校准/离线收进「工具 ▾」菜单
+            self.lbl_index_badge = QLabel("未使用")
+            self.lbl_index_badge.setObjectName("indexPill")
+            set_widget_prop(self.lbl_index_badge, "state", "off")
+            self.lbl_index_badge.setToolTip("当前索引状态（检索占比 > 0 时生效）")
+            h_idx.addWidget(self.lbl_index_badge)
+            h_idx.addWidget(btn_idx)
+            self.btn_mute.setMinimumHeight(30)
+            h_top.insertWidget(h_top.indexOf(route_bar), self.btn_mute)
+            idx_lab.setToolTip("特征检索索引（.index），检索占比 > 0 时生效")
+            vsep = QFrame()
+            vsep.setObjectName("divider")
+            vsep.setFixedSize(1, 18)
+            h_idx.addSpacing(4)
+            h_idx.addWidget(vsep)
+            h_idx.addSpacing(4)
+            h_idx.addWidget(self.btn_audition)
+            self.btn_tools = QPushButton("工具 ▾")
+            self.btn_tools.setObjectName("auditionBtn")
+            self.btn_tools.setCursor(Qt.PointingHandCursor)
+            self.btn_tools.setToolTip("声线智能校准、离线高音质变声")
+            self.btn_tools.clicked.connect(self._show_tools_menu)
+            h_idx.addWidget(self.btn_tools)
+            h_idx.addSpacing(4)
+            h_idx.addWidget(self.chk_scope)
+        else:
+            h_idx.addWidget(btn_idx)
+            h_idx.addWidget(self.btn_mute)
+            h_idx.addWidget(self.btn_audition)
+            h_idx.addWidget(self.btn_calibrate)
+            h_idx.addWidget(self.btn_offline)
+            h_idx.addSpacing(4)
+            h_idx.addWidget(self.chk_scope)
         hl.addLayout(h_idx)
 
         self.wave_panel = QWidget()
@@ -4466,20 +4858,27 @@ class Studio(QMainWindow):
         g1 = QGridLayout()
         g1.setHorizontalSpacing(22)
         g1.setVerticalSpacing(14)
-        g1.addWidget(self.slider_tile("pitch", "音调 (Pitch)", -24, 24, 13, lambda v: "%+d" % v, " st", True), 0, 0, 1, 2)
-        g1.addWidget(self.slider_tile("formant", "声线粗细 (Formant)", -600, 600, 10, lambda v: "%+.2f" % (v / 100), "", True), 0, 2, 1, 2)
+        md = self._modern
+        g1.addWidget(self.slider_tile("pitch", "音调" if md else "音调 (Pitch)", -24, 24, 13, lambda v: "%+d" % v, " st", True), 0, 0, 1, 2)
+        g1.addWidget(self.slider_tile("formant", "声线粗细" if md else "声线粗细 (Formant)", -600, 600, 10, lambda v: "%+.2f" % (v / 100), "", True), 0, 2, 1, 2)
         t_nat = self.slider_tile("naturalness", "真人自然度", 0, 100, 35, lambda v: "%d%%" % v)
         t_nat.setToolTip(
             "0 延迟实时去假人/去男腔：前置去胸腔闷轰 + 句尾低音软托底（防掉入中性恐怖谷）+ 语调起伏微展 + 有机呼吸动态（推荐 35–60%）"
         )
         g1.addWidget(t_nat, 0, 4, 1, 2)
-        g1.addWidget(self.slider_tile("index_rate", "检索占比 (Index)", 0, 100, 0, lambda v: "%.2f" % (v / 100)), 1, 0, 1, 2)
-        g1.addWidget(self.slider_tile("rms_mix_rate", "响度融合 (RMS)", 0, 100, 26, lambda v: "%.2f" % (v / 100)), 1, 2, 1, 2)
-        t_prot = self.slider_tile("protect", "清音保护 (Protect)", 0, 50, 33, lambda v: "%.2f" % (v / 100))
+        g1.addWidget(self.slider_tile("index_rate", "检索占比" if md else "检索占比 (Index)", 0, 100, 0, lambda v: "%.2f" % (v / 100)), 1, 0, 1, 2)
+        g1.addWidget(self.slider_tile("rms_mix_rate", "响度融合" if md else "响度融合 (RMS)", 0, 100, 26, lambda v: "%.2f" % (v / 100)), 1, 2, 1, 2)
+        t_prot = self.slider_tile("protect", "清音保护" if md else "清音保护 (Protect)", 0, 50, 33, lambda v: "%.2f" % (v / 100))
         t_prot.setToolTip("离线同源清辅音/气口保护：开索引检索时保护 s/sh/f/t/k 与呼吸声不发糊，0.33 为推荐值，0.50 关闭")
         g1.addWidget(t_prot, 1, 4, 1, 2)
         l1.addLayout(g1)
         lay.addWidget(c1)
+
+        if self._modern:
+            self._build_modern_level_cards(lay)
+            lay.addStretch(1)
+            scroll.setWidget(inner)
+            return scroll
 
         # 3) 声音修饰与电平 2x3 + 智能稳声 + IN/OUT 电平条
         c2, l2 = card("声音修饰与电平")
@@ -4517,11 +4916,117 @@ class Studio(QMainWindow):
         scroll.setWidget(inner)
         return scroll
 
+    def _show_tools_menu(self):
+        menu = _style_popup_menu(QMenu(self))
+        a_cal = menu.addAction("✦  声线智能校准…")
+        a_cal.triggered.connect(self._open_calibration)
+        a_off = menu.addAction("离线高音质变声…")
+        a_off.triggered.connect(self._open_offline_convert)
+        pos = self.btn_tools.mapToGlobal(QPoint(0, self.btn_tools.height() + 4))
+        menu.exec(pos)
+
+    def _make_nr_checkboxes(self):
+        self.chk_in_nr = QCheckBox("输入 AI 降噪 (GTCRN)")
+        self.chk_in_nr.setToolTip(
+            "16 kHz 因果轻量 AI 降噪（~32 dB 底噪抑制、无水声伪影；运行中实时热生效，权重缺失时回退 TorchGate）"
+        )
+        self.chk_out_nr = QCheckBox("输出降噪 (TorchGate)")
+        self.chk_out_nr.setToolTip("后级频谱门限降噪（运行中实时热生效）")
+        self.chk_in_nr.toggled.connect(lambda on: self._on_nr_toggled(in_nr=on))
+        self.chk_out_nr.toggled.connect(lambda on: self._on_nr_toggled(out_nr=on))
+
+    def _jump_to_fx_module(self, mid=None, category=None):
+        self._switch_page(1)
+        fp = getattr(self, "fx_rack_page", None)
+        if fp is None:
+            return
+        if mid and hasattr(fp, "focus_module"):
+            fp.focus_module(mid, fallback_cat=category)
+
+    def _build_modern_level_cards(self, lay):
+        """新布局：电平/降噪 与 音色修饰 拆成两张卡；电平表放大，降噪控件集中于此。"""
+        c2, l2 = card("电平与降噪")
+        l2.setSpacing(10)
+        self.chk_auto_gain = QCheckBox("智能稳声")
+        self.chk_auto_gain.setChecked(True)
+        self.chk_auto_gain.setStyleSheet("font-size: 11px;")
+        self.chk_auto_gain.setToolTip("自动稳住说话电平 + RMVPE 置信度防半频塌陷 + 句尾持续气口柔化")
+        self.chk_auto_gain.toggled.connect(self._on_auto_gain_toggled)
+        c2._head_layout.addWidget(self.chk_auto_gain)
+
+        meter_row = QHBoxLayout()
+        meter_row.setSpacing(8)
+        self.bar_in = LevelMeterBar(color_key="MET_IN", height=8)
+        self.bar_out = LevelMeterBar(color_key="GREEN", height=8)
+        for i, (tag, bar) in enumerate((("输入", self.bar_in), ("输出", self.bar_out))):
+            if i:
+                meter_row.addSpacing(18)
+            tl = QLabel(tag)
+            tl.setObjectName("meterTag")
+            meter_row.addWidget(tl)
+            meter_row.addWidget(bar, 1)
+        meter_row.addSpacing(16)
+        head = c2._head_layout
+        head.insertSpacing(1, 22)
+        head.insertLayout(2, meter_row, 1)
+        head.setStretch(3, 0)
+
+        g2 = QGridLayout()
+        g2.setHorizontalSpacing(24)
+        g2.setVerticalSpacing(12)
+        t_thr = self.slider_tile("threhold", "响应阈值", -60, 0, -60, lambda v: str(v), " dB")
+        t_thr.setToolTip("平滑门限：低于此电平的输入视为静音（-60 dB 基本不拦截）")
+        g2.addWidget(t_thr, 0, 0)
+        g2.addWidget(self.slider_tile("input_gain", "输入增益", 0, 300, 100, lambda v: "%d%%" % v), 0, 1)
+        g2.addWidget(self.slider_tile("output_gain", "输出音量", 0, 300, 100, lambda v: "%d%%" % v), 0, 2)
+        l2.addLayout(g2)
+
+        self._make_nr_checkboxes()
+        self.chk_in_nr.setStyleSheet("font-size: 11px;")
+        self.chk_out_nr.setStyleSheet("font-size: 11px;")
+        nr_row = QHBoxLayout()
+        nr_row.setSpacing(16)
+        nr_row.addWidget(self.chk_in_nr)
+        nr_row.addWidget(self.chk_out_nr)
+        nr_row.addStretch(1)
+        gate_link = QPushButton("智能噪声门 (机架) →")
+        gate_link.setObjectName("linkBtn")
+        gate_link.setCursor(Qt.PointingHandCursor)
+        gate_link.setToolTip("前往效果机架查看或挂载「智能噪声门」")
+        gate_link.clicked.connect(lambda: self._jump_to_fx_module("gate", "dynamics"))
+        nr_row.addWidget(gate_link)
+        l2.addLayout(nr_row)
+        lay.addWidget(c2)
+
+        c3, l3 = card("音色修饰")
+        hint = QLabel("与效果机架同名模块双向同步")
+        hint.setObjectName("sectionHint")
+        link = QPushButton("在效果机架中调整 →")
+        link.setObjectName("linkBtn")
+        link.setCursor(Qt.PointingHandCursor)
+        link.clicked.connect(lambda: self._jump_to_fx_module("deesser", "tone"))
+        c3._head_layout.addWidget(hint)
+        c3._head_layout.addWidget(link)
+        g3 = QGridLayout()
+        g3.setHorizontalSpacing(24)
+        g3.setVerticalSpacing(14)
+        g3.addWidget(self.slider_tile("deess", "齿音抑制", 0, 100, 30, lambda v: "%.2f" % (v / 100)), 0, 0)
+        g3.addWidget(self.slider_tile("eq_high", "高音衰减 EQ", 0, 12, 0, lambda v: "%d" % v, " dB"), 0, 1)
+        g3.addWidget(self.slider_tile("voice_sim", "语音听感", 0, 100, 0, lambda v: "%d%%" % v), 0, 2)
+        l3.addLayout(g3)
+        lay.addWidget(c3)
+
     def _page_fx_rack(self):
         try:
             from tools.fx_rack_widget import FxRackPage
 
-            self.fx_rack_page = FxRackPage(lambda: T, card, slider_factory=DesignSlider, parent=self)
+            _sl_factory = (
+                (lambda lo, hi, val, bipolar=False: DesignSlider(lo, hi, val, bipolar=bipolar, flush=True))
+                if self._modern else DesignSlider
+            )
+            self.fx_rack_page = FxRackPage(
+                lambda: T, card, slider_factory=_sl_factory, modern=self._modern, parent=self,
+            )
             self.fx_rack_page.state_changed.connect(self._on_fx_rack_changed)
             return self.fx_rack_page
         except Exception as exc:
@@ -4727,6 +5232,9 @@ class Studio(QMainWindow):
             pb.blockSignals(True)
             pb.setChecked(cur == vals)
             pb.blockSignals(False)
+        tag = getattr(self, "lbl_lat_custom", None)
+        if tag is not None:
+            tag.setVisible(all(cur != vals for _pb, vals in self._lat_presets))
 
     def _apply_latency_preset(self, block_cs, xfade_cs, extra_cs, lookahead_cs=4):
         for key, val in (
@@ -4905,9 +5413,11 @@ class Studio(QMainWindow):
                 elif self.hero_wave_pill.active:
                     txt, st = "● 正在输出", "active"
                 else:
-                    txt, st = "○ 可松麦", "idle"
+                    txt, st = ("○ 可松开按键" if self._modern else "○ 可松麦"), "idle"
                 if self.lbl_hero_ptt.text() != txt:
                     self.lbl_hero_ptt.setText(txt)
+                if self._modern and self.lbl_hero_ptt.isHidden():
+                    self.lbl_hero_ptt.setVisible(True)
                 set_widget_prop(self.lbl_hero_ptt, "state", st)
             if mini_vis:
                 self.mini_bar.update_audio(in_rms, out_rms, True, muted=self.muted, raw_mode=raw_mode)
@@ -4932,6 +5442,7 @@ class Studio(QMainWindow):
         elif not self.running:
             self.lbl_hero_ptt.setText("○ 待机")
             set_widget_prop(self.lbl_hero_ptt, "state", "standby")
+        self._sync_ptt_visibility()
         if hasattr(self, "mini_bar") and self.mini_bar.isVisible():
             self.mini_bar.update_audio(
                 0.0, 0.0, self.running, muted=self.muted, raw_mode=self.rb_monitor.isChecked()
@@ -5345,7 +5856,15 @@ class Studio(QMainWindow):
             self.bar_out.clear()
             if hasattr(self, "mini_bar"):
                 self.mini_bar.update_audio(0.0, 0.0, False, muted=self.muted)
+        self._sync_ptt_visibility(running)
         self._sync_mini_meta()
+
+    def _sync_ptt_visibility(self, running=None):
+        """新布局：未运行且未静音时隐藏输出状态胶囊，避免与「● 待机」重复。"""
+        if not self._modern or not hasattr(self, "lbl_hero_ptt"):
+            return
+        run = self.running if running is None else running
+        self.lbl_hero_ptt.setVisible(bool(run or self.muted))
 
     # ---------- engine ----------
     def _ensure_engine(self):
@@ -5544,6 +6063,7 @@ class Studio(QMainWindow):
                 else getattr(self, "_raw_fx_rack_backup", None)
             ),
             "theme": self.theme,
+            "layout_mode": getattr(self, "_layout_pref", "classic"),
         }
         tmp = SETTINGS_PATH + ".tmp"
         try:
@@ -5697,6 +6217,9 @@ class Studio(QMainWindow):
         self.stat_cb_p95.setText("—")
         self.stat_cb_p99.setText("—")
         self.stat_overrun.setText("0 / 0")
+        if hasattr(self, "stat_precision"):
+            self.stat_precision.setText("—")
+        self._update_index_badge()
         self.lbl_side_stat.setText("待机 · 延迟 0 ms · 溢出 0")
         self._apply_run_ui(False, "● 待机")
 
@@ -5788,12 +6311,15 @@ class Studio(QMainWindow):
             ov = int(st.get("overflows", 0))
             uf = int(st.get("underflows", 0))
             self.stat_overrun.setText("%d / %d" % (ov, uf))
+            be = st.get("index_backend", "none")
             if hasattr(self, "stat_index"):
-                be = st.get("index_backend", "none")
                 fp = "FP32 · " if st.get("vocoder_fp32") else ""
                 self.stat_index.setText(
                     fp + ("GPU" if be == "gpu_fp16" else ("CPU" if be == "cpu_faiss" else "无索引"))
                 )
+            if hasattr(self, "stat_precision"):
+                self.stat_precision.setText("FP32" if st.get("vocoder_fp32") else "FP16")
+            self._update_index_badge(backend=be)
             self.lbl_side_stat.setText("运行 · %d ms · 溢出 %d" % (st["delay_ms"], ov + uf))
             self._sync_mini_meta()
             if hasattr(self, "fx_rack_page") and self.fx_rack_page is not None and self.fx_rack_page.isVisible():
@@ -5809,6 +6335,12 @@ class Studio(QMainWindow):
         self._save_settings()
 
     def _jump_to_update_card(self):
+        if self._modern:
+            self._switch_page(4)
+            sc = getattr(self, "_settings_scroll", None)
+            if sc is not None and hasattr(self, "_update_card"):
+                QTimer.singleShot(40, lambda: sc.ensureWidgetVisible(self._update_card, 0, 24))
+            return
         self._switch_page(2)
         if hasattr(self, "_device_scroll") and hasattr(self, "_update_card"):
             QTimer.singleShot(40, lambda: self._device_scroll.ensureWidgetVisible(self._update_card, 0, 24))
@@ -6095,6 +6627,7 @@ class Studio(QMainWindow):
             except Exception:
                 pass
         self._save_settings()
+        self._stop_load_spinner()
         self._unregister_hotkeys()
         global _INSTANCE_LOCK
         old_lock = _INSTANCE_LOCK
@@ -6182,6 +6715,7 @@ class Studio(QMainWindow):
                 self._hide_to_tray()
                 event.ignore()
                 return
+        self._stop_load_spinner()
         self._unregister_hotkeys()
         if not getattr(self, "_skip_close_save", False):
             self._save_settings()
