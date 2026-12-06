@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 """RVC Studio 工作室级模块化效果机架 UI（顶部可拖拽信号流导轨 + 中部精调面板 + 底部 12 款效果器自选库）。"""
 import copy
+import math
+import time
 
-from PySide6.QtCore import QMimeData, QPoint, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QMimeData, QPoint, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QDrag, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QApplication,
@@ -128,9 +130,11 @@ class _PedalCard(QWidget):
         self._is_pre = False
         self._master_on = True
         self._hover = False
+        self._dragging = False
         self._gr_db = 0.0
         self._summary = "前级 ◀ │ ▶ 后级" if self._is_core else ""
         self._press_pos = None
+        self._drag_started = False
         self.setFixedSize(102 if self._is_core else 108, 82)
         self.setCursor(Qt.ArrowCursor if self._is_core else Qt.OpenHandCursor)
 
@@ -256,7 +260,9 @@ class _PedalCard(QWidget):
             p.fillRect(QRectF(r.left(), r.bottom() - 2.5, r.width() * frac, 2.5), QColor(self._accent))
         p.restore()
 
-        if self._selected:
+        if self._dragging:
+            p.setPen(QPen(QColor(self._accent if active else t["INK"]), 2.0))
+        elif self._selected:
             bd_col = QColor(self._accent if active else t["INK"])
             p.setPen(QPen(bd_col, 1.8))
         elif self._hover:
@@ -266,9 +272,17 @@ class _PedalCard(QWidget):
         p.drawPath(path)
         p.end()
 
+    def set_dragging(self, flag):
+        f = bool(flag)
+        if f != self._dragging:
+            self._dragging = f
+            self.setCursor(Qt.ClosedHandCursor if f else (Qt.ArrowCursor if self._is_core else Qt.OpenHandCursor))
+            self.update()
+
     def mousePressEvent(self, ev):
         if ev.button() == Qt.LeftButton:
-            self._press_pos = ev.position().toPoint()
+            self._press_pos = ev.globalPosition().toPoint()
+            self._drag_started = False
             if not self._is_core:
                 self.clicked.emit(self.mid)
         super().mousePressEvent(ev)
@@ -276,55 +290,91 @@ class _PedalCard(QWidget):
     def mouseMoveEvent(self, ev):
         if self._is_core or self._press_pos is None or not (ev.buttons() & Qt.LeftButton):
             return super().mouseMoveEvent(ev)
-        if (ev.position().toPoint() - self._press_pos).manhattanLength() < QApplication.startDragDistance():
-            return super().mouseMoveEvent(ev)
-        self._press_pos = None
-        drag = QDrag(self)
-        mime = QMimeData()
-        mime.setData(_MIME_FX_ID, self.mid.encode("utf-8"))
-        drag.setMimeData(mime)
-        pm = self.grab()
-        ghost = QPixmap(pm.size())
-        ghost.fill(Qt.transparent)
-        gp = QPainter(ghost)
-        gp.setOpacity(0.86)
-        gp.drawPixmap(0, 0, pm)
-        gp.end()
-        drag.setPixmap(ghost)
-        drag.setHotSpot(QPoint(pm.width() // 2, pm.height() // 2))
-        drag.exec(Qt.MoveAction)
+        gpos = ev.globalPosition().toPoint()
+        board = self.parent()
+        if not self._drag_started:
+            if (gpos - self._press_pos).manhattanLength() < QApplication.startDragDistance():
+                return super().mouseMoveEvent(ev)
+            self._drag_started = True
+            self.set_dragging(True)
+            if hasattr(board, "begin_inline_drag"):
+                board.begin_inline_drag(self.mid, self._press_pos.x())
+        if hasattr(board, "update_inline_drag"):
+            board.update_inline_drag(self.mid, gpos.x())
+        ev.accept()
+
+    def mouseReleaseEvent(self, ev):
+        if ev.button() == Qt.LeftButton:
+            was_drag = self._drag_started
+            self._press_pos = None
+            self._drag_started = False
+            if was_drag:
+                self.set_dragging(False)
+                board = self.parent()
+                if hasattr(board, "end_inline_drag"):
+                    board.end_inline_drag(self.mid)
+                ev.accept()
+                return
+        super().mouseReleaseEvent(ev)
 
 
 class _SignalRailBoard(QWidget):
-    """凹槽式信号流导轨：背后绘制连续信号导线 + 方向箭头，支持机架内排序与从底部效果库直接拖入挂载。"""
+    """凹槽式丝滑信号流导轨（3+1 方案：无闪烁内联真控件跟手拖拽 + 180 ms 柔和缓出实时让位）。"""
 
     reordered = Signal(list, str, str)  # (new_order, hint, select_id)
     node_selected = Signal(str)
     node_toggled = Signal(str)
     node_removed = Signal(str)
 
+    _PAD_X = 14
+    _GAP = 14
+    _IN_W = 28
+    _OUT_W = 34
+    _CARD_H = 82
+    _BASE_Y = 14
+    _LIFT_Y = 8
+
     def __init__(self, theme_getter, parent=None):
         super().__init__(parent)
         self._t = theme_getter
         self._order = list(DEFAULT_ORDER)
         self._cards = {}
-        self._drop_x = None
-        self._drop_warn = False
+        self._pos_x = {}
+        self._pos_y = {}
+        self._tgt_x = {}
+        self._tgt_y = {}
+        self._drag_mid = None
+        self._drag_origin_gx = 0
+        self._drag_origin_x = 0.0
+        self._drag_slot = None
+        self._drag_warn = False
+        self._ext_mid = None
+        self._ext_slot = None
+        self._ext_warn = False
+        self._gap_rect = None
+        self._last_tick = 0.0
+
         self.setObjectName("transparentBox")
         self.setAcceptDrops(True)
-        self.setMinimumHeight(106)
+        self.setMinimumHeight(108)
 
-        self._lay = QHBoxLayout(self)
-        self._lay.setContentsMargins(14, 12, 14, 12)
-        self._lay.setSpacing(14)
-
-        self._lbl_in = QLabel("IN")
+        self._lbl_in = QLabel("IN", self)
         self._lbl_in.setAlignment(Qt.AlignCenter)
-        self._lbl_in.setFixedSize(28, 22)
-        self._lbl_out = QLabel("OUT")
+        self._lbl_in.setFixedSize(self._IN_W, 22)
+        self._lbl_out = QLabel("OUT", self)
         self._lbl_out.setAlignment(Qt.AlignCenter)
-        self._lbl_out.setFixedSize(34, 22)
-        self._rebuild_layout()
+        self._lbl_out.setFixedSize(self._OUT_W, 22)
+
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(16)
+        self._anim_timer.timeout.connect(self._tick_anim)
+
+        self._style_endpoints()
+        self._sync_widgets(animate=False)
+
+    @staticmethod
+    def _item_w(mid):
+        return 102 if mid == FX_CORE_ID else 108
 
     def _get_or_make_card(self, mid):
         c = self._cards.get(mid)
@@ -336,24 +386,6 @@ class _SignalRailBoard(QWidget):
             self._cards[mid] = c
         return c
 
-    def _rebuild_layout(self):
-        while self._lay.count():
-            it = self._lay.takeAt(0)
-            w = it.widget()
-            if w is not None:
-                w.hide()
-        self._lay.addWidget(self._lbl_in)
-        self._lbl_in.show()
-        for mid in self._order:
-            c = self._get_or_make_card(mid)
-            self._lay.addWidget(c)
-            c.show()
-        self._lay.addWidget(self._lbl_out)
-        self._lbl_out.show()
-        self._lay.addStretch(1)
-        self._style_endpoints()
-        self.update()
-
     def _style_endpoints(self):
         t = self._t()
         st = (
@@ -364,12 +396,104 @@ class _SignalRailBoard(QWidget):
         self._lbl_in.setStyleSheet(st)
         self._lbl_out.setStyleSheet(st)
 
+    def _set_widget_target(self, w, tx, ty, animate):
+        self._tgt_x[w] = float(tx)
+        self._tgt_y[w] = float(ty)
+        if (not animate) or (w not in self._pos_x):
+            self._pos_x[w] = float(tx)
+            self._pos_y[w] = float(ty)
+            w.move(int(round(tx)), int(round(ty)))
+
+    def _sync_widgets(self, animate=True):
+        active_set = set(self._order)
+        for mid, card in self._cards.items():
+            if mid not in active_set:
+                card.hide()
+                self._pos_x.pop(card, None)
+                self._pos_y.pop(card, None)
+                self._tgt_x.pop(card, None)
+                self._tgt_y.pop(card, None)
+        for mid in self._order:
+            self._get_or_make_card(mid).show()
+        self._lbl_in.show()
+        self._lbl_out.show()
+        self._recompute_targets(animate=animate)
+
+    def _recompute_targets(self, animate=True):
+        in_y = self._BASE_Y + (self._CARD_H - 22) * 0.5
+        self._set_widget_target(self._lbl_in, self._PAD_X, in_y, animate)
+        x = float(self._PAD_X + self._IN_W + self._GAP)
+
+        preview_mid = self._drag_mid or self._ext_mid
+        preview_slot = self._drag_slot if self._drag_mid else self._ext_slot
+        rest = [m for m in self._order if m != preview_mid] if preview_mid else list(self._order)
+
+        self._gap_rect = None
+        for idx in range(len(rest) + 1):
+            if preview_mid is not None and idx == preview_slot:
+                gw = float(self._item_w(preview_mid))
+                self._gap_rect = QRectF(x, self._BASE_Y, gw, self._CARD_H)
+                x += gw + self._GAP
+            if idx < len(rest):
+                mid = rest[idx]
+                c = self._get_or_make_card(mid)
+                self._set_widget_target(c, x, self._BASE_Y, animate)
+                x += self._item_w(mid) + self._GAP
+
+        if self._drag_mid is not None and self._drag_mid in self._cards:
+            dc = self._cards[self._drag_mid]
+            self._tgt_y[dc] = float(self._LIFT_Y)
+
+        self._set_widget_target(self._lbl_out, x, in_y, animate)
+        total_w = int(math.ceil(x + self._OUT_W + self._PAD_X))
+        self.setMinimumWidth(max(total_w, 420))
+        if animate:
+            self._start_anim()
+        self.update()
+
+    def _start_anim(self):
+        self._last_tick = time.perf_counter()
+        if not self._anim_timer.isActive():
+            self._anim_timer.start()
+
+    def _tick_anim(self):
+        now = time.perf_counter()
+        dt = min(0.05, max(0.004, now - self._last_tick))
+        self._last_tick = now
+        # 柔和缓出（tau=46ms，约 180ms 丝滑落位，无过冲、中途反向丝滑衔接）
+        alpha = 1.0 - math.exp(-dt / 0.046)
+        moving = False
+        drag_w = self._cards.get(self._drag_mid) if self._drag_mid else None
+        for w, tx in list(self._tgt_x.items()):
+            ty = self._tgt_y.get(w, float(self._BASE_Y))
+            cx = self._pos_x.get(w, tx)
+            cy = self._pos_y.get(w, ty)
+            if w is not drag_w:
+                dx = tx - cx
+                if abs(dx) > 0.35:
+                    cx += dx * alpha
+                    moving = True
+                else:
+                    cx = tx
+            dy = ty - cy
+            if abs(dy) > 0.35:
+                cy += dy * alpha
+                moving = True
+            else:
+                cy = ty
+            self._pos_x[w] = cx
+            self._pos_y[w] = cy
+            w.move(int(round(cx)), int(round(cy)))
+        self.update()
+        if not moving and self._drag_mid is None:
+            self._anim_timer.stop()
+
     def sync_order_and_cards(self, state, selected_id, meters=None):
         meters = meters or {}
         order = normalize_order(state.get("order"))
         if order != self._order:
             self._order = list(order)
-            self._rebuild_layout()
+            self._sync_widgets(animate=True)
         core_idx = self._order.index(FX_CORE_ID)
         master_on = bool(state.get("master_enabled", True))
         mods = state.get("modules", {})
@@ -396,28 +520,81 @@ class _SignalRailBoard(QWidget):
                 self._cards[mid].refresh_style()
         self.update()
 
-    def _compute_drop_slot(self, mid, x_pos):
+    def _compute_drop_slot(self, mid, center_x):
+        """基于静止槽位中心计算落点（零抖动、左右对称），并自动约束仅限后级模块。"""
         rest = [m for m in self._order if m != mid]
-        slot = len(rest)
-        for idx, m in enumerate(rest):
-            c = self._cards[m]
-            if x_pos < c.geometry().center().x():
-                slot = idx
-                break
+        w_mid = float(self._item_w(mid))
+        x = float(self._PAD_X + self._IN_W + self._GAP)
+        best_slot = 0
+        best_dist = 1e9
+        for s in range(len(rest) + 1):
+            c_s = x + w_mid * 0.5
+            d = abs(float(center_x) - c_s)
+            if d < best_dist:
+                best_dist = d
+                best_slot = s
+            if s < len(rest):
+                x += float(self._item_w(rest[s]) + self._GAP)
         core_idx = rest.index(FX_CORE_ID)
         warned = False
-        if not FX_SPECS[mid]["allow_pre"] and slot <= core_idx:
-            slot = core_idx + 1
+        if not FX_SPECS[mid]["allow_pre"] and best_slot <= core_idx:
+            best_slot = core_idx + 1
             warned = True
-        if slot == 0:
-            line_x = max(self._lbl_in.geometry().right() + 4, self._cards[rest[0]].geometry().left() - 7)
-        elif slot >= len(rest):
-            line_x = self._cards[rest[-1]].geometry().right() + 7
+        return rest, best_slot, warned
+
+    def begin_inline_drag(self, mid, global_x):
+        if mid not in self._order or mid == FX_CORE_ID:
+            return
+        card = self._get_or_make_card(mid)
+        card.raise_()
+        self._drag_mid = mid
+        self._drag_origin_gx = int(global_x)
+        self._drag_origin_x = float(self._pos_x.get(card, card.x()))
+        self._drag_slot = self._order.index(mid)
+        self._drag_warn = False
+        self._recompute_targets(animate=True)
+
+    def update_inline_drag(self, mid, global_x):
+        if self._drag_mid != mid or mid not in self._cards:
+            return
+        card = self._cards[mid]
+        min_x = float(self._PAD_X + self._IN_W + self._GAP)
+        out_x = float(self._tgt_x.get(self._lbl_out, self.width() - self._OUT_W - self._PAD_X))
+        max_x = max(min_x, out_x - float(self._GAP) - float(card.width()))
+        cur_x = max(min_x, min(max_x, self._drag_origin_x + float(int(global_x) - self._drag_origin_gx)))
+        self._pos_x[card] = cur_x
+        self._tgt_x[card] = cur_x
+        card.move(int(round(cur_x)), int(round(self._pos_y.get(card, self._LIFT_Y))))
+        _, slot, warned = self._compute_drop_slot(mid, cur_x + card.width() * 0.5)
+        if slot != self._drag_slot or warned != self._drag_warn:
+            self._drag_slot = slot
+            self._drag_warn = warned
+            self._recompute_targets(animate=True)
         else:
-            l_g = self._cards[rest[slot - 1]].geometry()
-            r_g = self._cards[rest[slot]].geometry()
-            line_x = (l_g.right() + r_g.left()) // 2
-        return rest, slot, line_x, warned
+            self.update()
+
+    def end_inline_drag(self, mid):
+        if self._drag_mid != mid:
+            return
+        slot = self._drag_slot
+        warned = self._drag_warn
+        rest = [m for m in self._order if m != mid]
+        new_order = list(rest)
+        new_order.insert(max(0, min(len(rest), int(slot or 0))), mid)
+        new_order = normalize_order(new_order)
+        self._drag_mid = None
+        self._drag_slot = None
+        self._drag_warn = False
+        changed = (new_order != self._order)
+        self._order = new_order
+        # 松手后保留当前浮动坐标，让动画平滑滑进目标空槽并柔和落地
+        self._recompute_targets(animate=True)
+        hint = (
+            "「%s」仅支持 RVC 后级（带空间/特效进 RVC 会影响音高识别），已自动贴靠后级首位" % FX_SPECS[mid]["name"]
+            if warned else ""
+        )
+        if changed or hint:
+            self.reordered.emit(new_order, hint, mid)
 
     def dragEnterEvent(self, ev):
         if ev.mimeData().hasFormat(_MIME_FX_ID):
@@ -433,21 +610,22 @@ class _SignalRailBoard(QWidget):
         if mid not in FX_SPECS:
             ev.ignore()
             return
-        _, _, line_x, warned = self._compute_drop_slot(mid, int(ev.position().x()))
-        self._drop_x = line_x
-        self._drop_warn = warned
-        self.update()
+        _, slot, warned = self._compute_drop_slot(mid, ev.position().x())
+        if mid != self._ext_mid or slot != self._ext_slot or warned != self._ext_warn:
+            self._ext_mid = mid
+            self._ext_slot = slot
+            self._ext_warn = warned
+            self._recompute_targets(animate=True)
         ev.acceptProposedAction()
 
     def dragLeaveEvent(self, _ev):
-        self._drop_x = None
-        self._drop_warn = False
-        self.update()
+        if self._ext_mid is not None:
+            self._ext_mid = None
+            self._ext_slot = None
+            self._ext_warn = False
+            self._recompute_targets(animate=True)
 
     def dropEvent(self, ev):
-        self._drop_x = None
-        self._drop_warn = False
-        self.update()
         if not ev.mimeData().hasFormat(_MIME_FX_ID):
             ev.ignore()
             return
@@ -456,10 +634,23 @@ class _SignalRailBoard(QWidget):
             ev.ignore()
             return
         was_mounted = mid in self._order
-        rest, slot, _, warned = self._compute_drop_slot(mid, int(ev.position().x()))
+        rest, slot, warned = self._compute_drop_slot(mid, ev.position().x())
+        gap_rect = QRectF(self._gap_rect) if self._gap_rect is not None else None
+        self._ext_mid = None
+        self._ext_slot = None
+        self._ext_warn = False
         new_order = list(rest)
         new_order.insert(slot, mid)
         new_order = normalize_order(new_order)
+        self._order = new_order
+        # 若新模块刚从库中拖入，直接从刚才裂开的空槽位置柔和落位
+        if not was_mounted and gap_rect is not None:
+            c = self._get_or_make_card(mid)
+            self._pos_x[c] = gap_rect.left()
+            self._pos_y[c] = float(self._LIFT_Y)
+            c.move(int(round(gap_rect.left())), int(self._LIFT_Y))
+            c.show()
+        self._sync_widgets(animate=True)
         if warned:
             hint = "「%s」仅支持 RVC 后级（带空间/特效进 RVC 会影响音高识别），已自动贴靠后级首位" % FX_SPECS[mid]["name"]
         elif not was_mounted:
@@ -474,27 +665,50 @@ class _SignalRailBoard(QWidget):
         t = self._t()
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        # 在挂载积木背后绘制连续信号流导线与箭头
-        cy = self.height() / 2.0
+        cy = self._BASE_Y + self._CARD_H * 0.5
         x_start = self._lbl_in.geometry().right()
         x_end = self._lbl_out.geometry().left()
         if x_end > x_start:
             wire_col = QColor(t["BORDER_HI"])
             p.setPen(QPen(wire_col, 1.6))
             p.drawLine(QPointF(x_start, cy), QPointF(x_end, cy))
-            # 在每对相邻节点间隙绘制小三角方向箭头
-            widgets = [self._lbl_in] + [self._cards[m] for m in self._order if m in self._cards] + [self._lbl_out]
+            # 沿实际可见位置排序并绘制方向箭头（拖动时实时重连）
+            items = [self._lbl_in.geometry()]
+            for m in self._order:
+                if m == self._drag_mid or m not in self._cards:
+                    continue
+                items.append(self._cards[m].geometry())
+            if self._gap_rect is not None:
+                items.append(self._gap_rect.toRect())
+            items.append(self._lbl_out.geometry())
+            items.sort(key=lambda r: r.left())
             p.setPen(Qt.NoPen)
             p.setBrush(wire_col)
-            for a, b in zip(widgets, widgets[1:]):
-                mx = (a.geometry().right() + b.geometry().left()) * 0.5
-                tri = QPolygonF([QPointF(mx + 3.2, cy), QPointF(mx - 2.6, cy - 3.2), QPointF(mx - 2.6, cy + 3.2)])
-                p.drawPolygon(tri)
+            for a, b in zip(items, items[1:]):
+                if b.left() - a.right() >= 6:
+                    mx = (a.right() + b.left()) * 0.5
+                    tri = QPolygonF([QPointF(mx + 3.2, cy), QPointF(mx - 2.6, cy - 3.2), QPointF(mx - 2.6, cy + 3.2)])
+                    p.drawPolygon(tri)
 
-        if self._drop_x is not None:
-            col = QColor(t["AMBER"] if self._drop_warn else t["GREEN"])
-            p.setPen(QPen(col, 3.0, Qt.SolidLine, Qt.RoundCap))
-            p.drawLine(self._drop_x, 12, self._drop_x, self.height() - 12)
+        # 空槽虚线磁吸占位框（拖放目标可视化）
+        if self._gap_rect is not None:
+            warn = self._drag_warn if self._drag_mid else self._ext_warn
+            pcol = QColor(t["AMBER"] if warn else t["GREEN"])
+            fill_c = QColor(pcol)
+            fill_c.setAlpha(20)
+            p.setBrush(fill_c)
+            pen = QPen(pcol, 1.5, Qt.DashLine)
+            pen.setDashPattern([4, 3])
+            p.setPen(pen)
+            p.drawRoundedRect(self._gap_rect.adjusted(1.5, 1.5, -1.5, -1.5), 10.0, 10.0)
+
+        # 为正在浮起跟手拖动的真控件绘制柔和悬浮阴影
+        if self._drag_mid and self._drag_mid in self._cards:
+            dr = QRectF(self._cards[self._drag_mid].geometry())
+            p.setPen(Qt.NoPen)
+            sh = QColor(0, 0, 0, 38)
+            p.setBrush(sh)
+            p.drawRoundedRect(dr.adjusted(3, 7, 3, 7), 10.0, 10.0)
         p.end()
 
 
