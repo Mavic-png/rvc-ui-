@@ -853,6 +853,7 @@ class DesignSlider(QSlider):
         self.bipolar = bipolar
         self.flush = bool(flush)
         self._hover = False
+        self._wheel_acc = 0
         self.setFixedHeight(26)
         self.setCursor(Qt.PointingHandCursor)
 
@@ -863,8 +864,30 @@ class DesignSlider(QSlider):
 
     def leaveEvent(self, event):
         self._hover = False
+        self._wheel_acc = 0
         self.update()
         super().leaveEvent(event)
+
+    def wheelEvent(self, event):
+        if not self.isEnabled():
+            event.ignore()
+            return
+        ad = event.angleDelta()
+        dy = ad.y() if ad.y() != 0 else ad.x()
+        if dy == 0:
+            event.ignore()
+            return
+        if (dy > 0 and self._wheel_acc < 0) or (dy < 0 and self._wheel_acc > 0):
+            self._wheel_acc = 0
+        self._wheel_acc += dy
+        notches = int(self._wheel_acc / 120)
+        if notches != 0:
+            self._wheel_acc -= notches * 120
+            step = max(1, self.singleStep())
+            nxt = max(self.minimum(), min(self.maximum(), self.value() + notches * step))
+            if nxt != self.value():
+                self.setValue(nxt)
+        event.accept()
 
     def paintEvent(self, _event):
         try:
@@ -2562,10 +2585,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.1.5")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.1.6")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.1.5"
+    APP_VERSION = "v3.1.6"
 
 
 _ORPHAN_STUDIO_WORKERS = []
