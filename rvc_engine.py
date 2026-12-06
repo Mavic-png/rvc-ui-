@@ -423,6 +423,7 @@ class VoiceEngine:
 
     def _handle_callback_error(self, from_pa_callback=False):
         text = traceback.format_exc()
+        faulted_stream = getattr(self, "stream", None)
         self._faulted = True
         self._running = False
         lines = [ln for ln in text.strip().splitlines() if ln.strip()]
@@ -448,16 +449,18 @@ class VoiceEngine:
                     cb(self.last_error, bool(self.cuda_faulted))
                 except Exception:
                     self._logger.exception("engine error callback failed")
-            self._deferred_stop()
+            self._deferred_stop(faulted_stream)
 
         # 统一交由后台 Python 线程记录日志、发射 UI 信号并异步停流：
         # 1) 严禁在 PortAudio C 回调线程内直接 emit Qt 信号（防 0xC0000409）
         # 2) 避免 _worker_loop 持 _cb_lock 时同步调用 stop_stream() 造成自死锁
         threading.Thread(target=_report_and_stop, name="rvc-cb-err", daemon=True).start()
 
-    def _deferred_stop(self):
-        # 不能在声卡回调线程里直接 abort/close 流
+    def _deferred_stop(self, faulted_stream=None):
+        # 不能在声卡回调线程里直接 abort/close 流；仅在当前流仍为出错流时停止，防误杀已重启的新流
         time.sleep(0.2)
+        if faulted_stream is not None and self.stream is not faulted_stream:
+            return
         try:
             self.stop_stream()
         except Exception:
@@ -1000,12 +1003,12 @@ class VoiceEngine:
             self._eq_coeffs = None
             self._eq_zi = None
         if getattr(self, "fx_rack", None) is not None:
-            st = self.fx_rack.get_state()
-            eq_m = st["modules"]["eq"]
-            eq_m["high_shelf_db"] = -self.eq_high_db
             if self.eq_high_db > 0.05:
-                eq_m["enabled"] = True
-            self.fx_rack.set_state(st)
+                self.fx_rack.update_module(
+                    "eq", auto_mount=True, high_shelf_db=-self.eq_high_db, enabled=True,
+                )
+            else:
+                self.fx_rack.update_module("eq", auto_mount=False, high_shelf_db=0.0)
 
     def set_voice_sim(self, amount):
         """0..1：0=原始，1=接近语音软件（低通 8k + 高架 -2dB）。"""
@@ -1015,8 +1018,9 @@ class VoiceEngine:
             v = 0.0
         self.voice_sim = max(0.0, min(1.0, v))
         if getattr(self, "fx_rack", None) is not None:
+            on = self.voice_sim > 0.001
             self.fx_rack.update_module(
-                "voice_sim", amount=self.voice_sim * 100.0, enabled=(self.voice_sim > 0.001),
+                "voice_sim", auto_mount=on, amount=self.voice_sim * 100.0, enabled=on,
             )
 
     def set_fx_rack_state(self, raw_state):
@@ -1315,8 +1319,10 @@ class VoiceEngine:
         return out
 
     def _design_high_shelf(self, sr, gain_db, f0=4500.0, q=0.707):
+        sr_f = max(4000.0, float(sr))
+        f0 = max(200.0, min(float(f0), sr_f * 0.45))
         amp = 10.0 ** (-abs(gain_db) / 40.0)
-        w0 = 2.0 * math.pi * f0 / float(sr)
+        w0 = 2.0 * math.pi * f0 / sr_f
         cos_w0 = math.cos(w0)
         alpha = math.sin(w0) / (2.0 * q)
         beta = 2.0 * math.sqrt(amp) * alpha
@@ -1425,6 +1431,7 @@ class VoiceEngine:
                 data["pm"] = data["f0method"] == "pm"
                 data["rmvpe"] = data["f0method"] == "rmvpe"
                 data["fcpe"] = data["f0method"] == "fcpe"
+                json.dump(data, j, ensure_ascii=False, indent=2)
         return data
 
 
@@ -1476,8 +1483,13 @@ class VoiceEngine:
                 self.rvc.change_key(v)
         elif key == "formant":
             self.cfg.formant = v
-            if getattr(self, "rvc", None) is not None:
-                self.rvc.change_formant(v)
+            rvc = getattr(self, "rvc", None)
+            if rvc is not None:
+                if hasattr(rvc, "change_formant"):
+                    rvc.change_formant(v)
+                else:
+                    rvc.formant_shift = float(v)
+                    rvc.formant = float(v)
         elif key == "index_rate":
             self.cfg.index_rate = v
             rvc = getattr(self, "rvc", None)
@@ -1485,8 +1497,13 @@ class VoiceEngine:
                 idx_p = getattr(rvc, "index_path", "") or ""
                 if float(v) > 0 and (not idx_p or not os.path.isfile(idx_p)):
                     rvc.index_rate = 0.0
+                elif float(v) > 0 and getattr(rvc, "_index_bundle", None) is None:
+                    bundle = load_index_bundle(idx_p, rvc.device)
+                    with self._cb_lock:
+                        if self.rvc is rvc:
+                            rvc.apply_index_bundle(bundle, idx_p, float(v))
                 else:
-                    rvc.change_index_rate(v)
+                    rvc.index_rate = float(v)
         elif key == "rms_mix_rate":
             self.cfg.rms_mix_rate = v
         elif key == "protect":
@@ -1499,7 +1516,10 @@ class VoiceEngine:
             if getattr(self, "deesser", None) is not None:
                 self.deesser.set_amount(v)
             if getattr(self, "fx_rack", None) is not None:
-                self.fx_rack.update_module("deesser", amount=float(v) * 100.0, enabled=(float(v) > 0.001))
+                on = float(v) > 0.001
+                self.fx_rack.update_module(
+                    "deesser", auto_mount=on, amount=float(v) * 100.0, enabled=on,
+                )
         elif key == "naturalness":
             self.set_naturalness(v)
 
@@ -1609,11 +1629,43 @@ class VoiceEngine:
         return True
 
     @staticmethod
+    def _clear_aux_cuda_graphs(rvc, keep_rvc=None):
+        """清理 RVC 附属组件（HuBERT / RMVPE / FCPE）的 CUDA Graph 私有显存池，防止显存泄漏与抓图额度耗尽。"""
+        if rvc is None:
+            return
+        keep_ids = set()
+        if keep_rvc is not None:
+            for obj in (
+                getattr(keep_rvc, "model", None),
+                getattr(keep_rvc, "model_rmvpe", None),
+                getattr(getattr(keep_rvc, "model_rmvpe", None), "model", None),
+                getattr(getattr(keep_rvc, "model_rmvpe", None), "mel_extractor", None),
+                getattr(keep_rvc, "model_fcpe", None),
+                getattr(getattr(keep_rvc, "model_fcpe", None), "infer_model", None),
+                getattr(getattr(getattr(keep_rvc, "model_fcpe", None), "infer_model", None), "model", None),
+            ):
+                if obj is not None:
+                    keep_ids.add(id(obj))
+        targets = (
+            getattr(rvc, "model", None),
+            getattr(rvc, "model_rmvpe", None),
+            getattr(getattr(rvc, "model_rmvpe", None), "model", None),
+            getattr(getattr(rvc, "model_rmvpe", None), "mel_extractor", None),
+            getattr(rvc, "model_fcpe", None),
+            getattr(getattr(rvc, "model_fcpe", None), "infer_model", None),
+            getattr(getattr(getattr(rvc, "model_fcpe", None), "infer_model", None), "model", None),
+        )
+        for obj in targets:
+            if obj is not None and id(obj) not in keep_ids:
+                clear_cuda_graph_cache(obj)
+
+    @staticmethod
     def _release_old_rvc(old_rvc, new_rvc=None):
         """清理旧 RVC 闭包与 net_g 热补丁自引用环，同步释放旧 CUDA Graph 私有显存池。"""
         if old_rvc is None or old_rvc is new_rvc:
             return
         getattr(old_rvc, "__dict__", {}).pop("get_f0", None)
+        VoiceEngine._clear_aux_cuda_graphs(old_rvc, keep_rvc=new_rvc)
         old_net_g = getattr(old_rvc, "net_g", None)
         new_net_g = getattr(new_rvc, "net_g", None) if new_rvc is not None else None
         if old_net_g is not None and old_net_g is not new_net_g:
@@ -1660,8 +1712,8 @@ class VoiceEngine:
                 else None
             )
             with self._cb_lock:
-                if not self._running:
-                    self._release_old_rvc(new_rvc)
+                if not self._running or self.rvc is not cur_rvc:
+                    self._release_old_rvc(new_rvc, self.rvc)
                     if new_resampler2 is not None:
                         clear_cuda_graph_cache(new_resampler2)
                     return False
@@ -1678,6 +1730,8 @@ class VoiceEngine:
                     self.sola_buffer.zero_()
                 self._sola_has_energy = False
                 self._agc_gain = 1.0
+                if getattr(self, "fx_rack", None) is not None:
+                    self.fx_rack.reset()
                 self._release_old_rvc(old_rvc, new_rvc)
                 if old_resampler2 is not None and old_resampler2 is not new_resampler2:
                     clear_cuda_graph_cache(old_resampler2)
@@ -1710,8 +1764,10 @@ class VoiceEngine:
             self._release_old_rvc(old_rvc)
             self.rvc = None
             old_rvc = None
-        elif old_rvc is not None and getattr(old_rvc, "net_g", None) is not None:
-            clear_cuda_graph_cache(old_rvc.net_g)
+        elif old_rvc is not None:
+            if getattr(old_rvc, "net_g", None) is not None:
+                clear_cuda_graph_cache(old_rvc.net_g)
+            self._clear_aux_cuda_graphs(old_rvc)
         try:
             from tools.cuda_graph import empty_cuda_cache_safely
 
@@ -1896,12 +1952,12 @@ class VoiceEngine:
         self.tg = TorchGate(
             sr=self.cfg.samplerate, n_fft=4 * self.zc, prop_decrease=0.9
         ).to(self.rvc_config.device)
+        if getattr(self, "fx_rack", None) is not None:
+            self.fx_rack.reset()
         if self.ai_denoiser is None:
             self.ai_denoiser = create_gtcrn_denoiser(threads=1)
         if self.ai_denoiser is not None:
             self.ai_denoiser.reset()
-        if getattr(self, "fx_rack", None) is not None:
-            self.fx_rack.reset()
             if self.cfg.I_noise_reduce:
                 self._log("输入降噪已启用 GTCRN 轻量 AI 降噪（16 kHz 因果流式）")
         elif self.cfg.I_noise_reduce:
@@ -2026,6 +2082,10 @@ class VoiceEngine:
             worker.join(timeout=2.0)
             self._worker_thread = None
             self.stream = None
+            try:
+                stream.close()
+            except Exception:
+                pass
             raise
         self.stat_running = True
         self.stat_sr = sr
@@ -2113,14 +2173,15 @@ class VoiceEngine:
             y_out = self._cb_out_buf
             got = self._out_ring.read_into(y_out)
             if got < frames:
-                # 输出暂时欠载：平滑 64 采样淡出至零，避免硬切断咔哒声（零分配原地写）
+                # 输出暂时欠载：从本次已读末采样（若 got>0）平滑 64 采样淡出至零，避免硬切断咔哒声
+                fade_start = float(y_out[got - 1]) if got > 0 else float(self._out_last_sample)
                 fade_n = min(64, frames - got)
-                if fade_n > 0 and abs(self._out_last_sample) > 1e-5:
+                if fade_n > 0 and abs(fade_start) > 1e-5:
                     if fade_n == 64:
-                        np.multiply(self._fade_out_64, self._out_last_sample, out=y_out[got : got + 64])
+                        np.multiply(self._fade_out_64, fade_start, out=y_out[got : got + 64])
                     else:
                         y_out[got : got + fade_n] = np.linspace(
-                            self._out_last_sample, 0.0, fade_n, dtype=np.float32
+                            fade_start, 0.0, fade_n, dtype=np.float32
                         )
                 if not self._underrun_active:
                     with self._lat_lock:
@@ -2260,9 +2321,11 @@ class VoiceEngine:
         self.input_wav_res[: -self.block_frame_16k] = self.input_wav_res[
             self.block_frame_16k :
         ].clone()
-        # 模式切换（原声 im -> 变声 vc）时重置降噪流状态，避免陈旧缓存造成杂音与断层
+        # 模式切换（原声 im <-> 变声 vc）时重置降噪流与效果机架缓冲，避免陈旧缓存造成杂音与尾音串扰
         cur_fn = self.function
         if cur_fn != getattr(self, "_last_fn", cur_fn):
+            if getattr(self, "fx_rack", None) is not None:
+                self.fx_rack.reset()
             if cur_fn == "vc":
                 if self.ai_denoiser is not None:
                     self.ai_denoiser.reset()
@@ -2329,18 +2392,23 @@ class VoiceEngine:
             and self._silent_samples >= self.input_wav.shape[0]
         )
         if silence_bypass and not getattr(self, "_sola_has_energy", True):
-            # 长静音且 SOLA 尾音缓冲已归零：零 GPU 分配、零 D2H 拷贝、跳过全部无意义后处理
+            # 长静音且 SOLA 尾音缓冲已归零：零 GPU 推理；若后级混响/回声仍有尾音则仅排空 CPU 后级效果链
             zb = getattr(self, "_zero_block", None)
             if zb is None or zb.shape[0] != self.block_frame:
                 zb = np.zeros(self.block_frame, dtype=np.float32)
                 self._zero_block = zb
+            out_y = zb
+            rack = getattr(self, "fx_rack", None)
+            if rack is not None and hasattr(rack, "has_active_post_tail") and rack.has_active_post_tail():
+                _sr_post = max(8000, int(getattr(self.cfg, "samplerate", 48000) or 48000))
+                out_y = np.clip(rack.process_post(zb, sr=_sr_post), -0.99, 0.99).astype(np.float32, copy=False)
             total_time = time.perf_counter() - start_time
             if self._running:
                 self.stat_infer = 0
                 with self._lat_lock:
                     self._lat_cb.append(total_time * 1000.0)
                     self._lat_infer.append(0.0)
-            return zb
+            return out_y
         if silence_bypass:
             infer_wav = torch.zeros(
                 self.block_frame + self.sola_buffer_frame + self.sola_search_frame,
@@ -2450,8 +2518,8 @@ class VoiceEngine:
                 + 1e-8
             )
             if sys.platform == "darwin":
-                _, sola_offset = torch.max(cor_nom[0, 0] / cor_den[0, 0])
-                sola_offset = sola_offset.item()
+                _, sola_offset = torch.max(cor_nom[0, 0] / cor_den[0, 0], dim=0)
+                sola_offset = int(sola_offset.item())
             else:
                 sola_offset = int(torch.argmax(cor_nom[0, 0] / cor_den[0, 0]).item())
         infer_wav = infer_wav[sola_offset:]
@@ -2516,6 +2584,7 @@ class VoiceEngine:
         """获取设备列表（按指定音频接口 Host API 刷新输入/输出设备映射）。"""
         if self.stream is not None:
             self.stop_stream()
+        self.stop_audition_playback()
         self._running = False
         if reinit:
             sd._terminate()

@@ -349,7 +349,7 @@ class _GateNode:
 
     def reset(self):
         self.env_zi = np.zeros(1, dtype=np.float64)
-        self.gain_zi = np.array([1.0], dtype=np.float64)
+        self._cur_gain = 1.0
         self._hold_rem = 0
         self._is_open = True
         self.last_gr_db = 0.0
@@ -362,6 +362,7 @@ class _GateNode:
         thr_db = float(params.get("threshold_db", -42.0))
         hold_n = max(1, int(round(float(params.get("hold_ms", 140.0)) * 0.001 * sr)))
         rel_s = max(0.015, float(params.get("release_ms", 90.0)) / 1000.0)
+        atk_s = 0.004
         floor_lin = 10.0 ** (float(params.get("floor_db", -36.0)) / 20.0)
 
         x64 = np.asarray(x, dtype=np.float64)
@@ -369,10 +370,13 @@ class _GateNode:
         env, self.env_zi = lfilter([a_env], [1.0, -(1.0 - a_env)], x64 * x64, zi=self.env_zi)
         env_db = 10.0 * np.log10(np.maximum(env, 1e-10))
 
-        # 滞回检测：开启阈值 thr_db，关闭阈值 thr_db - 4 dB（按 2 ms 微帧快速推进 Hold）
+        # 滞回检测 + 逐采样连续指数包络（快速 4ms 软开启 + 平滑释放，消除块边界增益跳变爆音）
         step = max(16, sr // 500)
         n = x64.shape[0]
-        target = np.empty(n, dtype=np.float64)
+        gain = np.empty(n, dtype=np.float64)
+        r_atk = math.exp(-1.0 / (atk_s * sr))
+        r_rel = math.exp(-1.0 / (rel_s * sr))
+        g_cur = float(self._cur_gain)
         for i in range(0, n, step):
             j = min(n, i + step)
             peak_db = float(np.max(env_db[i:j]))
@@ -387,11 +391,18 @@ class _GateNode:
                     if self._hold_rem <= 0:
                         self._is_open = False
                         self._hold_rem = 0
-            target[i:j] = 1.0 if self._is_open else floor_lin
-
-        a_sm = 1.0 - math.exp(-1.0 / (rel_s * sr))
-        gain, self.gain_zi = lfilter([a_sm], [1.0, -(1.0 - a_sm)], target, zi=self.gain_zi)
-        gain = np.maximum(gain, target) if self._is_open else gain
+            tgt = 1.0 if self._is_open else floor_lin
+            m = j - i
+            if abs(g_cur - tgt) < 1e-6:
+                gain[i:j] = tgt
+                g_cur = tgt
+            else:
+                r = r_atk if tgt > g_cur else r_rel
+                pows = np.power(r, np.arange(1, m + 1, dtype=np.float64))
+                seg = tgt + (g_cur - tgt) * pows
+                gain[i:j] = seg
+                g_cur = float(seg[-1])
+        self._cur_gain = g_cur
         min_g = max(1e-4, float(np.min(gain)))
         self.last_gr_db = 20.0 * math.log10(min_g)
         return (x64 * gain).astype(np.float32)
@@ -585,13 +596,19 @@ class _ExciterNode:
         sig = (int(sr), round(float(fc), 0))
         if sig == self._sig:
             return
+        sr_changed = (int(sr) != self.sr)
         self._sig = sig
         self.sr = int(sr)
         nyq = sr * 0.5
         f_hi = max(1200.0, min(float(fc), nyq * 0.85))
-        self._hp_sos = butter(2, f_hi, btype="highpass", fs=sr, output="sos")
-        self._post_sos = butter(2, [f_hi, min(14000.0, nyq * 0.92)], btype="bandpass", fs=sr, output="sos")
-        self.reset()
+        new_hp = butter(2, f_hi, btype="highpass", fs=sr, output="sos")
+        new_post = butter(2, [f_hi, min(14000.0, nyq * 0.92)], btype="bandpass", fs=sr, output="sos")
+        if sr_changed or self._hp_zi is None or self._hp_zi.shape[0] != new_hp.shape[0]:
+            self._hp_zi = np.zeros((new_hp.shape[0], 2), dtype=np.float64)
+        if sr_changed or self._post_zi is None or self._post_zi.shape[0] != new_post.shape[0]:
+            self._post_zi = np.zeros((new_post.shape[0], 2), dtype=np.float64)
+        self._hp_sos = new_hp
+        self._post_sos = new_post
 
     def process(self, x, params, sr):
         amt = float(params.get("amount", 0.0)) / 100.0
@@ -626,11 +643,14 @@ class _WarmthNode:
         sig = (int(sr), round(float(body_db), 2))
         if sig == self._sig:
             return
+        sr_changed = (int(sr) != self.sr)
         self._sig = sig
         self.sr = int(sr)
         if abs(body_db) >= 0.05:
-            self._body_sos = _biquad_peaking(220.0, body_db, 0.9, sr)
-            self._body_zi = np.zeros((self._body_sos.shape[0], 2), dtype=np.float64)
+            new_sos = _biquad_peaking(220.0, body_db, 0.9, sr)
+            if sr_changed or self._body_zi is None or self._body_zi.shape[0] != new_sos.shape[0]:
+                self._body_zi = np.zeros((new_sos.shape[0], 2), dtype=np.float64)
+            self._body_sos = new_sos
         else:
             self._body_sos = None
             self._body_zi = None
@@ -697,12 +717,30 @@ class _SchroederReverbNode:
             return
         self._hc_sig = sig
         fc = max(800.0, min(float(hc_hz), self.sr * 0.45))
-        self._lp_sos = butter(2, fc, btype="lowpass", fs=self.sr, output="sos")
-        self._lp_zi = np.zeros((self._lp_sos.shape[0], 2), dtype=np.float64)
+        new_lp = butter(2, fc, btype="lowpass", fs=self.sr, output="sos")
+        if self._lp_zi is None or self._lp_zi.shape[0] != new_lp.shape[0]:
+            self._lp_zi = np.zeros((new_lp.shape[0], 2), dtype=np.float64)
+        self._lp_sos = new_lp
+
+    def has_active_tail(self):
+        return not self._tail_quiet
+
+    def _buffers_quiet(self, thr=3e-5):
+        if float(np.max(np.abs(self.pre_buf))) >= thr:
+            return False
+        for b in self.comb_bufs:
+            if float(np.max(np.abs(b))) >= thr:
+                return False
+        for b in self.ap_bufs:
+            if float(np.max(np.abs(b))) >= thr:
+                return False
+        return True
 
     def process(self, x, params, sr):
         wet_pct = float(params.get("wet_pct", 0.0))
         if wet_pct <= 0.05 or x.size == 0:
+            if not self._tail_quiet:
+                self.reset()
             return x
         self._init_sr(sr)
         x64 = np.asarray(x, dtype=np.float64)
@@ -761,7 +799,10 @@ class _SchroederReverbNode:
             self.ap_pos[ai] = pos
             diff = out_ap
 
-        self._tail_quiet = (in_peak < 1e-6) and (float(np.max(np.abs(diff))) < 3e-5)
+        if in_peak < 1e-6 and float(np.max(np.abs(diff))) < 3e-5 and self._buffers_quiet(3e-5):
+            self.reset()
+        else:
+            self._tail_quiet = False
         return (x64 + (wet_pct / 100.0) * diff).astype(np.float32)
 
 
@@ -796,12 +837,19 @@ class _DelayNode:
             return
         self._lp_sig = sig
         f = max(800.0, min(float(fc), self.sr * 0.45))
-        self._lp_sos = butter(2, f, btype="lowpass", fs=self.sr, output="sos")
-        self._lp_zi = np.zeros((self._lp_sos.shape[0], 2), dtype=np.float64)
+        new_lp = butter(2, f, btype="lowpass", fs=self.sr, output="sos")
+        if self._lp_zi is None or self._lp_zi.shape[0] != new_lp.shape[0]:
+            self._lp_zi = np.zeros((new_lp.shape[0], 2), dtype=np.float64)
+        self._lp_sos = new_lp
+
+    def has_active_tail(self):
+        return not self._tail_quiet
 
     def process(self, x, params, sr):
         wet_pct = float(params.get("wet_pct", 0.0))
         if wet_pct <= 0.05 or x.size == 0:
+            if not self._tail_quiet:
+                self.reset()
             return x
         self._init_sr(sr)
         x64 = np.asarray(x, dtype=np.float64)
@@ -823,7 +871,10 @@ class _DelayNode:
             _ring_write(self.buf, self.pos, x64[i:i + step] + fb * flt)
             self.pos = (self.pos + step) % self.max_len
             i += step
-        self._tail_quiet = (in_peak < 1e-6) and (float(np.max(np.abs(wet))) < 3e-5)
+        if in_peak < 1e-6 and float(np.max(np.abs(wet))) < 3e-5 and float(np.max(np.abs(self.buf))) < 3e-5:
+            self.reset()
+        else:
+            self._tail_quiet = False
         return (x64 + (wet_pct / 100.0) * wet).astype(np.float32)
 
 
@@ -943,35 +994,54 @@ class FxRack:
         with self._lock:
             return copy.deepcopy(self._state)
 
-    def set_state(self, raw_state):
+    def _set_state_locked(self, raw_state):
         new_st = normalize_state(raw_state)
+        old_order = self._state["order"]
+        old_core = old_order.index(FX_CORE_ID)
+        new_core = new_st["order"].index(FX_CORE_ID)
+        old_pre = set(old_order[:old_core])
+        new_pre = set(new_st["order"][:new_core])
+        old_mounted = set(old_order)
+        new_mounted = set(new_st["order"])
+        for mid, node in self._nodes.items():
+            was_en = (mid in old_mounted) and bool(self._state["modules"][mid].get("enabled", False))
+            now_en = (mid in new_mounted) and bool(new_st["modules"][mid].get("enabled", False))
+            if (mid in old_pre) != (mid in new_pre) or (not was_en and now_en) or (was_en and not now_en):
+                node.reset()
+        self._state = new_st
+        return copy.deepcopy(self._state)
+
+    def set_state(self, raw_state):
         with self._lock:
-            old_order = self._state["order"]
-            old_core = old_order.index(FX_CORE_ID)
-            new_core = new_st["order"].index(FX_CORE_ID)
-            old_pre = set(old_order[:old_core])
-            new_pre = set(new_st["order"][:new_core])
-            old_mounted = set(old_order)
-            new_mounted = set(new_st["order"])
-            for mid, node in self._nodes.items():
-                was_en = (mid in old_mounted) and bool(self._state["modules"][mid].get("enabled", False))
-                now_en = (mid in new_mounted) and bool(new_st["modules"][mid].get("enabled", False))
-                if (mid in old_pre) != (mid in new_pre) or (not was_en and now_en):
-                    node.reset()
-            self._state = new_st
-            return copy.deepcopy(self._state)
+            return self._set_state_locked(raw_state)
 
     def update_module(self, mid, auto_mount=False, **kwargs):
         with self._lock:
             if mid not in self._state["modules"]:
-                return
+                return None
             st = copy.deepcopy(self._state)
             st["modules"][mid].update(kwargs)
             if auto_mount and mid not in st["order"]:
                 # 自动挂在 rvc_core 后方（限幅器前）
                 lim_i = st["order"].index("limiter") if "limiter" in st["order"] else len(st["order"])
                 st["order"].insert(lim_i, mid)
-        self.set_state(st)
+            return self._set_state_locked(st)
+
+    def has_active_post_tail(self):
+        """后级混响/回声是否仍有未衰减完的尾音，供引擎静音快通路决定是否继续排空后级。"""
+        with self._lock:
+            if not self._state["master_enabled"]:
+                return False
+            order = self._state["order"]
+            post_ids = order[order.index(FX_CORE_ID) + 1:]
+            mods = self._state["modules"]
+            for mid in post_ids:
+                if not mods.get(mid, {}).get("enabled", False):
+                    continue
+                node = self._nodes.get(mid)
+                if node is not None and hasattr(node, "has_active_tail") and node.has_active_tail():
+                    return True
+            return False
 
     def get_meters(self):
         with self._lock:
@@ -1001,6 +1071,7 @@ class FxRack:
     def process_pre(self, x, sr=None):
         if x is None or x.size == 0:
             return x
+        x1 = np.asarray(x, dtype=np.float32).reshape(-1)
         with self._lock:
             if not self._state["master_enabled"]:
                 return x
@@ -1008,11 +1079,12 @@ class FxRack:
             pre_ids = order[:order.index(FX_CORE_ID)]
             if not pre_ids:
                 return x
-            return self._run_chain(x, pre_ids, int(sr or self.sr))
+            return self._run_chain(x1, pre_ids, int(sr or self.sr))
 
     def process_post(self, x, sr=None):
         if x is None or x.size == 0:
             return x
+        x1 = np.asarray(x, dtype=np.float32).reshape(-1)
         with self._lock:
             if not self._state["master_enabled"]:
                 return x
@@ -1020,4 +1092,4 @@ class FxRack:
             post_ids = order[order.index(FX_CORE_ID) + 1:]
             if not post_ids:
                 return x
-            return self._run_chain(x, post_ids, int(sr or self.sr))
+            return self._run_chain(x1, post_ids, int(sr or self.sr))

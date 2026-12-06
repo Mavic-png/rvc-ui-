@@ -74,6 +74,9 @@ class _AudioDropFrame(QFrame):
         event.ignore()
 
 
+_ORPHAN_OFFLINE_WORKERS = []
+
+
 class OfflineConvertWorker(QThread):
     progress = Signal(int, str)
     file_done = Signal(int, str, object, object, int)  # idx, out_path, in_preview, out_preview, sr
@@ -109,6 +112,9 @@ class OfflineConvertWorker(QThread):
         pth_norm = os.path.normcase(os.path.abspath(self.pth_path))
         idx_norm = os.path.normcase(os.path.abspath(self.index_path)) if self.index_path else ""
         need_idx = bool(idx_norm and os.path.isfile(self.index_path) and float(self.params.get("index_rate", 0)) > 0)
+        if not need_idx:
+            # 显式禁用了索引时将有效 index_rate 归零，防止复用主引擎 cur_rvc 时悄悄套用残留的旧 FAISS 索引
+            self.params["index_rate"] = 0
         if cur_rvc is not None and getattr(cur_rvc, "pth_path", ""):
             same_dev = str(getattr(cur_rvc, "device", "")) == str(getattr(cfg, "device", ""))
             same_pth = os.path.normcase(os.path.abspath(cur_rvc.pth_path)) == pth_norm
@@ -130,6 +136,7 @@ class OfflineConvertWorker(QThread):
         try:
             rvc, loaded_new = self._ensure_rvc()
             outputs = []
+            used_out_paths = set()
             n_files = max(1, len(self.files))
             for i, src in enumerate(self.files):
                 if self._cancel_ev.is_set():
@@ -139,6 +146,8 @@ class OfflineConvertWorker(QThread):
                 prefix = ("[%d/%d] %s · " % (i + 1, n_files, base)) if n_files > 1 else ""
                 self.progress.emit(int(i * 100 / n_files), prefix + "解码音频中…")
                 in_wav, in_sr = cal.load_audio_mono(src, target_sr=48000, rvc_dir=self.rvc_dir)
+                if self._cancel_ev.is_set():
+                    raise RuntimeError("已取消转换")
 
                 def _cb(p, msg, fi=i, pre=prefix):
                     overall = int((fi * 100 + p) / n_files)
@@ -148,9 +157,23 @@ class OfflineConvertWorker(QThread):
                     rvc, in_wav, in_sr, self.params,
                     rvc_dir=self.rvc_dir, progress_cb=_cb, cancel_event=self._cancel_ev,
                 )
+                if self._cancel_ev.is_set():
+                    raise RuntimeError("已取消转换")
                 target_dir = self.out_dir if (self.out_dir and os.path.isdir(self.out_dir)) else os.path.dirname(src)
                 os.makedirs(target_dir, exist_ok=True)
                 out_path = os.path.join(target_dir, "%s_%s.wav" % (stem, self.model_tag))
+                out_key = os.path.normcase(os.path.abspath(out_path))
+                if out_key in used_out_paths:
+                    seq = 2
+                    while True:
+                        cand = os.path.join(target_dir, "%s_%s_%d.wav" % (stem, self.model_tag, seq))
+                        ckey = os.path.normcase(os.path.abspath(cand))
+                        if ckey not in used_out_paths:
+                            out_path = cand
+                            out_key = ckey
+                            break
+                        seq += 1
+                used_out_paths.add(out_key)
                 sf.write(out_path, out_wav, int(tgt_sr), subtype=self.subtype)
                 outputs.append(out_path)
                 # 保留最多 25 秒的轻量试听切片用于即时 AB 对比
@@ -158,6 +181,8 @@ class OfflineConvertWorker(QThread):
                 in_prev = cal._resample_np(in_wav, in_sr, tgt_sr)[:max_s]
                 out_prev = out_wav[:max_s]
                 self.file_done.emit(i, out_path, in_prev, out_prev, int(tgt_sr))
+            if self._cancel_ev.is_set():
+                raise RuntimeError("已取消转换")
             self.progress.emit(100, "全部转换完成（共 %d 个文件，耗时 %.1f 秒）" % (len(outputs), time.perf_counter() - t0))
             self.finished_all.emit(outputs, time.perf_counter() - t0)
         except Exception as exc:
@@ -263,6 +288,7 @@ class OfflineDialog(QDialog):
 
         # ---- 拖放文件区 ----
         drop = _AudioDropFrame(self)
+        self._drop_frame = drop
         drop.files_dropped.connect(self._add_files)
         dl = QVBoxLayout(drop)
         dl.setContentsMargins(13, 10, 13, 10)
@@ -272,18 +298,18 @@ class OfflineDialog(QDialog):
         dtop.setSpacing(7)
         lt = QLabel("待转换音频（支持拖入单文件或批量多个 WAV/MP3/FLAC/M4A/MP4）")
         lt.setStyleSheet("font-size: 12px; font-weight: 700;")
-        b_add = QPushButton("+ 添加音频")
-        b_add.setObjectName("ghost")
-        b_add.setStyleSheet("padding: 3px 10px; font-size: 11px;")
-        b_add.setCursor(Qt.PointingHandCursor)
-        b_add.clicked.connect(self._pick_files)
+        self.b_add = QPushButton("+ 添加音频")
+        self.b_add.setObjectName("ghost")
+        self.b_add.setStyleSheet("padding: 3px 10px; font-size: 11px;")
+        self.b_add.setCursor(Qt.PointingHandCursor)
+        self.b_add.clicked.connect(self._pick_files)
         self.b_clr = QPushButton("清空")
         self.b_clr.setObjectName("ghost")
         self.b_clr.setStyleSheet("padding: 3px 9px; font-size: 11px;")
         self.b_clr.setCursor(Qt.PointingHandCursor)
         self.b_clr.clicked.connect(self._clear_files)
         dtop.addWidget(lt, 1)
-        dtop.addWidget(b_add)
+        dtop.addWidget(self.b_add)
         dtop.addWidget(self.b_clr)
         dl.addLayout(dtop)
 
@@ -306,16 +332,16 @@ class OfflineDialog(QDialog):
         self.fmt_combo.addItem("WAV 32-bit 浮点（无损后期）", "FLOAT")
         self.lbl_out = QLabel("输出：原文件同目录")
         self.lbl_out.setObjectName("hint")
-        b_dir = QPushButton("输出目录")
-        b_dir.setObjectName("ghost")
-        b_dir.setStyleSheet("padding: 3px 9px; font-size: 11px;")
-        b_dir.setCursor(Qt.PointingHandCursor)
-        b_dir.clicked.connect(self._pick_out_dir)
+        self.b_dir = QPushButton("输出目录")
+        self.b_dir.setObjectName("ghost")
+        self.b_dir.setStyleSheet("padding: 3px 9px; font-size: 11px;")
+        self.b_dir.setCursor(Qt.PointingHandCursor)
+        self.b_dir.clicked.connect(self._pick_out_dir)
         opt.addWidget(self.chk_nr)
         opt.addWidget(self.fmt_combo)
         opt.addStretch(1)
         opt.addWidget(self.lbl_out)
-        opt.addWidget(b_dir)
+        opt.addWidget(self.b_dir)
         lay.addLayout(opt)
 
         # ---- 进度与操作 ----
@@ -382,6 +408,9 @@ class OfflineDialog(QDialog):
         row = self.list_w.currentRow()
         has_out = row in self._outputs and os.path.isfile(self._outputs[row])
         has_prev = row in self._previews
+        self.b_add.setEnabled(not busy)
+        self.b_dir.setEnabled(not busy)
+        self._drop_frame.setAcceptDrops(not busy)
         self.b_clr.setEnabled(has_files and (not busy))
         self.chk_nr.setEnabled(not busy)
         self.fmt_combo.setEnabled(not busy)
@@ -391,11 +420,15 @@ class OfflineDialog(QDialog):
         self.b_open.setEnabled(has_out)
 
     def _pick_files(self):
+        if self._busy:
+            return
         paths, _ = QFileDialog.getOpenFileNames(self, "选择待转换音频", "", AUDIO_FILTER)
         if paths:
             self._add_files(paths)
 
     def _add_files(self, paths):
+        if self._busy:
+            return
         seen = {os.path.normcase(os.path.abspath(p)) for p in self._files}
         added = 0
         for p in paths:
@@ -566,6 +599,9 @@ class OfflineDialog(QDialog):
             except OSError:
                 pass
 
+    def has_running_workers(self):
+        return any(w.isRunning() for w in list(_ORPHAN_OFFLINE_WORKERS) + list(self._live_workers))
+
     def _cleanup(self):
         self._stop_playback()
         for w in list(self._live_workers):
@@ -574,6 +610,15 @@ class OfflineDialog(QDialog):
                     w.request_cancel()
                 if w.isRunning():
                     w.wait(10000)
+                if w.isRunning():
+                    w.setParent(None)
+                    _ORPHAN_OFFLINE_WORKERS.append(w)
+                    w.finished.connect(
+                        lambda _w=w: (
+                            _ORPHAN_OFFLINE_WORKERS.remove(_w) if _w in _ORPHAN_OFFLINE_WORKERS else None,
+                            _w.deleteLater(),
+                        )
+                    )
             except Exception:
                 pass
         self._live_workers.clear()

@@ -190,10 +190,18 @@ def _tensor_signature(tensor):
     )
 
 
+class _DestroyedGraphError(RuntimeError):
+    """内部异常：CUDA Graph 在 replay 前已被并发淘汰或清理。"""
+
+
+_cache_attr_lock = threading.RLock()
+
+
 class _CapturedCall:
     def __init__(self, function, inputs, namespace=""):
         started = time.perf_counter()
         self.lock = threading.RLock()
+        self._destroyed = False
         self.namespace = namespace
         self.inputs = tuple(torch.empty_like(value) for value in inputs)
         for static, value in zip(self.inputs, inputs):
@@ -219,6 +227,8 @@ class _CapturedCall:
 
     def replay(self, inputs):
         with self.lock:
+            if self._destroyed or self.graph is None or not self.inputs:
+                raise _DestroyedGraphError("CUDA graph already destroyed")
             device = self.inputs[0].device
             with torch.cuda.device(device):
                 stream = torch.cuda.current_stream(device)
@@ -234,15 +244,19 @@ class _CapturedCall:
 
     def destroy(self):
         """销毁前先同步：图的私有显存池不能在有 kernel 还在跑时归还给分配器。"""
-        device = None
-        if self.inputs:
-            device = self.inputs[0].device
-        if device is not None:
-            _safe_synchronize(device)
-        self.done_event = None
-        self.output = None
-        self.inputs = ()
-        self.graph = None
+        with self.lock:
+            if self._destroyed:
+                return
+            self._destroyed = True
+            device = None
+            if self.inputs:
+                device = self.inputs[0].device
+            if device is not None:
+                _safe_synchronize(device)
+            self.done_event = None
+            self.output = None
+            self.inputs = ()
+            self.graph = None
 
 
 class _GraphCache:
@@ -308,13 +322,26 @@ class _GraphCache:
                 if _looks_like_cuda_error(exc):
                     disable_cuda_graphs("capture failed (%s)" % _error_text(exc))
                 return function(*inputs)
+            duplicate_entry = None
             with self.lock:
-                self._trim()
-                self.entries[signature] = entry
-                self.capture_count += 1
-                self.capture_ms += entry.capture_ms
+                existing = self.entries.get(signature)
+                if existing is not None:
+                    duplicate_entry = entry
+                    entry = existing
+                    self.entries.move_to_end(signature)
+                else:
+                    self._trim()
+                    self.entries[signature] = entry
+                    self.capture_count += 1
+                    self.capture_ms += entry.capture_ms
+            if duplicate_entry is not None:
+                duplicate_entry.destroy()
         try:
             output = entry.replay(inputs)
+        except _DestroyedGraphError:
+            with self.lock:
+                self.fallback_count += 1
+            return function(*inputs)
         except Exception as exc:
             with self.lock:
                 self.failures.add(signature)
@@ -335,25 +362,30 @@ def run_cuda_graph(owner, namespace, function, *inputs):
         or not cuda_graph_enabled(inputs[0].device)
     ):
         return function(*inputs)
-    cache = getattr(owner, "_rvc_cuda_graph_cache", None)
-    if cache is None:
-        cache = _GraphCache()
-        setattr(owner, "_rvc_cuda_graph_cache", cache)
+    with _cache_attr_lock:
+        cache = getattr(owner, "_rvc_cuda_graph_cache", None)
+        if cache is None:
+            cache = _GraphCache()
+            setattr(owner, "_rvc_cuda_graph_cache", cache)
     return cache.run((str(namespace),), function, tuple(inputs))
 
 
 def clear_cuda_graph_cache(owner):
-    cache = getattr(owner, "_rvc_cuda_graph_cache", None)
+    if owner is None:
+        return
+    with _cache_attr_lock:
+        cache = getattr(owner, "_rvc_cuda_graph_cache", None)
+        if cache is not None:
+            try:
+                delattr(owner, "_rvc_cuda_graph_cache")
+            except AttributeError:
+                pass
     if cache is not None:
-        cache.lock.acquire()
-        try:
+        with cache.lock:
             for entry in cache.entries.values():
                 entry.destroy()
             cache.entries.clear()
             cache.failures.clear()
-        finally:
-            cache.lock.release()
-        delattr(owner, "_rvc_cuda_graph_cache")
 
 
 def get_cuda_graph_stats(owner):

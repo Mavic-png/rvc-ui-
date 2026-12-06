@@ -298,7 +298,18 @@ class _PedalCard(QWidget):
         super().mousePressEvent(ev)
 
     def mouseMoveEvent(self, ev):
-        if self._is_core or self._press_pos is None or not (ev.buttons() & Qt.LeftButton):
+        if self._is_core or self._press_pos is None:
+            return super().mouseMoveEvent(ev)
+        if not (ev.buttons() & Qt.LeftButton):
+            if self._drag_started:
+                self._press_pos = None
+                self._drag_started = False
+                self.set_dragging(False)
+                board = self.parent()
+                if hasattr(board, "end_inline_drag"):
+                    board.end_inline_drag(self.mid)
+            else:
+                self._press_pos = None
             return super().mouseMoveEvent(ev)
         gpos = ev.globalPosition().toPoint()
         board = self.parent()
@@ -326,6 +337,16 @@ class _PedalCard(QWidget):
                 ev.accept()
                 return
         super().mouseReleaseEvent(ev)
+
+    def hideEvent(self, ev):
+        if self._drag_started:
+            self._press_pos = None
+            self._drag_started = False
+            self.set_dragging(False)
+            board = self.parent()
+            if hasattr(board, "cancel_inline_drag"):
+                board.cancel_inline_drag(self.mid)
+        super().hideEvent(ev)
 
 
 class _SignalRailBoard(QWidget):
@@ -504,6 +525,8 @@ class _SignalRailBoard(QWidget):
     def sync_order_and_cards(self, state, selected_id, meters=None):
         meters = meters or {}
         order = normalize_order(state.get("order"))
+        if self._drag_mid and self._drag_mid not in order:
+            self.cancel_inline_drag(self._drag_mid)
         if order != self._order:
             self._order = list(order)
             self._sync_widgets(animate=True)
@@ -609,6 +632,37 @@ class _SignalRailBoard(QWidget):
         if changed or hint:
             self.reordered.emit(new_order, hint, mid)
 
+    def cancel_inline_drag(self, mid=None, animate=True):
+        if self._drag_mid is None:
+            return
+        if mid is not None and self._drag_mid != mid:
+            return
+        cur = self._drag_mid
+        if cur in self._cards:
+            self._cards[cur].set_dragging(False)
+        self._drag_mid = None
+        self._drag_slot = None
+        self._drag_warn = False
+        self._recompute_targets(animate=animate)
+        if not animate:
+            self._anim_timer.stop()
+
+    def hideEvent(self, ev):
+        if self._drag_mid is not None:
+            self.cancel_inline_drag(animate=False)
+        if self._ext_mid is not None:
+            self._restore_ext_hidden_card()
+            self._ext_mid = None
+            self._ext_slot = None
+            self._ext_warn = False
+            self._recompute_targets(animate=False)
+        self._anim_timer.stop()
+        super().hideEvent(ev)
+
+    def _restore_ext_hidden_card(self):
+        if self._ext_mid and self._ext_mid in self._order and self._ext_mid in self._cards:
+            self._cards[self._ext_mid].show()
+
     def dragEnterEvent(self, ev):
         if ev.mimeData().hasFormat(_MIME_FX_ID):
             ev.acceptProposedAction()
@@ -625,6 +679,10 @@ class _SignalRailBoard(QWidget):
             return
         _, slot, warned = self._compute_drop_slot(mid, ev.position().x())
         if mid != self._ext_mid or slot != self._ext_slot or warned != self._ext_warn:
+            if mid != self._ext_mid:
+                self._restore_ext_hidden_card()
+                if mid in self._order and mid in self._cards:
+                    self._cards[mid].hide()
             self._ext_mid = mid
             self._ext_slot = slot
             self._ext_warn = warned
@@ -633,6 +691,7 @@ class _SignalRailBoard(QWidget):
 
     def dragLeaveEvent(self, _ev):
         if self._ext_mid is not None:
+            self._restore_ext_hidden_card()
             self._ext_mid = None
             self._ext_slot = None
             self._ext_warn = False
@@ -649,6 +708,7 @@ class _SignalRailBoard(QWidget):
         was_mounted = mid in self._order
         rest, slot, warned = self._compute_drop_slot(mid, ev.position().x())
         gap_rect = QRectF(self._gap_rect) if self._gap_rect is not None else None
+        self._restore_ext_hidden_card()
         self._ext_mid = None
         self._ext_slot = None
         self._ext_warn = False
@@ -656,8 +716,8 @@ class _SignalRailBoard(QWidget):
         new_order.insert(slot, mid)
         new_order = normalize_order(new_order)
         self._order = new_order
-        # 若新模块刚从库中拖入，直接从刚才裂开的空槽位置柔和落位
-        if not was_mounted and gap_rect is not None:
+        # 若新模块刚从库中拖入，或已挂载模块从库拖放重排，直接从刚才裂开的空槽位置柔和落位
+        if gap_rect is not None:
             c = self._get_or_make_card(mid)
             self._pos_x[c] = gap_rect.left()
             self._pos_y[c] = float(self._LIFT_Y)
@@ -688,7 +748,7 @@ class _SignalRailBoard(QWidget):
             # 沿实际可见位置排序并绘制方向箭头（拖动时实时重连）
             items = [self._lbl_in.geometry()]
             for m in self._order:
-                if m == self._drag_mid or m not in self._cards:
+                if m == self._drag_mid or m == self._ext_mid or m not in self._cards:
                     continue
                 items.append(self._cards[m].geometry())
             if self._gap_rect is not None:

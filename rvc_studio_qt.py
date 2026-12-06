@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 
@@ -44,7 +45,7 @@ def _show_fatal_dialog(title, message):
 try:
     import numpy as np
     from PySide6.QtCore import (
-        QAbstractNativeEventFilter, QEasingCurve, QPointF, QPropertyAnimation, QRectF, Qt,
+        QAbstractNativeEventFilter, QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRectF, Qt,
         QThread, QTimer, QUrl, QVariantAnimation, Signal,
     )
     from PySide6.QtGui import (
@@ -1558,12 +1559,14 @@ class MiniFloatingBar(QWidget):
         self.setWindowOpacity(val)
 
     def _snap_to_screen(self):
-        screen = self.screen() or QApplication.primaryScreen()
+        self.adjustSize()
+        x, y = self.x(), self.y()
+        w = max(self.width(), self.sizeHint().width())
+        h = self.height() if self.isVisible() else self.sizeHint().height()
+        screen = QApplication.screenAt(QPoint(x + w // 2, y + h // 2)) or self.screen() or QApplication.primaryScreen()
         if screen is None:
             return
         geo = screen.availableGeometry()
-        x, y = self.x(), self.y()
-        w, h = self.width(), self.height()
         margin, snap = 4, 18
         if abs(x - geo.left()) <= snap:
             x = geo.left() + margin
@@ -2244,8 +2247,10 @@ def _parse_win_hotkey(spec):
         if 1 <= fn <= 12:
             return mods, 0x70 + (fn - 1)
     special = {
-        "SPACE": 0x20, "TAB": 0x09, "INSERT": 0x2D, "DELETE": 0x2E,
-        "HOME": 0x24, "END": 0x23, "PGUP": 0x21, "PGDOWN": 0x22,
+        "SPACE": 0x20, "TAB": 0x09, "INSERT": 0x2D, "INS": 0x2D,
+        "DELETE": 0x2E, "DEL": 0x2E,
+        "HOME": 0x24, "END": 0x23,
+        "PGUP": 0x21, "PAGEUP": 0x21, "PGDOWN": 0x22, "PAGEDOWN": 0x22,
         "`": 0xC0, "-": 0xBD, "=": 0xBB, "[": 0xDB, "]": 0xDD,
     }
     if key_tok in special:
@@ -2414,10 +2419,13 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.1.3")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.1.4")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.1.3"
+    APP_VERSION = "v3.1.4"
+
+
+_ORPHAN_STUDIO_WORKERS = []
 
 
 class UpdateCheckWorker(QThread):
@@ -2427,15 +2435,21 @@ class UpdateCheckWorker(QThread):
     def __init__(self, mirror_prefix="", parent=None):
         super().__init__(parent)
         self.mirror_prefix = mirror_prefix
+        self._cancel_ev = threading.Event()
+
+    def request_cancel(self):
+        self._cancel_ev.set()
 
     def run(self):
         try:
             if _UPDATER_MOD is None:
                 raise RuntimeError("未找到 tools/updater.py 更新模块")
             items = _UPDATER_MOD.fetch_releases(mirror_prefix=self.mirror_prefix)
-            self.loaded.emit(items)
+            if not self._cancel_ev.is_set():
+                self.loaded.emit(items)
         except Exception as exc:  # noqa: BLE001
-            self.failed.emit(str(exc))
+            if not self._cancel_ev.is_set():
+                self.failed.emit(str(exc))
 
 
 class UpdateInstallWorker(QThread):
@@ -2451,22 +2465,34 @@ class UpdateInstallWorker(QThread):
         self.current_version = current_version
         self.mirror_prefix = mirror_prefix
         self.zip_url = zip_url
+        self._cancel_ev = threading.Event()
+
+    def request_cancel(self):
+        self._cancel_ev.set()
 
     def run(self):
         try:
             if _UPDATER_MOD is None:
                 raise RuntimeError("未找到 tools/updater.py 更新模块")
-            res = _UPDATER_MOD.install_release(
-                self.tag, self.install_dir,
+            kwargs = dict(
                 current_version=self.current_version,
                 mirror_prefix=self.mirror_prefix,
                 zip_url=self.zip_url,
-                on_progress=lambda d, t: self.progress.emit(int(d), int(t)),
-                on_stage=lambda s: self.stage.emit(str(s)),
+                on_progress=lambda d, t: (not self._cancel_ev.is_set()) and self.progress.emit(int(d), int(t)),
+                on_stage=lambda s: (not self._cancel_ev.is_set()) and self.stage.emit(str(s)),
             )
-            self.done.emit(res)
+            try:
+                import inspect
+                if "cancel_event" in inspect.signature(_UPDATER_MOD.install_release).parameters:
+                    kwargs["cancel_event"] = self._cancel_ev
+            except Exception:
+                pass
+            res = _UPDATER_MOD.install_release(self.tag, self.install_dir, **kwargs)
+            if not self._cancel_ev.is_set():
+                self.done.emit(res)
         except Exception as exc:  # noqa: BLE001
-            self.failed.emit(str(exc))
+            if not self._cancel_ev.is_set():
+                self.failed.emit(str(exc))
 
 
 class BackupRestoreWorker(QThread):
@@ -3068,7 +3094,7 @@ class Studio(QMainWindow):
 
     def _switch_page(self, index):
         self.pages.setCurrentIndex(index)
-        titles = ("主控台", "音频设备与路由", "性能与日志")
+        titles = ("主控台", "效果机架", "音频设备与路由", "性能与日志")
         if hasattr(self, "lbl_page_title") and 0 <= index < len(titles):
             self.lbl_page_title.setText(titles[index])
         for i, btn in enumerate(self.nav_buttons):
@@ -3647,6 +3673,11 @@ class Studio(QMainWindow):
         eq_hi = self.sliders["eq_high"].value()
         vsim = self.sliders["voice_sim"].value() / 100.0
         nat = self.sliders["naturalness"].value() / 100.0 if "naturalness" in self.sliders else 0.0
+        fx_state = (
+            self.fx_rack_page.get_state()
+            if hasattr(self, "fx_rack_page") and self.fx_rack_page is not None
+            else None
+        )
         eng = self.engine
 
         def _do_switch():
@@ -3654,9 +3685,12 @@ class Studio(QMainWindow):
             if ok:
                 eng._apply_slider("rms_mix_rate", rms)
                 eng._apply_slider("protect", prot)
-                eng._apply_slider("deess", deess)
-                eng.set_eq_high(eq_hi)
-                eng.set_voice_sim(vsim)
+                if fx_state is not None and hasattr(eng, "set_fx_rack_state"):
+                    eng.set_fx_rack_state(fx_state)
+                else:
+                    eng._apply_slider("deess", deess)
+                    eng.set_eq_high(eq_hi)
+                    eng.set_voice_sim(vsim)
                 if hasattr(eng, "set_naturalness"):
                     eng.set_naturalness(nat)
             return ok
@@ -3795,7 +3829,7 @@ class Studio(QMainWindow):
         row.setSpacing(14)
         b = QPushButton("重载设备列表")
         b.setObjectName("ghost")
-        b.clicked.connect(self.refresh_devices)
+        b.clicked.connect(lambda _checked=False: self.refresh_devices(scan_models=True))
         row.addWidget(b)
         self.rb_sr_model = QRadioButton("使用模型采样率")
         self.rb_sr_dev = QRadioButton("使用设备采样率")
@@ -4001,20 +4035,28 @@ class Studio(QMainWindow):
             if d["max_output_channels"] > 0:
                 outs.append(d["name"])
 
-        def pick(combo, items, prefer):
+        def pick(combo, items, prefers):
+            if isinstance(prefers, str):
+                prefers = (prefers,)
             cur = combo.currentText()
-            combo.clear()
-            combo.addItems(items)
-            if cur in items:
-                combo.setCurrentText(cur)
-            else:
-                hit = next((n for n in items if prefer in n), None)
-                combo.setCurrentText(hit or (items[0] if items else ""))
+            combo.blockSignals(True)
+            try:
+                combo.clear()
+                combo.addItems(items)
+                if cur in items:
+                    combo.setCurrentText(cur)
+                else:
+                    hit = None
+                    for pref in prefers:
+                        hit = next((n for n in items if pref in n), None)
+                        if hit is not None:
+                            break
+                    combo.setCurrentText(hit or (items[0] if items else ""))
+            finally:
+                combo.blockSignals(False)
 
-        pick(self.in_combo, ins, "麦克风")
-        if self.in_combo.currentText() not in ins:
-            pick(self.in_combo, ins, "Microphone")
-        pick(self.out_combo, outs, "Voicemeeter Input")
+        pick(self.in_combo, ins, ("麦克风", "Microphone"))
+        pick(self.out_combo, outs, ("Voicemeeter Input",))
         if hasattr(self, "monitor_combo"):
             cur_mon = self._get_monitor_device()
             cur_out = self.out_combo.currentText()
@@ -4505,8 +4547,12 @@ class Studio(QMainWindow):
             btn_fix.setObjectName("primary")
             btn_fix.setCursor(Qt.PointingHandCursor)
             btn_fix.clicked.connect(self._repair_current_release)
+            self._btn_fx_fix = btn_fix
+            self._lbl_fx_fix_status = QLabel("")
+            self._lbl_fx_fix_status.setObjectName("sectionHint")
+            self._lbl_fx_fix_status.setWordWrap(True)
             row.addWidget(btn_fix)
-            row.addStretch(1)
+            row.addWidget(self._lbl_fx_fix_status, 1)
             cl.addLayout(row)
             lay.addWidget(c)
             lay.addStretch(1)
@@ -4514,16 +4560,28 @@ class Studio(QMainWindow):
             return scroll
 
     def _repair_current_release(self):
-        if _UPDATER_MOD is None or self._upd_busy:
+        if _UPDATER_MOD is None or self._upd_busy or self._starting:
+            if self._upd_busy and hasattr(self, "_lbl_fx_fix_status"):
+                self._lbl_fx_fix_status.setText("正在检查更新，请稍候片刻后再点补全…")
             return
+        if self.running:
+            self.stop_engine()
+        self._save_settings()
         self._set_upd_busy(True)
         self.append_log("正在用新版更新器补全 %s 缺失模块…" % APP_VERSION)
+        if hasattr(self, "_lbl_fx_fix_status"):
+            self._lbl_fx_fix_status.setText("正在下载并补全 %s 缺失模块…" % APP_VERSION)
         mirror = self.edit_mirror.text().strip() if hasattr(self, "edit_mirror") else self._update_mirror
         w = UpdateInstallWorker(
             APP_VERSION, self._app_install_dir(), APP_VERSION,
             mirror_prefix=mirror, parent=self,
         )
-        w.stage.connect(lambda s: hasattr(self, "lbl_upd_status") and self.lbl_upd_status.setText(s))
+        def _on_stage(s):
+            if hasattr(self, "lbl_upd_status"):
+                self.lbl_upd_status.setText(s)
+            if hasattr(self, "_lbl_fx_fix_status"):
+                self._lbl_fx_fix_status.setText(s)
+        w.stage.connect(_on_stage)
         w.progress.connect(self._on_update_progress)
         w.done.connect(self._on_update_installed)
         w.failed.connect(self._on_update_install_failed)
@@ -4559,7 +4617,7 @@ class Studio(QMainWindow):
             self._preset_guard = False
         self._save_settings()
 
-    def _sync_slider_to_fx_rack(self, key, raw):
+    def _sync_slider_to_fx_rack(self, key, raw, push_engine=True):
         if getattr(self, "_fx_syncing", False):
             return
         if not hasattr(self, "fx_rack_page") or self.fx_rack_page is None:
@@ -4579,10 +4637,12 @@ class Studio(QMainWindow):
             if float(raw) > 0.5:
                 _ensure_mounted("deesser")
         elif key == "eq_high":
-            mods["eq"]["high_shelf_db"] = -float(raw)
             if float(raw) > 0.05:
+                mods["eq"]["high_shelf_db"] = -float(raw)
                 mods["eq"]["enabled"] = True
                 _ensure_mounted("eq")
+            elif float(mods["eq"].get("high_shelf_db", 0.0)) < 0.0:
+                mods["eq"]["high_shelf_db"] = 0.0
         elif key == "voice_sim":
             mods["voice_sim"]["amount"] = float(raw)
             mods["voice_sim"]["enabled"] = float(raw) > 0.5
@@ -4592,7 +4652,7 @@ class Studio(QMainWindow):
             return
         st["order"] = order
         self.fx_rack_page.set_state(st, silent=True)
-        if self.engine is not None and hasattr(self.engine, "set_fx_rack_state"):
+        if push_engine and self.engine is not None and hasattr(self.engine, "set_fx_rack_state"):
             self.engine.set_fx_rack_state(st)
 
     def _capture_preset(self, name):
@@ -4707,6 +4767,8 @@ class Studio(QMainWindow):
         if key == "pitch":
             self._sync_mini_meta()
         if getattr(self, "_switching_model_ui", False) and key in VOICE_PRESET_KEYS:
+            if key in ("deess", "eq_high", "voice_sim"):
+                self._sync_slider_to_fx_rack(key, raw, push_engine=False)
             return
         if key == "voice_sim":
             if self.engine is not None:
@@ -4742,19 +4804,26 @@ class Studio(QMainWindow):
             self._pending_formant = raw / 100.0
             self._formant_timer.start(150)
             return
-        if key == "index_rate" and raw > 0 and self.engine is not None:
-            rvc_obj = getattr(self.engine, "rvc", None)
-            if rvc_obj is not None and getattr(rvc_obj, "_index_bundle", None) is None:
-                idx_path = self._abs_index()
-                if idx_path and os.path.isfile(idx_path):
-                    eng = self.engine
-                    rate_val = raw / 100.0
-                    self._enqueue_hot_task(
-                        lambda p=idx_path, r=rate_val: eng.hot_switch_index(p, r),
-                        "加载索引",
-                        "● 加载索引中…",
-                    )
-                    return
+        if key == "index_rate":
+            self._index_rate_seq = getattr(self, "_index_rate_seq", 0) + 1
+            if raw > 0 and self.engine is not None:
+                rvc_obj = getattr(self.engine, "rvc", None)
+                if rvc_obj is not None and getattr(rvc_obj, "_index_bundle", None) is None:
+                    idx_path = self._abs_index()
+                    if idx_path and os.path.isfile(idx_path):
+                        eng = self.engine
+                        my_seq = self._index_rate_seq
+                        def _load_idx(p=idx_path, s=my_seq):
+                            cur_rate = self.sliders["index_rate"].value() / 100.0 if "index_rate" in self.sliders else 0.0
+                            if getattr(self, "_index_rate_seq", 0) != s and cur_rate <= 0.0:
+                                return False
+                            return eng.hot_switch_index(p, cur_rate)
+                        self._enqueue_hot_task(
+                            _load_idx,
+                            "加载索引",
+                            "● 加载索引中…",
+                        )
+                        return
         scale = {"formant": 100.0, "index_rate": 100.0, "rms_mix_rate": 100.0,
                  "protect": 100.0, "deess": 100.0}.get(key)
         if scale:
@@ -4986,7 +5055,7 @@ class Studio(QMainWindow):
                 audio, sr, preferred_name=mon, preferred_hostapi=host, exclude_name=excl,
                 on_done=lambda err="": self.audition_finished.emit(err or ""),
             )
-            if not ok:
+            if not ok and self._audition_state != "idle":
                 self._reset_audition_ui()
             return
         if not self.running:
@@ -5000,6 +5069,9 @@ class Studio(QMainWindow):
         self.append_log("开始试听采样（说几秒后再点按钮即可通过监听设备回放，静音态也可悄声自检）")
 
     def _open_calibration(self):
+        if self._starting:
+            self.append_log("引擎正在启动中，请稍候启动完成后再打开声线校准")
+            return
         pth = self._abs_pth()
         if not pth or not os.path.isfile(pth):
             self.append_log("请先在左侧选择一个有效的 .pth 模型后再进行校准")
@@ -5020,39 +5092,51 @@ class Studio(QMainWindow):
             self, pth, self._abs_index(), disp, category=cat,
             dark=(self.theme == "dark"), cached_user=self._calib_cached_audio,
         )
-        accepted = dlg.exec() == QDialog.Accepted
-        cache_out = dlg.user_audio_cache()
-        if cache_out is not None:
-            self._calib_cached_audio = cache_out
-        if accepted:
-            pr, apply_mic = dlg.chosen_preset()
-            if pr is not None:
-                prm = pr["params"]
-                keys = ("pitch", "formant", "naturalness", "index_rate", "rms_mix_rate", "protect", "deess", "eq_high")
-                if apply_mic:
-                    keys = keys + ("threhold", "input_gain")
-                self._preset_guard = True
-                try:
-                    for k in keys:
-                        if k in prm and k in self.sliders:
-                            self.sliders[k].setValue(int(prm[k]))
-                finally:
-                    self._preset_guard = False
-                self._remember_preset()
-                self._save_settings()
-                self._sync_mini_meta()
-                self.append_log(
-                    "已应用声线校准【%s】：音调 %+d st · 粗细 %+.2f · 索引 %d%% · 齿音 %d%% · EQ %d dB%s"
-                    % (
-                        pr["title"], prm["pitch"], prm["formant"] / 100.0,
-                        prm["index_rate"], prm["deess"], prm["eq_high"],
-                        (" · 门限 %d dB · 增益 %d%%" % (prm["threhold"], prm["input_gain"])) if apply_mic else "",
+        dlg.setAttribute(Qt.WA_DeleteOnClose, False)
+        still_busy = False
+        try:
+            accepted = dlg.exec() == QDialog.Accepted
+            still_busy = bool(getattr(dlg, "has_running_workers", lambda: False)())
+            cache_out = dlg.user_audio_cache()
+            if cache_out is not None:
+                self._calib_cached_audio = cache_out
+            if accepted:
+                pr, apply_mic = dlg.chosen_preset()
+                if pr is not None:
+                    prm = pr["params"]
+                    keys = ("pitch", "formant", "naturalness", "index_rate", "rms_mix_rate", "protect", "deess", "eq_high")
+                    if apply_mic:
+                        keys = keys + ("threhold", "input_gain")
+                    self._preset_guard = True
+                    try:
+                        for k in keys:
+                            if k in prm and k in self.sliders:
+                                self.sliders[k].setValue(int(prm[k]))
+                    finally:
+                        self._preset_guard = False
+                    self._remember_preset()
+                    self._save_settings()
+                    self._sync_mini_meta()
+                    self.append_log(
+                        "已应用声线校准【%s】：音调 %+d st · 粗细 %+.2f · 索引 %d%% · 齿音 %d%% · EQ %d dB%s"
+                        % (
+                            pr["title"], prm["pitch"], prm["formant"] / 100.0,
+                            prm["index_rate"], prm["deess"], prm["eq_high"],
+                            (" · 门限 %d dB · 增益 %d%%" % (prm["threhold"], prm["input_gain"])) if apply_mic else "",
+                        )
                     )
-                )
+        finally:
+            dlg.deleteLater()
         if was_running:
-            self.start_engine()
+            if still_busy:
+                self.append_log("校准后台任务尚未完全退出，为防止显存冲突请稍后手动点击「开始变声」")
+            else:
+                self.start_engine()
 
     def _open_offline_convert(self):
+        if self._starting:
+            self.append_log("引擎正在启动中，请稍候启动完成后再打开离线变声")
+            return
         pth = self._abs_pth()
         if not pth or not os.path.isfile(pth):
             self.append_log("请先在左侧选择一个有效的 .pth 模型后再进行离线变声")
@@ -5070,12 +5154,23 @@ class Studio(QMainWindow):
         disp = self._model_display_name(cur_name)
         params = {k: s.value() for k, s in self.sliders.items()}
         params["input_nr"] = self.chk_in_nr.isChecked() if hasattr(self, "chk_in_nr") else False
+        if hasattr(self, "fx_rack_page") and self.fx_rack_page is not None:
+            params["fx_rack"] = self.fx_rack_page.get_state()
         dlg = OfflineDialog(
             self, pth, self._abs_index(), disp, params, dark=(self.theme == "dark"),
         )
-        dlg.exec()
+        dlg.setAttribute(Qt.WA_DeleteOnClose, False)
+        still_busy = False
+        try:
+            dlg.exec()
+            still_busy = bool(getattr(dlg, "has_running_workers", lambda: False)())
+        finally:
+            dlg.deleteLater()
         if was_running:
-            self.start_engine()
+            if still_busy:
+                self.append_log("离线转换后台任务尚未完全退出，为防止显存冲突请稍后手动点击「开始变声」")
+            else:
+                self.start_engine()
 
     def _toggle_running(self):
         if self.running:
@@ -5102,11 +5197,14 @@ class Studio(QMainWindow):
         if self.engine is not None:
             self.engine.set_scope(True)
         self.mini_bar.set_bar_opacity(self._mini_opacity)
+        self.mini_bar.adjustSize()
+        self.hide()
         if self._mini_pos and len(self._mini_pos) == 2:
             self.mini_bar.move(int(self._mini_pos[0]), int(self._mini_pos[1]))
+            self.mini_bar.show()
             self.mini_bar._snap_to_screen()
-        self.hide()
-        self.mini_bar.show()
+        else:
+            self.mini_bar.show()
         self.mini_bar.raise_()
         if not self.running:
             self.mini_bar.update_audio(0.0, 0.0, False, muted=self.muted)
@@ -5236,13 +5334,17 @@ class Studio(QMainWindow):
         else:
             self.chip_status.setText(status_text or "● 待机")
             set_widget_prop(self.chip_status, "state", "standby")
-            self.lbl_hero_ptt.setText("○ 待机")
-            set_widget_prop(self.lbl_hero_ptt, "state", "standby")
+            if self.muted:
+                self.lbl_hero_ptt.setText("⊘ 已静音")
+                set_widget_prop(self.lbl_hero_ptt, "state", "muted")
+            else:
+                self.lbl_hero_ptt.setText("○ 待机")
+                set_widget_prop(self.lbl_hero_ptt, "state", "standby")
             self.hero_wave_pill.clear()
             self.bar_in.clear()
             self.bar_out.clear()
             if hasattr(self, "mini_bar"):
-                self.mini_bar.update_audio(0.0, 0.0, False)
+                self.mini_bar.update_audio(0.0, 0.0, False, muted=self.muted)
         self._sync_mini_meta()
 
     # ---------- engine ----------
@@ -5383,12 +5485,21 @@ class Studio(QMainWindow):
             self._mini_opacity = 0.96
         self._infer_device_pref = str(data.get("infer_device") or "auto").strip() or "auto"
         self._fill_infer_devices()
-        for key, value in (data.get("sliders") or {}).items():
-            if key in self.sliders:
-                try:
-                    self.sliders[key].setValue(int(value))
-                except Exception:
-                    pass
+        self._raw_fx_rack_backup = data.get("fx_rack") if isinstance(data.get("fx_rack"), dict) else None
+        self._preset_guard = True
+        try:
+            for key, value in (data.get("sliders") or {}).items():
+                if key in self.sliders:
+                    try:
+                        self.sliders[key].setValue(int(value))
+                    except Exception:
+                        pass
+        finally:
+            self._preset_guard = False
+        if self._current_model:
+            self._update_preset_label(
+                self._current_model in self.model_presets, model_name=self._current_model
+            )
         if hasattr(self, "fx_rack_page") and self.fx_rack_page is not None:
             if isinstance(data.get("fx_rack"), dict):
                 self.fx_rack_page.set_state(data["fx_rack"], silent=True)
@@ -5427,7 +5538,11 @@ class Studio(QMainWindow):
             "pinned_models": self.pinned_models,
             "model_aliases": self.model_aliases,
             "extra_model_dirs": list(self.extra_model_dirs),
-            "fx_rack": self.fx_rack_page.get_state() if hasattr(self, "fx_rack_page") and self.fx_rack_page is not None else None,
+            "fx_rack": (
+                self.fx_rack_page.get_state()
+                if hasattr(self, "fx_rack_page") and self.fx_rack_page is not None
+                else getattr(self, "_raw_fx_rack_backup", None)
+            ),
             "theme": self.theme,
         }
         tmp = SETTINGS_PATH + ".tmp"
@@ -5687,7 +5802,7 @@ class Studio(QMainWindow):
     # ---------- 自动更新、历史版本切换与本地备份回滚 ----------
     @staticmethod
     def _app_install_dir():
-        return os.path.dirname(os.path.abspath(__file__))
+        return APP_DIR
 
     def _on_mirror_edited(self):
         self._update_mirror = self.edit_mirror.text().strip() if hasattr(self, "edit_mirror") else ""
@@ -5723,7 +5838,7 @@ class Studio(QMainWindow):
 
     def _set_upd_busy(self, busy):
         self._upd_busy = bool(busy)
-        for attr in ("btn_check_upd", "ver_combo", "backup_combo"):
+        for attr in ("btn_check_upd", "ver_combo", "backup_combo", "_btn_fx_fix"):
             w = getattr(self, attr, None)
             if w is not None:
                 w.setEnabled(not busy)
@@ -5763,8 +5878,9 @@ class Studio(QMainWindow):
             if not silent and hasattr(self, "lbl_upd_status"):
                 self.lbl_upd_status.setText("未获取到已发布版本，请稍后再试或检查网络")
             return
-        latest = self._releases[0]["tag"]
-        has_new = _UPDATER_MOD is not None and _UPDATER_MOD.is_newer(latest, APP_VERSION)
+        stable_rel = next((r for r in self._releases if not r.get("prerelease")), self._releases[0])
+        latest = stable_rel["tag"]
+        has_new = _UPDATER_MOD is not None and (not stable_rel.get("prerelease")) and _UPDATER_MOD.is_newer(latest, APP_VERSION)
         if hasattr(self, "btn_upd_badge"):
             self.btn_upd_badge.setText("↑ %s" % latest)
             self.btn_upd_badge.setVisible(bool(has_new))
@@ -5823,7 +5939,7 @@ class Studio(QMainWindow):
                 self.btn_apply_upd.setText("切换至此版本")
 
     def _apply_selected_version(self):
-        if _UPDATER_MOD is None or self._upd_busy:
+        if _UPDATER_MOD is None or self._upd_busy or self._starting:
             return
         tag = str(self.ver_combo.currentData() or "")
         if not tag or tag == APP_VERSION:
@@ -5866,13 +5982,15 @@ class Studio(QMainWindow):
         w.start()
 
     def _on_update_progress(self, done, total):
-        if not hasattr(self, "lbl_upd_status"):
-            return
         if total > 0:
             pct = min(100, int(done * 100 / total))
-            self.lbl_upd_status.setText("正在下载更新包… %d%%（%.1f / %.1f KB）" % (pct, done / 1024.0, total / 1024.0))
+            txt = "正在下载更新包… %d%%（%.1f / %.1f KB）" % (pct, done / 1024.0, total / 1024.0)
         else:
-            self.lbl_upd_status.setText("正在下载更新包… %.1f KB" % (done / 1024.0))
+            txt = "正在下载更新包… %.1f KB" % (done / 1024.0)
+        if hasattr(self, "lbl_upd_status"):
+            self.lbl_upd_status.setText(txt)
+        if hasattr(self, "_lbl_fx_fix_status"):
+            self._lbl_fx_fix_status.setText(txt)
 
     def _on_update_installed(self, res):
         self._set_upd_busy(False)
@@ -5892,12 +6010,15 @@ class Studio(QMainWindow):
 
     def _on_update_install_failed(self, err):
         self._set_upd_busy(False)
-        self.lbl_upd_status.setText("版本切换失败：%s" % err)
+        if hasattr(self, "lbl_upd_status"):
+            self.lbl_upd_status.setText("版本切换失败：%s" % err)
+        if hasattr(self, "_lbl_fx_fix_status"):
+            self._lbl_fx_fix_status.setText("补全失败：%s" % err)
         self.append_log("版本切换失败：%s" % err)
-        QMessageBox.warning(self, "版本切换失败", "%s\n\n原版本未受影响。" % err)
+        QMessageBox.warning(self, "版本切换失败", "%s" % err)
 
     def _restore_selected_backup(self):
-        if _UPDATER_MOD is None or self._upd_busy or not hasattr(self, "backup_combo"):
+        if _UPDATER_MOD is None or self._upd_busy or self._starting or not hasattr(self, "backup_combo"):
             return
         bname = str(self.backup_combo.currentData() or "")
         if not bname:
@@ -5937,10 +6058,35 @@ class Studio(QMainWindow):
         if ret == QMessageBox.Yes:
             self._restart_self()
 
+    def _drain_live_workers(self, timeout_ms=10000):
+        """请求取消并等待后台线程退出；超时仍未退出的线程脱离父对象托管，彻底杜绝 0xC0000409 析构崩溃。"""
+        for w in list(getattr(self, "_live_workers", ())):
+            if w is None:
+                continue
+            try:
+                if hasattr(w, "request_cancel"):
+                    w.request_cancel()
+                elif hasattr(w, "request_stop"):
+                    w.request_stop()
+                if w.isRunning():
+                    w.wait(timeout_ms)
+                if w.isRunning():
+                    w.setParent(None)
+                    _ORPHAN_STUDIO_WORKERS.append(w)
+                    w.finished.connect(
+                        lambda _w=w: (
+                            _ORPHAN_STUDIO_WORKERS.remove(_w) if _w in _ORPHAN_STUDIO_WORKERS else None,
+                            _w.deleteLater(),
+                        )
+                    )
+            except Exception:
+                pass
+        if hasattr(self, "_live_workers"):
+            self._live_workers.clear()
+
     def _restart_self(self):
-        """安全释放单实例锁与音频流后原地拉起新版进程并退出当前实例。"""
-        self._unregister_hotkeys()
-        self._save_settings()
+        """先停引擎与后台线程并单次落盘配置，再释放单实例锁原地拉起新版进程并退出。"""
+        self._drain_live_workers(timeout_ms=5000)
         if self.running:
             self.stop_engine()
         elif self.engine is not None:
@@ -5948,23 +6094,42 @@ class Studio(QMainWindow):
                 self.engine.stop_stream()
             except Exception:
                 pass
+        self._save_settings()
+        self._unregister_hotkeys()
         global _INSTANCE_LOCK
-        if _INSTANCE_LOCK is not None:
+        old_lock = _INSTANCE_LOCK
+        if old_lock is not None:
             try:
-                _INSTANCE_LOCK.unlock()
+                old_lock.unlock()
             except Exception:
                 pass
             _INSTANCE_LOCK = None
         try:
-            script = os.path.abspath(__file__)
-            subprocess.Popen(
-                [sys.executable, "-X", "utf8", script],
-                cwd=os.path.dirname(script),
-                close_fds=True,
-            )
+            script = os.path.join(APP_DIR, "rvc_studio_qt.py")
+            if not os.path.isfile(script):
+                script = os.path.abspath(__file__)
+            popen_kw = {"cwd": os.path.dirname(script), "close_fds": True}
+            if sys.platform == "win32":
+                popen_kw["creationflags"] = (
+                    getattr(subprocess, "DETACHED_PROCESS", 0)
+                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                )
+            subprocess.Popen([sys.executable, "-X", "utf8", script], **popen_kw)
         except Exception as exc:  # noqa: BLE001
+            # 拉起失败时恢复单实例锁与热键，避免旧实例裸奔
+            if old_lock is not None:
+                try:
+                    if old_lock.tryLock(50):
+                        _INSTANCE_LOCK = old_lock
+                except Exception:
+                    pass
+            try:
+                self._register_hotkeys()
+            except Exception:
+                pass
             QMessageBox.warning(self, "重启失败", "自动拉起新进程失败：%s\n请手动重新打开客户端。" % exc)
             return
+        self._skip_close_save = True
         self._force_quit = True
         self.close()
 
@@ -6018,7 +6183,8 @@ class Studio(QMainWindow):
                 event.ignore()
                 return
         self._unregister_hotkeys()
-        self._save_settings()
+        if not getattr(self, "_skip_close_save", False):
+            self._save_settings()
         if getattr(self, "_tray_popover", None) is not None:
             try:
                 self._tray_popover.close()
@@ -6034,13 +6200,8 @@ class Studio(QMainWindow):
                 self.mini_bar.close()
             except Exception:
                 pass
-        # 先等待全部后台线程（含引擎预加载、启动、热切与更新检查）退出，再无条件停流，杜绝析构闪退与流泄漏
-        for w in list(getattr(self, "_live_workers", ())):
-            try:
-                if w is not None and w.isRunning():
-                    w.wait(10000)
-            except Exception:
-                pass
+        # 先取消并等待全部后台线程退出（超时脱离父对象托管），再无条件停流，杜绝析构闪退与流泄漏
+        self._drain_live_workers(timeout_ms=10000)
         if self.running:
             self.stop_engine()
         elif self.engine is not None:

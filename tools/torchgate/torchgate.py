@@ -1,8 +1,18 @@
 import torch
-from infer.rmvpe import STFT
 from torch.nn.functional import conv1d, conv2d
 from typing import Union, Optional
 from .utils import linspace, temperature_sigmoid, amp_to_db
+
+STFT = None
+try:
+    from infer.rmvpe import STFT as _RMVPE_STFT
+    STFT = _RMVPE_STFT
+except Exception:
+    try:
+        from infer.lib.rmvpe import STFT as _RMVPE_STFT
+        STFT = _RMVPE_STFT
+    except Exception:
+        STFT = None
 
 
 class TorchGate(torch.nn.Module):
@@ -97,7 +107,7 @@ class TorchGate(torch.nn.Module):
         )
         if n_grad_freq < 1:
             raise ValueError(
-                f"freq_mask_smooth_hz needs to be at least {int((self.sr / (self._n_fft / 2)))} Hz"
+                f"freq_mask_smooth_hz needs to be at least {int((self.sr / (self.n_fft / 2)))} Hz"
             )
 
         n_grad_time = (
@@ -230,6 +240,10 @@ class TorchGate(torch.nn.Module):
         # Compute short-time Fourier transform (STFT)
         if "privateuseone" in str(x.device):
             if not hasattr(self, "stft"):
+                if STFT is None:
+                    raise ImportError(
+                        "DirectML TorchGate requires STFT from infer.rmvpe or infer.lib.rmvpe"
+                    )
                 self.stft = STFT(
                     filter_length=self.n_fft,
                     hop_length=self.hop_length,

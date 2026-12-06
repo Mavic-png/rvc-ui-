@@ -61,6 +61,9 @@ class CalibRecordWorker(QThread):
             self.failed.emit(str(exc))
 
 
+_ORPHAN_CALIB_WORKERS = []
+
+
 class CalibRunWorker(QThread):
     progress = Signal(int, str)
     finished_ok = Signal(dict)
@@ -77,6 +80,10 @@ class CalibRunWorker(QThread):
         self.ref_path = ref_path
         self.target_hint = target_hint
         self.rvc_dir = rvc_dir
+        self._cancel_ev = threading.Event()
+
+    def request_stop(self):
+        self._cancel_ev.set()
 
     def _ensure_rvc(self):
         """复用已加载且匹配当前模型与设备的 FastRVC，否则按当前推理设备安全加载一份。"""
@@ -111,11 +118,17 @@ class CalibRunWorker(QThread):
         rvc = None
         loaded_new = False
         try:
+            if self._cancel_ev.is_set():
+                raise RuntimeError("已取消声线校准")
             ref_wav, ref_sr = None, None
             if self.ref_path:
                 self.progress.emit(3, "读取模型参考原声…")
                 ref_wav, ref_sr = cal.load_audio_mono(self.ref_path, target_sr=48000, rvc_dir=self.rvc_dir)
+            if self._cancel_ev.is_set():
+                raise RuntimeError("已取消声线校准")
             rvc, loaded_new = self._ensure_rvc()
+            if self._cancel_ev.is_set():
+                raise RuntimeError("已取消声线校准")
             res = cal.run_calibration(
                 rvc,
                 self.user_wav,
@@ -125,7 +138,10 @@ class CalibRunWorker(QThread):
                 target_hint=self.target_hint,
                 has_index=bool(self.index_path and os.path.isfile(self.index_path)),
                 progress_cb=lambda p, m: self.progress.emit(int(p), str(m)),
+                cancel_event=self._cancel_ev,
             )
+            if self._cancel_ev.is_set():
+                raise RuntimeError("已取消声线校准")
             self.finished_ok.emit(res)
         except Exception as exc:
             self.failed.emit("%s: %s" % (type(exc).__name__, exc))
@@ -626,11 +642,21 @@ class CalibrationDialog(QDialog):
         if hasattr(self.wave_pill, "clear"):
             self.wave_pill.clear()
 
+    def _invalidate_preview_cache(self, clear_dry=False, clear_ref=False):
+        if self._result is None:
+            return
+        if clear_dry:
+            self._result["user_dry_audio"] = None
+        if clear_ref:
+            self._result["ref_preview_audio"] = None
+
     def _on_rec_done(self, wav, sr):
         self._rec_busy = False
         self._reset_rec_btn()
+        self._stop_playback()
         self._user_wav = wav
         self._user_sr = int(sr)
+        self._invalidate_preview_cache(clear_dry=True)
         dur = wav.size / float(max(1, sr))
         mic = cal.analyze_mic_levels(wav, sr)
         if mic["has_speech"]:
@@ -644,6 +670,7 @@ class CalibrationDialog(QDialog):
             )
             self.lbl_prog.setText("干声已就绪，点击「开始声线校准」即可分析推荐参数")
         else:
+            self._user_label = "⚠ 上次录音 %.1f 秒但声音偏小，建议重录" % dur
             self.lbl_rec_stat.setText("⚠ 录音 %.1f 秒但声音偏小，建议靠近麦克风重录" % dur)
         self._sync_controls()
 
@@ -658,10 +685,12 @@ class CalibrationDialog(QDialog):
         if not p:
             return
         try:
+            self._stop_playback()
             rvc_dir = getattr(self.studio, "_app_install_dir", lambda: "")()
             wav, sr = cal.load_audio_mono(p, target_sr=48000, rvc_dir=rvc_dir)
             self._user_wav = wav
             self._user_sr = sr
+            self._invalidate_preview_cache(clear_dry=True)
             dur = wav.size / float(sr)
             mic = cal.analyze_mic_levels(wav, sr)
             self._user_label = "✓ 已沿用导入干声 %s（%.1f 秒）" % (os.path.basename(p), dur)
@@ -681,7 +710,9 @@ class CalibrationDialog(QDialog):
             self._set_ref_path(p)
 
     def _set_ref_path(self, path):
+        self._stop_playback()
         self._ref_path = (path or "").strip()
+        self._invalidate_preview_cache(clear_ref=True)
         has_ref = bool(self._ref_path and os.path.isfile(self._ref_path))
         self.btn_play_ref.setVisible(has_ref)
         self.btn_clr_ref.setVisible(has_ref)
@@ -912,6 +943,9 @@ class CalibrationDialog(QDialog):
                 return pr, self.chk_apply_mic.isChecked()
         return self._result["presets"][0], self.chk_apply_mic.isChecked()
 
+    def has_running_workers(self):
+        return any(w.isRunning() for w in list(_ORPHAN_CALIB_WORKERS) + list(self._live_workers))
+
     def _cleanup_workers(self):
         self._stop_playback()
         for w in list(self._live_workers):
@@ -920,6 +954,16 @@ class CalibrationDialog(QDialog):
                     w.request_stop()
                 if w.isRunning():
                     w.wait(10000)
+                if w.isRunning():
+                    # 仍未退出时脱离父对象并托管，避免 Qt 销毁运行中 QThread 触发 0xC0000409 崩溃
+                    w.setParent(None)
+                    _ORPHAN_CALIB_WORKERS.append(w)
+                    w.finished.connect(
+                        lambda _w=w: (
+                            _ORPHAN_CALIB_WORKERS.remove(_w) if _w in _ORPHAN_CALIB_WORKERS else None,
+                            _w.deleteLater(),
+                        )
+                    )
             except Exception:
                 pass
         self._live_workers.clear()

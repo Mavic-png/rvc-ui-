@@ -33,12 +33,13 @@ def _resample_np(wav, src_sr, dst_sr):
     g = math.gcd(int(src_sr), int(dst_sr))
     up = int(dst_sr) // g
     down = int(src_sr) // g
-    if up <= 64 and down <= 64:
+    # 覆盖 44.1kHz <-> 48k/40k/32k/16kHz（最大约简比 441）走抗混叠多相 sinc 重采样
+    if up <= 512 and down <= 512:
         return sp_signal.resample_poly(arr, up, down).astype(np.float32, copy=False)
     n_new = max(1, int(round(arr.size * float(dst_sr) / float(src_sr))))
     return np.interp(
-        np.linspace(0.0, arr.size - 1, n_new, dtype=np.float32),
-        np.arange(arr.size, dtype=np.float32),
+        np.linspace(0.0, float(arr.size - 1), n_new, dtype=np.float64),
+        np.arange(arr.size, dtype=np.float64),
         arr,
     ).astype(np.float32)
 
@@ -166,12 +167,16 @@ def record_mic_clip(duration_sec=5.0, hostapi_name="", device_name="", on_level=
         raise RuntimeError("未找到可用的麦克风输入设备")
     last_exc = None
     for dev_idx, _dev_name, dev_sr in cands[:4]:
+        if stop_event is not None and stop_event.is_set():
+            raise RuntimeError("录音已取消")
         max_in = max(1, int(sd.query_devices(dev_idx).get("max_input_channels", 1) or 1))
         ch_list = []
         for c in (1, min(2, max_in), max_in):
             if 1 <= c <= max_in and c not in ch_list:
                 ch_list.append(c)
         for nch in ch_list:
+            if stop_event is not None and stop_event.is_set():
+                raise RuntimeError("录音已取消")
             chunks = []
             latest_rms = [0.0]
             t0 = time.perf_counter()
@@ -195,7 +200,11 @@ def record_mic_clip(duration_sec=5.0, hostapi_name="", device_name="", on_level=
                         time.sleep(0.03)
                 if chunks:
                     return np.concatenate(chunks).astype(np.float32, copy=False), int(dev_sr)
+                if stop_event is not None and stop_event.is_set():
+                    raise RuntimeError("录音时间过短，未采集到音频")
             except Exception as exc:
+                if stop_event is not None and stop_event.is_set():
+                    raise
                 last_exc = exc
                 continue
     raise RuntimeError("麦克风录音失败：%s" % (last_exc or "无法打开输入流"))
@@ -524,24 +533,40 @@ def measure_f0_consistency(wav_out, sr, expected_f0_10ms, rmvpe):
     return float(med_err + 4.0 * oct_rate + 3.0 * max(0.0, 0.78 - voiced_keep)), voiced_keep
 
 
-def apply_post_dsp(wav_out, sr, wav_in_at_sr, rms_mix_rate=0.30, deess=0.25, eq_high_db=0.0):
-    """施加与实时引擎完全一致的响度融合、DeEsser 齿音抑制与 4.5kHz 高架衰减 EQ。"""
+def apply_post_dsp(
+    wav_out, sr, wav_in_at_sr, rms_mix_rate=0.30, deess=0.25, eq_high_db=0.0,
+    voice_sim=0.0, fx_rack_state=None, output_gain=1.0,
+):
+    """施加与实时引擎一致的响度融合、输出增益与后级效果机架（无效果机架时回退 DeEsser/EQ/VoiceSim）。"""
     y = np.asarray(wav_out, dtype=np.float32).reshape(-1).copy()
-    sr = int(sr)
+    sr = max(8000, int(sr))
     if y.size == 0:
         return y
-    # 1. RMS 包络融合（与 rvc_engine.py:2223 保持一致）
+    # 1. RMS 包络融合（限幅 win <= n 防止 <40ms 短音频卷积广播崩溃）
     rms_mix = max(0.0, min(1.0, float(rms_mix_rate)))
     if rms_mix < 0.999 and wav_in_at_sr is not None and wav_in_at_sr.size > 0:
         n = min(y.size, wav_in_at_sr.size)
         x = np.asarray(wav_in_at_sr[:n], dtype=np.float32)
-        win = max(64, int(round(sr * 0.04)))
+        win = min(n, max(1, int(round(sr * 0.04))))
         ker = np.ones(win, dtype=np.float32) / float(win)
-        rms1 = np.sqrt(np.convolve(x * x, ker, mode="same") + 1e-8)
-        rms2 = np.sqrt(np.convolve(y[:n] * y[:n], ker, mode="same") + 1e-8)
+        rms1 = np.sqrt(np.convolve(x * x, ker, mode="same")[:n] + 1e-8)
+        rms2 = np.sqrt(np.convolve(y[:n] * y[:n], ker, mode="same")[:n] + 1e-8)
         ratio = np.clip(rms1 / np.maximum(rms2, 1e-3), 0.0, 2.5)
         y[:n] = y[:n] * np.power(ratio, 1.0 - rms_mix)
-    # 2. DeEsser 齿音抑制
+    if abs(float(output_gain) - 1.0) > 1e-3:
+        y = y * float(output_gain)
+    # 2. 若提供了效果机架配置，按与实时引擎完全一致的 post 效果链离线渲染
+    if isinstance(fx_rack_state, dict):
+        try:
+            from tools.fx_rack import FxRack
+
+            rack = FxRack(sr)
+            rack.set_state(fx_rack_state)
+            y = rack.process_post(y, sr=sr)
+            return np.clip(y, -0.99, 0.99).astype(np.float32, copy=False)
+        except Exception:
+            pass
+    # 3. 回退后处理（DeEsser + 6.5kHz 高架衰减 EQ + 可选语音听感）
     de_amt = max(0.0, min(1.0, float(deess)))
     if de_amt > 0.005:
         try:
@@ -551,10 +576,9 @@ def apply_post_dsp(wav_out, sr, wav_in_at_sr, rms_mix_rate=0.30, deess=0.25, eq_
             y = ds.process(y)
         except Exception:
             pass
-    # 3. 高架衰减 EQ（4.5kHz 以上平滑衰减 eq_high_db）
     eq_db = max(0.0, min(12.0, float(eq_high_db)))
     if eq_db > 0.05 and sr >= 16000:
-        fc = min(4500.0, sr * 0.42)
+        fc = min(6500.0, sr * 0.45)
         A = 10.0 ** (-eq_db / 40.0)
         w0 = 2.0 * math.pi * fc / float(sr)
         cw = math.cos(w0)
@@ -570,6 +594,14 @@ def apply_post_dsp(wav_out, sr, wav_in_at_sr, rms_mix_rate=0.30, deess=0.25, eq_
         b = np.array([b0 / a0, b1 / a0, b2 / a0], dtype=np.float64)
         a = np.array([1.0, a1 / a0, a2 / a0], dtype=np.float64)
         y = sp_signal.lfilter(b, a, y.astype(np.float64)).astype(np.float32)
+    vsim = max(0.0, min(1.0, float(voice_sim or 0.0)))
+    if vsim > 0.005:
+        try:
+            from tools.fx_rack import _VoiceSimNode
+
+            y = _VoiceSimNode(sr).process(y, {"amount": vsim * 100.0}, sr)
+        except Exception:
+            pass
     # 温和峰值保护
     pk = float(np.max(np.abs(y)))
     if pk > 0.96:
@@ -580,7 +612,7 @@ def apply_post_dsp(wav_out, sr, wav_in_at_sr, rms_mix_rate=0.30, deess=0.25, eq_
 class FastBatchConverter:
     """缓存单次 HuBERT + RMVPE + Index 检索，毫秒级离线合成任意 (pitch, formant, index_rate)。"""
 
-    def __init__(self, rvc, user_wav_16k, pad_sec=0.25):
+    def __init__(self, rvc, user_wav_16k, pad_sec=0.25, use_index=True):
         from tools.fast_rtrvc import extract_hubert_features
 
         self.rvc = rvc
@@ -606,8 +638,8 @@ class FastBatchConverter:
         self.feats_base = feats  # (1, T_hub, C)
         self.feats_idx = None
 
-        # 若已挂载索引，一次性算出全部帧的近邻向量，后续切换 index_rate 只需线性混合
-        bundle = getattr(rvc, "_index_bundle", None)
+        # 若已挂载且启用索引，一次性算出全部帧的近邻向量，后续切换 index_rate 只需线性混合
+        bundle = getattr(rvc, "_index_bundle", None) if use_index else None
         if bundle is not None and getattr(bundle, "ntotal", 0) > 0:
             try:
                 self.feats_idx = self._compute_index_neighbors(feats, bundle)
@@ -622,7 +654,11 @@ class FastBatchConverter:
                 rvc.model_rmvpe = create_rmvpe_model(rmvpe_path, is_half=rvc.is_half, device=rvc.device)
             self.rmvpe = rvc.model_rmvpe
             # 与实时 FastRVC 一致：RMVPE 置信度门控 + 30ms 短清音桥接 + 孤立八度劈叉清理
-            mel = self.rmvpe.extract_mel(padded, center=True)
+            if hasattr(self.rmvpe, "extract_mel"):
+                mel = self.rmvpe.extract_mel(padded, center=True)
+            else:
+                p_t = torch.from_numpy(padded).float().to(self.rmvpe.device).unsqueeze(0)
+                mel = self.rmvpe.mel_extractor(p_t, center=True)
             hidden = self.rmvpe.mel2hidden(mel)
             h_np = hidden.squeeze(0).float().cpu().numpy() if torch.is_tensor(hidden) else np.asarray(hidden[0], dtype=np.float32)
             f0_full = np.asarray(self.rmvpe.decode(h_np, thred=0.03), dtype=np.float32).reshape(-1)
@@ -729,7 +765,8 @@ class FastBatchConverter:
                 m_min = 1127.0 * math.log(1.0 + f0_min / 700.0)
                 m_max = 1127.0 * math.log(1.0 + f0_max / 700.0)
                 f0_mel = 1127.0 * np.log(1.0 + np.maximum(f0_shift, 0.0) / 700.0)
-                f0_coarse = np.zeros_like(f0_shift, dtype=np.int64)
+                # RVC 训练与实时管线一律将清音/静音帧映射到 1（索引 0 未经训练为随机初始化）
+                f0_coarse = np.ones_like(f0_shift, dtype=np.int64)
                 pos = f0_mel > 0.0
                 f0_coarse[pos] = np.clip(
                     np.rint((f0_mel[pos] - m_min) * 254.0 / (m_max - m_min) + 1.0), 1, 255
@@ -832,9 +869,15 @@ def run_calibration(
     target_hint="auto",
     has_index=False,
     progress_cb=None,
+    cancel_event=None,
 ):
     """执行完整声线校准，返回诊断信息与 3 组带实时成品音频的推荐方案。"""
+    def _check_cancel():
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("已取消声线校准")
+
     def _prog(pct, msg):
+        _check_cancel()
         if progress_cb is not None:
             progress_cb(int(pct), str(msg))
 
@@ -854,7 +897,7 @@ def run_calibration(
         raise RuntimeError("有效说话时长不足 1 秒，请完整说一句话（3–5 秒）")
 
     _prog(20, "提取用户声纹特征（HuBERT + RMVPE）…")
-    conv = FastBatchConverter(rvc, user_16k)
+    conv = FastBatchConverter(rvc, user_16k, use_index=bool(has_index))
     if conv.rmvpe is None:
         raise RuntimeError("当前模型不含 F0 音高模块，暂不支持自动基频校准")
     user_f0 = extract_f0_stats(user_16k, conv.rmvpe)
@@ -900,6 +943,7 @@ def run_calibration(
         p_cands = sorted({max(-24, min(24, p0 + d)) for d in (-1, 0, 1)})
         best_p_score = 1e9
         for p in p_cands:
+            _check_cancel()
             wav_p = conv.synthesize(p, 0.0, best_index, naturalness=best_nat / 100.0)
             (dist_p, sim_p), _ = _score_cand(wav_p)
             sc = dist_p + abs(p - raw_semi) * 0.05
@@ -913,6 +957,7 @@ def run_calibration(
         f_grid = [-1.00, -0.70, -0.45, -0.20, 0.00, 0.20, 0.45, 0.70, 1.00]
         best_f_score = 1e9
         for fv in f_grid:
+            _check_cancel()
             wav_f = conv.synthesize(best_pitch, fv, best_index, naturalness=best_nat / 100.0)
             (dist_f, sim_f), _ = _score_cand(wav_f)
             reg = 0.028 * (fv * fv)
@@ -922,6 +967,7 @@ def run_calibration(
                 best_sim = sim_f
         for fv in (round(best_formant - 0.12, 2), round(best_formant + 0.12, 2)):
             if abs(fv) <= 1.25:
+                _check_cancel()
                 wav_f = conv.synthesize(best_pitch, fv, best_index, naturalness=best_nat / 100.0)
                 (dist_f, sim_f), _ = _score_cand(wav_f)
                 reg = 0.028 * (fv * fv)
@@ -935,6 +981,7 @@ def run_calibration(
             _prog(74, "搜索最佳特征索引占比（Index Rate 0–72%）…")
             best_i_score = 1e9
             for ir in (0.0, 0.25, 0.50, 0.72):
+                _check_cancel()
                 wav_i = conv.synthesize(best_pitch, best_formant, ir, naturalness=best_nat / 100.0)
                 (dist_i, sim_i), _ = _score_cand(wav_i)
                 sc_i = dist_i + 0.015 * ir
@@ -1063,6 +1110,7 @@ def run_calibration(
 
     presets = []
     for pid, title, badge, desc, stxt, prm in specs:
+        _check_cancel()
         aud = conv.synthesize(
             prm["pitch"], prm["formant"] / 100.0, prm["index_rate"] / 100.0,
             protect=prm["protect"] / 100.0,
@@ -1146,7 +1194,12 @@ def convert_audio_offline(
     cancel_event=None,
 ):
     """高音质离线变声：全链路 FP32 + 长音频分块余弦交叉淡化（防显存溢出与接缝杂音）。"""
+    def _check_cancel():
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("已取消离线转换")
+
     def _prog(pct, msg):
+        _check_cancel()
         if progress_cb is not None:
             progress_cb(int(pct), str(msg))
 
@@ -1160,9 +1213,19 @@ def convert_audio_offline(
     _prog(5, "准备音频与重采样…")
     pitch = float(params.get("pitch", 0))
     nat = float(params.get("naturalness", 0)) / 100.0
+    fx_rack_state = params.get("fx_rack") if isinstance(params.get("fx_rack"), dict) else None
     arr = _apply_input_hpf_np(arr, int(in_sr))
     if nat > 0.01 and pitch >= 4.5:
         arr = _apply_chest_deboom_np(arr, int(in_sr), pitch, nat)
+    if fx_rack_state is not None:
+        try:
+            from tools.fx_rack import FxRack
+
+            pre_rack = FxRack(int(in_sr))
+            pre_rack.set_state(fx_rack_state)
+            arr = pre_rack.process_pre(arr, sr=int(in_sr))
+        except Exception:
+            pass
     wav_16k = _resample_np(arr, int(in_sr), TARGET_SR)
     if bool(params.get("input_nr", False)):
         _prog(10, "执行输入 AI 降噪（GTCRN）…")
@@ -1175,17 +1238,21 @@ def convert_audio_offline(
     rms_mix = float(params.get("rms_mix_rate", 30)) / 100.0
     deess = float(params.get("deess", 25)) / 100.0
     eq_db = float(params.get("eq_high", 0))
+    voice_sim = float(params.get("voice_sim", 0)) / 100.0
     out_gain = float(params.get("output_gain", 100)) / 100.0
+    use_idx = index_rate > 1e-4
 
     dur_sec = wav_16k.size / float(TARGET_SR)
     if dur_sec <= (chunk_sec + 2.0):
         _prog(25, "全链路 FP32 高音质合成中（%.1f 秒）…" % dur_sec)
-        conv = FastBatchConverter(rvc, wav_16k, pad_sec=0.30)
+        conv = FastBatchConverter(rvc, wav_16k, pad_sec=0.30, use_index=use_idx)
+        _check_cancel()
         raw_out = conv.synthesize(
             pitch, formant, index_rate, protect=protect,
             rms_mix_rate=None, deess=0.0, eq_high_db=0.0, naturalness=nat,
         )
         del conv
+        _check_cancel()
     else:
         c_len = int(round(chunk_sec * TARGET_SR))
         ov_len = int(round(overlap_sec * TARGET_SR))
@@ -1202,15 +1269,15 @@ def convert_audio_offline(
 
         chunk_ema = [None]
         for idx_i, st in enumerate(starts):
-            if cancel_event is not None and cancel_event.is_set():
-                raise RuntimeError("已取消离线转换")
+            _check_cancel()
             ed = min(wav_16k.size, st + c_len)
             seg = wav_16k[st:ed]
             if seg.size < 480 and idx_i > 0:
                 continue
             pct = 15 + int(72 * idx_i / max(1, len(starts)))
             _prog(pct, "分块高音质合成 %d / %d（%.1fs–%.1fs）…" % (idx_i + 1, len(starts), st / 16000.0, ed / 16000.0))
-            conv = FastBatchConverter(rvc, seg, pad_sec=0.25)
+            conv = FastBatchConverter(rvc, seg, pad_sec=0.25, use_index=use_idx)
+            _check_cancel()
             out_seg = conv.synthesize(
                 pitch, formant, index_rate, protect=protect,
                 rms_mix_rate=None, deess=0.0, eq_high_db=0.0, naturalness=nat,
@@ -1233,10 +1300,13 @@ def convert_audio_offline(
                 wsum[dst_s:dst_e] += win_w[:m]
         raw_out = acc[:total_out] / np.maximum(wsum[:total_out], 1e-6)
 
-    _prog(90, "施加响度融合、齿音抑制与高频 EQ…")
+    _prog(90, "施加响度融合、效果机架与后处理…")
     in_tgt = _resample_np(wav_16k, TARGET_SR, tgt_sr)
-    final_wav = apply_post_dsp(raw_out, tgt_sr, in_tgt, rms_mix_rate=rms_mix, deess=deess, eq_high_db=eq_db)
-    if abs(out_gain - 1.0) > 1e-3:
-        final_wav = np.clip(final_wav * out_gain, -0.98, 0.98).astype(np.float32, copy=False)
+    final_wav = apply_post_dsp(
+        raw_out, tgt_sr, in_tgt,
+        rms_mix_rate=rms_mix, deess=deess, eq_high_db=eq_db,
+        voice_sim=voice_sim, fx_rack_state=fx_rack_state, output_gain=out_gain,
+    )
+    _check_cancel()
     _prog(100, "离线变声完成（%.1f 秒 · %d Hz）" % (final_wav.size / float(tgt_sr), tgt_sr))
     return final_wav, tgt_sr

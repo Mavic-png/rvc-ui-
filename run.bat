@@ -1,26 +1,51 @@
 @echo off
-cd /d "%~dp0"
+cd /d "%~dp0" >nul 2>&1
 set "PY="
 set "PYW="
-if exist "runtime\python.exe" set "PY=%~dp0runtime\python.exe"
-if exist "runtime\pythonw.exe" set "PYW=%~dp0runtime\pythonw.exe"
-if "%PY%"=="" if exist "..\runtime\python.exe" if exist "..\configs" set "PY=%~dp0..\runtime\python.exe"
-if "%PYW%"=="" if exist "..\runtime\pythonw.exe" if exist "..\configs" set "PYW=%~dp0..\runtime\pythonw.exe"
-if "%PY%"=="" where python >nul 2>&1 && set "PY=python"
+if not "%RVC_DIR%"=="" if exist "%RVC_DIR%\runtime\python.exe" (
+    set "PY=%RVC_DIR%\runtime\python.exe"
+    if exist "%RVC_DIR%\runtime\pythonw.exe" set "PYW=%RVC_DIR%\runtime\pythonw.exe"
+)
+if "%PY%"=="" if exist "%~dp0runtime\python.exe" (
+    set "PY=%~dp0runtime\python.exe"
+    if exist "%~dp0runtime\pythonw.exe" set "PYW=%~dp0runtime\pythonw.exe"
+)
+if "%PY%"=="" if exist "%~dp0..\runtime\python.exe" if exist "%~dp0..\configs" (
+    set "PY=%~dp0..\runtime\python.exe"
+    if exist "%~dp0..\runtime\pythonw.exe" set "PYW=%~dp0..\runtime\pythonw.exe"
+)
+if "%PY%"=="" for /f "delims=" %%I in ('where python 2^>nul') do call :TRY_SYS_PY "%%~I"
 if "%PY%"=="" goto NO_PY
 
 if exist "%~dp0tools\launcher.py" goto USE_LAUNCHER
-if not "%PYW%"=="" start "" "%PYW%" -X utf8 "%~dp0rvc_studio_qt.py" & exit /b 0
-"%PY%" -X utf8 "%~dp0rvc_studio_qt.py"
-set "RC=%errorlevel%"
-if not "%RC%"=="0" pause
-exit /b %RC%
+if not "%PYW%"=="" (
+    start "" "%PYW%" -X utf8 "%~dp0rvc_studio_qt.py" %*
+    exit /b 0
+)
+(
+    "%PY%" -X utf8 "%~dp0rvc_studio_qt.py" %*
+    if errorlevel 1 (
+        pause
+        exit /b 1
+    )
+    exit /b 0
+)
 
 :USE_LAUNCHER
-"%PY%" -X utf8 "%~dp0tools\launcher.py" %*
-set "RC=%errorlevel%"
-if not "%RC%"=="0" pause
-exit /b %RC%
+(
+    "%PY%" -X utf8 "%~dp0tools\launcher.py" %*
+    if errorlevel 1 (
+        pause
+        exit /b 1
+    )
+    exit /b 0
+)
+
+:TRY_SYS_PY
+if not "%PY%"=="" exit /b 0
+echo "%~1" | findstr /i "WindowsApps" >nul && exit /b 0
+"%~1" -c "import sys" >nul 2>&1 && set "PY=%~1"
+exit /b 0
 
 :NO_PY
 echo [RVC Studio] Python not found. Put all files in the RVC root folder (next to runtime, assets, configs).
