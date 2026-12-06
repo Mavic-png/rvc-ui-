@@ -2414,10 +2414,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.1.0")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.1.1")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.1.0"
+    APP_VERSION = "v3.1.1"
 
 
 class UpdateCheckWorker(QThread):
@@ -4468,21 +4468,22 @@ class Studio(QMainWindow):
             self.engine.set_fx_rack_state(state)
         # 与主控台上的齿音 / 高音衰减 / 语音听感滑块双向同步（连带刷新数值文本，且防循环触发）
         mods = state.get("modules") or {}
+        mounted = set(state.get("order") or [])
         self._preset_guard = True
         self._fx_syncing = True
         try:
             if "deess" in self.sliders and "deesser" in mods:
                 dm = mods["deesser"]
-                v = int(round(dm.get("amount", 0.0))) if dm.get("enabled", False) else 0
+                v = int(round(dm.get("amount", 0.0))) if ("deesser" in mounted and dm.get("enabled", False)) else 0
                 self.sliders["deess"].setValue(max(0, min(100, v)))
             if "eq_high" in self.sliders and "eq" in mods:
                 em = mods["eq"]
-                hs = float(em.get("high_shelf_db", 0.0)) if em.get("enabled", False) else 0.0
+                hs = float(em.get("high_shelf_db", 0.0)) if ("eq" in mounted and em.get("enabled", False)) else 0.0
                 v = int(round(max(0.0, -hs)))
                 self.sliders["eq_high"].setValue(max(0, min(12, v)))
             if "voice_sim" in self.sliders and "voice_sim" in mods:
                 vm = mods["voice_sim"]
-                v = int(round(vm.get("amount", 0.0))) if vm.get("enabled", False) else 0
+                v = int(round(vm.get("amount", 0.0))) if ("voice_sim" in mounted and vm.get("enabled", False)) else 0
                 self.sliders["voice_sim"].setValue(max(0, min(100, v)))
         finally:
             self._fx_syncing = False
@@ -4496,18 +4497,31 @@ class Studio(QMainWindow):
             return
         st = self.fx_rack_page.get_state()
         mods = st["modules"]
+        order = list(st["order"])
+
+        def _ensure_mounted(mid):
+            if mid not in order:
+                ins = order.index("limiter") if "limiter" in order else len(order)
+                order.insert(ins, mid)
+
         if key == "deess":
             mods["deesser"]["amount"] = float(raw)
             mods["deesser"]["enabled"] = float(raw) > 0.5
+            if float(raw) > 0.5:
+                _ensure_mounted("deesser")
         elif key == "eq_high":
             mods["eq"]["high_shelf_db"] = -float(raw)
             if float(raw) > 0.05:
                 mods["eq"]["enabled"] = True
+                _ensure_mounted("eq")
         elif key == "voice_sim":
             mods["voice_sim"]["amount"] = float(raw)
             mods["voice_sim"]["enabled"] = float(raw) > 0.5
+            if float(raw) > 0.5:
+                _ensure_mounted("voice_sim")
         else:
             return
+        st["order"] = order
         self.fx_rack_page.set_state(st, silent=True)
         if self.engine is not None and hasattr(self.engine, "set_fx_rack_state"):
             self.engine.set_fx_rack_state(st)
