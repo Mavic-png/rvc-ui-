@@ -2414,10 +2414,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.1.2")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.1.3")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.1.2"
+    APP_VERSION = "v3.1.3"
 
 
 class UpdateCheckWorker(QThread):
@@ -2550,8 +2550,35 @@ class Studio(QMainWindow):
         self._out_rms_q = []
         self._last_delay_ms = 0
 
-        root = QWidget()
-        root.setObjectName("winRoot")
+        class _ShadowRoot(QWidget):
+            """在 12 px 外边距上直接绘制柔和多层圆角投影，替代全窗体 QGraphicsDropShadowEffect 消除 60 FPS CPU 模糊卡顿。"""
+
+            def __init__(self, studio_ref):
+                super().__init__()
+                self._st = studio_ref
+                self.setObjectName("winRoot")
+
+            def paintEvent(self, _ev):
+                p = QPainter(self)
+                p.setRenderHint(QPainter.Antialiasing)
+                dark = (getattr(self._st, "theme", "light") == "dark")
+                base = QColor(0, 0, 0) if dark else QColor(24, 24, 27)
+                alphas = (28, 22, 16, 11, 7, 4) if dark else (14, 11, 8, 6, 4, 2)
+                r0 = QRectF(12.0, 12.0, self.width() - 24.0, self.height() - 24.0)
+                p.setPen(Qt.NoPen)
+                for idx, a in enumerate(alphas):
+                    pad = float(idx + 1) * 1.8
+                    c = QColor(base)
+                    c.setAlpha(a)
+                    p.setBrush(c)
+                    p.drawRoundedRect(
+                        r0.adjusted(-pad, -pad * 0.55 + 2.0, pad, pad + 3.0),
+                        16.0 + pad * 0.5, 16.0 + pad * 0.5,
+                    )
+                p.end()
+
+        root = _ShadowRoot(self)
+        self._shadow_root = root
         self.setCentralWidget(root)
         outer = QVBoxLayout(root)
         outer.setContentsMargins(12, 12, 12, 12)
@@ -2559,13 +2586,7 @@ class Studio(QMainWindow):
 
         shell_frame = QFrame()
         shell_frame.setObjectName("appShell")
-        shadow = QGraphicsDropShadowEffect(shell_frame)
-        shadow.setBlurRadius(24)
-        shadow.setOffset(0, 5)
-        shadow.setColor(QColor(24, 24, 27, 42))
-        shell_frame.setGraphicsEffect(shadow)
         self._shell_frame = shell_frame
-        self._shell_shadow = shadow
         self._theme_overlay = None
         outer.addWidget(shell_frame)
 
@@ -2845,10 +2866,8 @@ class Studio(QMainWindow):
             pal.setColor(QPalette.PlaceholderText, QColor(T["HELPER"]))
             app.setPalette(pal)
             app.setStyleSheet(build_qss(T, tick_path, arrow_path))
-        if hasattr(self, "_shell_shadow"):
-            self._shell_shadow.setColor(
-                QColor(0, 0, 0, 125) if name == "dark" else QColor(24, 24, 27, 42)
-            )
+        if hasattr(self, "_shadow_root") and self._shadow_root is not None:
+            self._shadow_root.update()
         if hasattr(self, "btn_theme"):
             self.btn_theme.set_dark(name == "dark")
             self.btn_theme.setToolTip("切换到暖纸浅色模式" if name == "dark" else "切换到炭黑夜间模式")
@@ -4457,11 +4476,61 @@ class Studio(QMainWindow):
         return scroll
 
     def _page_fx_rack(self):
-        from tools.fx_rack_widget import FxRackPage
+        try:
+            from tools.fx_rack_widget import FxRackPage
 
-        self.fx_rack_page = FxRackPage(lambda: T, card, slider_factory=DesignSlider, parent=self)
-        self.fx_rack_page.state_changed.connect(self._on_fx_rack_changed)
-        return self.fx_rack_page
+            self.fx_rack_page = FxRackPage(lambda: T, card, slider_factory=DesignSlider, parent=self)
+            self.fx_rack_page.state_changed.connect(self._on_fx_rack_changed)
+            return self.fx_rack_page
+        except Exception as exc:
+            self.fx_rack_page = None
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.NoFrame)
+            inner = QWidget()
+            lay = QVBoxLayout(inner)
+            lay.setContentsMargins(20, 18, 20, 20)
+            c, cl = card("效果机架模块缺失（正在保护性降级）", "主控台变声仍可正常使用，一键补全后即可启用 12 款效果机架")
+            msg = QLabel(
+                "检测到你是从 v3.0.x 旧版通过自动更新升级而来，旧版更新器白名单尚未收录新增的效果机架文件"
+                "（tools/fx_rack.py 与 tools/fx_rack_widget.py）。\n\n"
+                "新版更新器现已就位，点击下方按钮即可自动补全缺失模块并重启（不触碰模型与配置）。\n"
+                "（详情：%s）" % exc
+            )
+            msg.setObjectName("sectionHint")
+            msg.setWordWrap(True)
+            cl.addWidget(msg)
+            row = QHBoxLayout()
+            btn_fix = QPushButton("一键补全效果机架模块并重启")
+            btn_fix.setObjectName("primary")
+            btn_fix.setCursor(Qt.PointingHandCursor)
+            btn_fix.clicked.connect(self._repair_current_release)
+            row.addWidget(btn_fix)
+            row.addStretch(1)
+            cl.addLayout(row)
+            lay.addWidget(c)
+            lay.addStretch(1)
+            scroll.setWidget(inner)
+            return scroll
+
+    def _repair_current_release(self):
+        if _UPDATER_MOD is None or self._upd_busy:
+            return
+        self._set_upd_busy(True)
+        self.append_log("正在用新版更新器补全 %s 缺失模块…" % APP_VERSION)
+        mirror = self.edit_mirror.text().strip() if hasattr(self, "edit_mirror") else self._update_mirror
+        w = UpdateInstallWorker(
+            APP_VERSION, self._app_install_dir(), APP_VERSION,
+            mirror_prefix=mirror, parent=self,
+        )
+        w.stage.connect(lambda s: hasattr(self, "lbl_upd_status") and self.lbl_upd_status.setText(s))
+        w.progress.connect(self._on_update_progress)
+        w.done.connect(self._on_update_installed)
+        w.failed.connect(self._on_update_install_failed)
+        w.finished.connect(lambda w=w: self._reap_worker(w))
+        self._live_workers.append(w)
+        self._upd_worker = w
+        w.start()
 
     def _on_fx_rack_changed(self, state):
         if self.engine is not None and hasattr(self.engine, "set_fx_rack_state"):

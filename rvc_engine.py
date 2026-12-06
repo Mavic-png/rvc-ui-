@@ -34,7 +34,10 @@ from tools.fast_rtrvc import (
     rvc_for_realtime,
 )
 from tools.file_io import read_text
-from tools.fx_rack import FxRack
+try:
+    from tools.fx_rack import FxRack
+except ModuleNotFoundError:
+    FxRack = None
 from tools.gtcrn_denoiser import GTCRNDenoiser, create_gtcrn_denoiser
 from tools.torchgate import TorchGate
 
@@ -330,7 +333,7 @@ class VoiceEngine:
         self.block_frame_16k = None
         self.crossfade_frame = None
         self.deesser = None
-        self.fx_rack = FxRack(samplerate=48000)
+        self.fx_rack = FxRack(samplerate=48000) if FxRack is not None else None
         self.extra_frame = None
         self.lookahead_frame = 0
         self.lookahead_frame_16k = 0
@@ -2491,6 +2494,12 @@ class VoiceEngine:
         if cur_fn == "vc" and getattr(self, "fx_rack", None) is not None:
             _sr_post = max(8000, int(getattr(self.cfg, "samplerate", 48000) or 48000))
             y = self.fx_rack.process_post(y, sr=_sr_post)
+        elif cur_fn == "vc":
+            if getattr(self, "deesser", None) is not None and self.deesser.amount > 0.001:
+                y = self.deesser.process(y)
+            y = self._apply_eq(y)
+            y = self._apply_voice_sim(y)
+            y = self._apply_limiter(y)
         else:
             y = self._apply_limiter(y)
         y = np.clip(y, -0.99, 0.99).astype(np.float32, copy=False)

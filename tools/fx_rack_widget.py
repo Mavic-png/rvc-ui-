@@ -135,6 +135,7 @@ class _PedalCard(QWidget):
         self._summary = "前级 ◀ │ ▶ 后级" if self._is_core else ""
         self._press_pos = None
         self._drag_started = False
+        self._style_key = None
         self.setFixedSize(102 if self._is_core else 108, 82)
         self.setCursor(Qt.ArrowCursor if self._is_core else Qt.OpenHandCursor)
 
@@ -190,10 +191,14 @@ class _PedalCard(QWidget):
         self._lbl_sub.setText(self._summary)
         self.refresh_style()
 
-    def refresh_style(self):
+    def refresh_style(self, force=False):
         t = self._t()
         if self._is_core:
             fg = t["SEL_FG"]
+            key = ("core", fg)
+            if not force and key == self._style_key:
+                return
+            self._style_key = key
             self._lbl_tag.setStyleSheet("font-size: 9px; font-weight: 700; color: %s; border: none; background: transparent;" % fg)
             self._lbl_name.setStyleSheet("font-size: 12px; font-weight: 700; color: %s; border: none; background: transparent;" % fg)
             self._lbl_sub.setStyleSheet("font-size: 9px; color: %s; border: none; background: transparent;" % fg)
@@ -201,6 +206,11 @@ class _PedalCard(QWidget):
             return
 
         active = self._enabled and self._master_on
+        key = (active, self._enabled, self._is_pre, self._selected, t["INK"], t["CARD"])
+        if not force and key == self._style_key:
+            self.update()
+            return
+        self._style_key = key
         tag_c = t["AMBER"] if (self._is_pre and active) else t["HELPER"]
         name_c = t["INK"] if active else t["HELPER"]
         sub_c = t["SECOND"] if active else t["HELPER"]
@@ -445,8 +455,11 @@ class _SignalRailBoard(QWidget):
             self._tgt_y[dc] = float(self._LIFT_Y)
 
         self._set_widget_target(self._lbl_out, x, in_y, animate)
-        total_w = int(math.ceil(x + self._OUT_W + self._PAD_X))
-        self.setMinimumWidth(max(total_w, 420))
+        if self._drag_mid is None:
+            total_w = int(math.ceil(x + self._OUT_W + self._PAD_X))
+            want_w = max(total_w, 420)
+            if self.minimumWidth() != want_w:
+                self.setMinimumWidth(want_w)
         if animate:
             self._start_anim()
         self.update()
@@ -460,8 +473,8 @@ class _SignalRailBoard(QWidget):
         now = time.perf_counter()
         dt = min(0.05, max(0.004, now - self._last_tick))
         self._last_tick = now
-        # 柔和缓出（tau=46ms，约 180ms 丝滑落位，无过冲、中途反向丝滑衔接）
-        alpha = 1.0 - math.exp(-dt / 0.046)
+        # 柔和缓出（tau=34ms，约 130ms 顺滑跟手落位，无过冲、零布局抖动）
+        alpha = 1.0 - math.exp(-dt / 0.034)
         moving = False
         drag_w = self._cards.get(self._drag_mid) if self._drag_mid else None
         for w, tx in list(self._tgt_x.items()):
@@ -517,7 +530,7 @@ class _SignalRailBoard(QWidget):
         self._style_endpoints()
         for mid in self._order:
             if mid in self._cards:
-                self._cards[mid].refresh_style()
+                self._cards[mid].refresh_style(force=True)
         self.update()
 
     def _compute_drop_slot(self, mid, center_x):

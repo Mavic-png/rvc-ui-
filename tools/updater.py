@@ -7,6 +7,7 @@
 - 下载后先解压到临时目录并对全部 .py 做 py_compile 语法校验，通过后再自动备份当前版本、
   原子 os.replace 落盘；若中途出错自动从刚创建的备份回滚。
 """
+import ast
 import datetime
 import json
 import os
@@ -21,7 +22,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 
-APP_VERSION = "v3.1.2"
+APP_VERSION = "v3.1.3"
 GITHUB_OWNER = "Mavic-png"
 GITHUB_REPO = "rvc-ui-"
 RELEASES_API = "https://api.github.com/repos/%s/%s/releases?per_page=30" % (GITHUB_OWNER, GITHUB_REPO)
@@ -50,6 +51,7 @@ MANAGED_FILES = frozenset({
     "tools/denoise/LICENSE_GTCRN.txt",
 })
 MANAGED_DIR_PREFIXES = ("tools/torchgate/",)
+_FORBIDDEN_PREFIXES = ("infer/", "configs/", "assets/", "runtime/", "logs/", "backups/")
 REQUIRED_CORE_FILES = ("rvc_studio_qt.py", "rvc_engine.py")
 MAX_BACKUPS = 5
 
@@ -64,14 +66,58 @@ def is_newer(remote_tag, local_tag=APP_VERSION):
     return parse_version(remote_tag) > parse_version(local_tag)
 
 
-def is_managed_relpath(rel_posix):
-    """判断归档内相对路径（POSIX 斜杠）是否位于严格白名单内，杜绝 Zip-Slip 路径穿越。"""
+def _is_safe_relpath(rel_posix):
     if not rel_posix or rel_posix.startswith("/") or rel_posix.startswith("\\"):
-        return False
+        return None
     norm = posixpath.normpath(rel_posix.replace("\\", "/"))
     if norm in (".", "..") or norm.startswith("../") or norm.startswith("/"):
+        return None
+    low = norm.lower()
+    for pref in _FORBIDDEN_PREFIXES:
+        if low.startswith(pref):
+            return None
+    return norm
+
+
+def _parse_remote_managed_files(zf):
+    """安全解析下载归档内新版 tools/updater.py 的 MANAGED_FILES，解决老版更新器漏拷新版新增模块的鸡生蛋问题。"""
+    extra = set()
+    for info in zf.infolist():
+        if info.is_dir():
+            continue
+        parts = info.filename.replace("\\", "/").split("/", 1)
+        rel = parts[1] if len(parts) == 2 else parts[0]
+        if rel != "tools/updater.py":
+            continue
+        try:
+            src = zf.read(info).decode("utf-8", errors="ignore")
+            tree = ast.parse(src)
+            for node in tree.body:
+                if not isinstance(node, ast.Assign):
+                    continue
+                if not any(isinstance(t, ast.Name) and t.id == "MANAGED_FILES" for t in node.targets):
+                    continue
+                val = node.value
+                if isinstance(val, ast.Call) and isinstance(val.func, ast.Name) and val.func.id in ("frozenset", "set") and val.args:
+                    val = val.args[0]
+                items = ast.literal_eval(val)
+                if isinstance(items, (set, frozenset, list, tuple)):
+                    for item in items:
+                        norm = _is_safe_relpath(str(item))
+                        if norm is not None:
+                            extra.add(norm)
+        except Exception:
+            pass
+        break
+    return frozenset(extra)
+
+
+def is_managed_relpath(rel_posix, extra_files=None):
+    """判断归档内相对路径（POSIX 斜杠）是否位于严格白名单内，杜绝 Zip-Slip 路径穿越。"""
+    norm = _is_safe_relpath(rel_posix)
+    if norm is None:
         return False
-    if norm in MANAGED_FILES:
+    if norm in MANAGED_FILES or (extra_files and norm in extra_files):
         return True
     for pref in MANAGED_DIR_PREFIXES:
         if norm.startswith(pref) and norm.endswith(".py"):
@@ -192,15 +238,16 @@ def _download_file(url, dest_path, timeout=25.0, on_progress=None):
 
 
 def _extract_and_validate_zip(zip_path, stage_dir):
-    """仅提取白名单内文件至 stage_dir，校验核心文件存在性并对所有 .py 做语法预编译检查。"""
+    """提取本地+远端新版白名单内文件至 stage_dir，校验核心文件并对所有 .py 做语法预编译检查。"""
     extracted = []
     with zipfile.ZipFile(zip_path, "r") as zf:
+        extra_files = _parse_remote_managed_files(zf)
         for info in zf.infolist():
             if info.is_dir():
                 continue
             parts = info.filename.replace("\\", "/").split("/", 1)
             rel = parts[1] if len(parts) == 2 else parts[0]
-            if not is_managed_relpath(rel):
+            if not is_managed_relpath(rel, extra_files=extra_files):
                 continue
             norm = posixpath.normpath(rel.replace("\\", "/"))
             out_path = os.path.join(stage_dir, *norm.split("/"))
@@ -215,7 +262,7 @@ def _extract_and_validate_zip(zip_path, stage_dir):
         if norm.endswith(".py"):
             fp = os.path.join(stage_dir, *norm.split("/"))
             py_compile.compile(fp, doraise=True)
-    return sorted(extracted)
+    return sorted(extracted), extra_files
 
 
 def _iter_existing_managed(install_dir):
@@ -304,11 +351,11 @@ def list_backups(install_dir):
     return out
 
 
-def _apply_tree_atomically(src_root, rel_files, install_dir):
+def _apply_tree_atomically(src_root, rel_files, install_dir, extra_files=None):
     """按白名单逐文件原子替换（写 .upd_tmp 后 os.replace），避免半写损坏。"""
     applied = []
     for rel in rel_files:
-        if not is_managed_relpath(rel):
+        if not is_managed_relpath(rel, extra_files=extra_files):
             continue
         src = os.path.join(src_root, *rel.split("/"))
         if not os.path.isfile(src):
@@ -350,15 +397,15 @@ def install_release(
             raise RuntimeError("下载更新包失败：%s" % last_err)
         if on_stage:
             on_stage("正在校验更新包完整性与语法…")
-        rel_files = _extract_and_validate_zip(zip_path, stage_dir)
+        rel_files, extra_files = _extract_and_validate_zip(zip_path, stage_dir)
         if on_stage:
             on_stage("正在备份当前版本并应用更新…")
         bdir, bmeta = create_backup(install_dir, current_version=current_version, target_version=tag)
         try:
-            applied = _apply_tree_atomically(stage_dir, rel_files, install_dir)
+            applied = _apply_tree_atomically(stage_dir, rel_files, install_dir, extra_files=extra_files)
         except Exception as exc:
             try:
-                _apply_tree_atomically(bdir, bmeta.get("files", []), install_dir)
+                _apply_tree_atomically(bdir, bmeta.get("files", []), install_dir, extra_files=extra_files)
             except Exception:
                 pass
             raise RuntimeError("应用更新失败（已自动回滚至备份）：%s" % exc)
