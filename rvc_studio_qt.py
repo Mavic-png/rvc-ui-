@@ -1686,6 +1686,8 @@ class TrayPopover(QWidget):
         if self._btn_theme is not None:
             self._btn_theme.set_dark(dark)
             self._btn_theme.setToolTip("切换到暖纸浅色" if dark else "切换到炭黑夜间")
+        if hasattr(self, "fx_rack_page") and self.fx_rack_page is not None:
+            self.fx_rack_page.apply_theme(T)
         for w in self.findChildren(QWidget):
             _safe_update_widget(w)
         _safe_update_widget(self)
@@ -2412,10 +2414,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.0.30")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.1.0")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.0.30"
+    APP_VERSION = "v3.1.0"
 
 
 class UpdateCheckWorker(QThread):
@@ -2581,6 +2583,7 @@ class Studio(QMainWindow):
 
         self.pages = QStackedWidget()
         self.pages.addWidget(self._page_studio())
+        self.pages.addWidget(self._page_fx_rack())
         self.pages.addWidget(self._page_device())
         self.pages.addWidget(self._page_perf())
         rlay.addWidget(self.pages, 1)
@@ -2663,6 +2666,8 @@ class Studio(QMainWindow):
         engine.on_log(self.engine_log.emit)
         engine.on_error(self._on_engine_error)
         engine.set_muted(self.muted)
+        if hasattr(self, "fx_rack_page") and self.fx_rack_page is not None and hasattr(engine, "set_fx_rack_state"):
+            engine.set_fx_rack_state(self.fx_rack_page.get_state())
         self._fill_infer_devices()
         if hasattr(engine, "apply_infer_device"):
             engine.apply_infer_device(getattr(self, "_infer_device_pref", "auto"))
@@ -2848,6 +2853,8 @@ class Studio(QMainWindow):
             self.btn_theme.set_dark(name == "dark")
             self.btn_theme.setToolTip("切换到暖纸浅色模式" if name == "dark" else "切换到炭黑夜间模式")
         self._update_pin_button(self.pth_combo.currentText() if hasattr(self, "pth_combo") else "")
+        if hasattr(self, "fx_rack_page") and self.fx_rack_page is not None:
+            self.fx_rack_page.apply_theme(T)
         for w in self.findChildren(QWidget):
             _safe_update_widget(w)
         if hasattr(self, "mini_bar") and self.mini_bar is not None:
@@ -2959,7 +2966,7 @@ class Studio(QMainWindow):
         nav_box = QVBoxLayout()
         nav_box.setSpacing(3)
         self.nav_buttons = []
-        for idx, text in enumerate(("主控台", "音频设备", "性能与日志")):
+        for idx, text in enumerate(("主控台", "效果机架", "音频设备", "性能与日志")):
             b = QPushButton(text)
             b.setObjectName("navBtn")
             b.setCursor(Qt.PointingHandCursor)
@@ -4449,6 +4456,62 @@ class Studio(QMainWindow):
         scroll.setWidget(inner)
         return scroll
 
+    def _page_fx_rack(self):
+        from tools.fx_rack_widget import FxRackPage
+
+        self.fx_rack_page = FxRackPage(lambda: T, card, slider_factory=DesignSlider, parent=self)
+        self.fx_rack_page.state_changed.connect(self._on_fx_rack_changed)
+        return self.fx_rack_page
+
+    def _on_fx_rack_changed(self, state):
+        if self.engine is not None and hasattr(self.engine, "set_fx_rack_state"):
+            self.engine.set_fx_rack_state(state)
+        # 与主控台上的齿音 / 高音衰减 / 语音听感滑块双向同步（连带刷新数值文本，且防循环触发）
+        mods = state.get("modules") or {}
+        self._preset_guard = True
+        self._fx_syncing = True
+        try:
+            if "deess" in self.sliders and "deesser" in mods:
+                dm = mods["deesser"]
+                v = int(round(dm.get("amount", 0.0))) if dm.get("enabled", False) else 0
+                self.sliders["deess"].setValue(max(0, min(100, v)))
+            if "eq_high" in self.sliders and "eq" in mods:
+                em = mods["eq"]
+                hs = float(em.get("high_shelf_db", 0.0)) if em.get("enabled", False) else 0.0
+                v = int(round(max(0.0, -hs)))
+                self.sliders["eq_high"].setValue(max(0, min(12, v)))
+            if "voice_sim" in self.sliders and "voice_sim" in mods:
+                vm = mods["voice_sim"]
+                v = int(round(vm.get("amount", 0.0))) if vm.get("enabled", False) else 0
+                self.sliders["voice_sim"].setValue(max(0, min(100, v)))
+        finally:
+            self._fx_syncing = False
+            self._preset_guard = False
+        self._save_settings()
+
+    def _sync_slider_to_fx_rack(self, key, raw):
+        if getattr(self, "_fx_syncing", False):
+            return
+        if not hasattr(self, "fx_rack_page") or self.fx_rack_page is None:
+            return
+        st = self.fx_rack_page.get_state()
+        mods = st["modules"]
+        if key == "deess":
+            mods["deesser"]["amount"] = float(raw)
+            mods["deesser"]["enabled"] = float(raw) > 0.5
+        elif key == "eq_high":
+            mods["eq"]["high_shelf_db"] = -float(raw)
+            if float(raw) > 0.05:
+                mods["eq"]["enabled"] = True
+        elif key == "voice_sim":
+            mods["voice_sim"]["amount"] = float(raw)
+            mods["voice_sim"]["enabled"] = float(raw) > 0.5
+        else:
+            return
+        self.fx_rack_page.set_state(st, silent=True)
+        if self.engine is not None and hasattr(self.engine, "set_fx_rack_state"):
+            self.engine.set_fx_rack_state(st)
+
     def _capture_preset(self, name):
         if not name:
             return
@@ -4554,6 +4617,8 @@ class Studio(QMainWindow):
             self.lbl_dev_restart.setVisible(True)
 
     def _on_slider(self, key, raw):
+        if getattr(self, "_fx_syncing", False):
+            return
         if key in VOICE_PRESET_KEYS:
             self._remember_preset()
         if key == "pitch":
@@ -4563,6 +4628,7 @@ class Studio(QMainWindow):
         if key == "voice_sim":
             if self.engine is not None:
                 self.engine.set_voice_sim(raw / 100.0)
+            self._sync_slider_to_fx_rack(key, raw)
             return
         if key == "naturalness":
             if self.engine is not None and hasattr(self.engine, "set_naturalness"):
@@ -4571,7 +4637,10 @@ class Studio(QMainWindow):
         if key == "eq_high":
             if self.engine is not None:
                 self.engine.set_eq_high(raw)
+            self._sync_slider_to_fx_rack(key, raw)
             return
+        if key == "deess":
+            self._sync_slider_to_fx_rack(key, raw)
         if self.engine is not None and key in ("input_gain", "output_gain"):
             self.engine.set_gain(
                 self.sliders["input_gain"].value() / 100.0,
@@ -5237,6 +5306,13 @@ class Studio(QMainWindow):
                     self.sliders[key].setValue(int(value))
                 except Exception:
                     pass
+        if hasattr(self, "fx_rack_page") and self.fx_rack_page is not None:
+            if isinstance(data.get("fx_rack"), dict):
+                self.fx_rack_page.set_state(data["fx_rack"], silent=True)
+            else:
+                self._sync_slider_to_fx_rack("deess", self.sliders["deess"].value())
+                self._sync_slider_to_fx_rack("eq_high", self.sliders["eq_high"].value())
+                self._sync_slider_to_fx_rack("voice_sim", self.sliders["voice_sim"].value())
         self._sync_latency_preset()
 
     def _save_settings(self):
@@ -5268,6 +5344,7 @@ class Studio(QMainWindow):
             "pinned_models": self.pinned_models,
             "model_aliases": self.model_aliases,
             "extra_model_dirs": list(self.extra_model_dirs),
+            "fx_rack": self.fx_rack_page.get_state() if hasattr(self, "fx_rack_page") and self.fx_rack_page is not None else None,
             "theme": self.theme,
         }
         tmp = SETTINGS_PATH + ".tmp"
@@ -5343,6 +5420,8 @@ class Studio(QMainWindow):
             eng.set_muted(self.muted)
         eng.set_eq_high(self.sliders["eq_high"].value())
         eng.set_voice_sim(self.sliders["voice_sim"].value() / 100.0)
+        if hasattr(self, "fx_rack_page") and self.fx_rack_page is not None and hasattr(eng, "set_fx_rack_state"):
+            eng.set_fx_rack_state(self.fx_rack_page.get_state())
         if hasattr(eng, "set_naturalness") and "naturalness" in self.sliders:
             eng.set_naturalness(self.sliders["naturalness"].value() / 100.0)
         if hasattr(eng, "set_auto_gain") and hasattr(self, "chk_auto_gain"):
@@ -5519,6 +5598,8 @@ class Studio(QMainWindow):
                 )
             self.lbl_side_stat.setText("运行 · %d ms · 溢出 %d" % (st["delay_ms"], ov + uf))
             self._sync_mini_meta()
+            if hasattr(self, "fx_rack_page") and self.fx_rack_page is not None and self.fx_rack_page.isVisible():
+                self.fx_rack_page.update_meters(st.get("fx_meters") or {})
 
     # ---------- 自动更新、历史版本切换与本地备份回滚 ----------
     @staticmethod
@@ -5530,7 +5611,7 @@ class Studio(QMainWindow):
         self._save_settings()
 
     def _jump_to_update_card(self):
-        self._switch_page(1)
+        self._switch_page(2)
         if hasattr(self, "_device_scroll") and hasattr(self, "_update_card"):
             QTimer.singleShot(40, lambda: self._device_scroll.ensureWidgetVisible(self._update_card, 0, 24))
 

@@ -34,6 +34,7 @@ from tools.fast_rtrvc import (
     rvc_for_realtime,
 )
 from tools.file_io import read_text
+from tools.fx_rack import FxRack
 from tools.gtcrn_denoiser import GTCRNDenoiser, create_gtcrn_denoiser
 from tools.torchgate import TorchGate
 
@@ -329,6 +330,7 @@ class VoiceEngine:
         self.block_frame_16k = None
         self.crossfade_frame = None
         self.deesser = None
+        self.fx_rack = FxRack(samplerate=48000)
         self.extra_frame = None
         self.lookahead_frame = 0
         self.lookahead_frame_16k = 0
@@ -663,6 +665,7 @@ class VoiceEngine:
             "full_fp32": bool(getattr(rvc, "full_fp32", False)) if rvc is not None else False,
             "lookahead_ms": int(round(float(getattr(self.cfg, "lookahead_time", 0.0) or 0.0) * 1000)),
             "device": str(getattr(self.rvc_config, "device", "cpu")),
+            "fx_meters": self.fx_rack.get_meters() if getattr(self, "fx_rack", None) is not None else {},
             "device_label": self._describe_device(getattr(self.rvc_config, "device", "cpu")),
             **self.stats_snapshot(),
         }
@@ -993,9 +996,13 @@ class VoiceEngine:
             self.eq_high_db = max(0.0, db)
             self._eq_coeffs = None
             self._eq_zi = None
-
-
-
+        if getattr(self, "fx_rack", None) is not None:
+            st = self.fx_rack.get_state()
+            eq_m = st["modules"]["eq"]
+            eq_m["high_shelf_db"] = -self.eq_high_db
+            if self.eq_high_db > 0.05:
+                eq_m["enabled"] = True
+            self.fx_rack.set_state(st)
 
     def set_voice_sim(self, amount):
         """0..1：0=原始，1=接近语音软件（低通 8k + 高架 -2dB）。"""
@@ -1004,6 +1011,26 @@ class VoiceEngine:
         except Exception:
             v = 0.0
         self.voice_sim = max(0.0, min(1.0, v))
+        if getattr(self, "fx_rack", None) is not None:
+            self.fx_rack.update_module(
+                "voice_sim", amount=self.voice_sim * 100.0, enabled=(self.voice_sim > 0.001),
+            )
+
+    def set_fx_rack_state(self, raw_state):
+        """更新模块化效果机架顺序、开关与参数（运行中实时热生效）。"""
+        if getattr(self, "fx_rack", None) is None:
+            return None
+        return self.fx_rack.set_state(raw_state)
+
+    def get_fx_rack_state(self):
+        if getattr(self, "fx_rack", None) is None:
+            return None
+        return self.fx_rack.get_state()
+
+    def get_fx_meters(self):
+        if getattr(self, "fx_rack", None) is None:
+            return {}
+        return self.fx_rack.get_meters()
 
     def set_naturalness(self, amount):
         """0..1：实时真人自然度增强（去胸腔闷轰 + 语调微展 + 防男声低频恐怖谷托底 + 呼吸微观动态，0 延迟）。"""
@@ -1468,6 +1495,8 @@ class VoiceEngine:
             self.deesser_amount = v
             if getattr(self, "deesser", None) is not None:
                 self.deesser.set_amount(v)
+            if getattr(self, "fx_rack", None) is not None:
+                self.fx_rack.update_module("deesser", amount=float(v) * 100.0, enabled=(float(v) > 0.001))
         elif key == "naturalness":
             self.set_naturalness(v)
 
@@ -1753,6 +1782,8 @@ class VoiceEngine:
         self._last_fn = self.function
         self.deesser = DeEsser(self.cfg.samplerate)
         self.deesser.set_amount(self.deesser_amount)
+        if getattr(self, "fx_rack", None) is not None:
+            self.fx_rack.set_samplerate(self.cfg.samplerate)
         self.zc = self.cfg.samplerate // 100
         self.block_frame = (
             int(
@@ -1866,6 +1897,8 @@ class VoiceEngine:
             self.ai_denoiser = create_gtcrn_denoiser(threads=1)
         if self.ai_denoiser is not None:
             self.ai_denoiser.reset()
+        if getattr(self, "fx_rack", None) is not None:
+            self.fx_rack.reset()
             if self.cfg.I_noise_reduce:
                 self._log("输入降噪已启用 GTCRN 轻量 AI 降噪（16 kHz 因果流式）")
         elif self.cfg.I_noise_reduce:
@@ -2032,6 +2065,8 @@ class VoiceEngine:
             self._out_ring.clear()
         if self.ai_denoiser is not None:
             self.ai_denoiser.reset()
+        if getattr(self, "fx_rack", None) is not None:
+            self.fx_rack.reset()
         self.stat_running = False
         self.stop_audition()
         self.stop_audition_playback()
@@ -2198,6 +2233,9 @@ class VoiceEngine:
             indata = indata * self.input_gain
         indata = self._apply_noise_gate(indata)
         indata = self._apply_input_agc(indata)
+        if getattr(self, "fx_rack", None) is not None and getattr(self, "function", "vc") == "vc":
+            _sr_pre = max(8000, int(getattr(self.cfg, "samplerate", 48000) or 48000))
+            indata = self.fx_rack.process_pre(indata, sr=_sr_pre)
         block_rms = float(np.sqrt(np.mean(indata * indata) + 1e-12))
         thr_db = float(getattr(self.cfg, "threhold", -60))
         if thr_db > -60.0:
@@ -2447,14 +2485,15 @@ class VoiceEngine:
                     else:
                         y = np.zeros_like(y)
                         self._out_gate_gain = 0.0
-        if getattr(self, "deesser", None) is not None and self.deesser.amount > 0.001:
-            y = self.deesser.process(y)
         y = self._apply_dc_block(y)
-        y = self._apply_eq(y)
         if getattr(self, "output_gain", 1.0) != 1.0:
             y = y * self.output_gain
-        y = self._apply_voice_sim(y)
-        y = self._apply_limiter(y)
+        if cur_fn == "vc" and getattr(self, "fx_rack", None) is not None:
+            _sr_post = max(8000, int(getattr(self.cfg, "samplerate", 48000) or 48000))
+            y = self.fx_rack.process_post(y, sr=_sr_post)
+        else:
+            y = self._apply_limiter(y)
+        y = np.clip(y, -0.99, 0.99).astype(np.float32, copy=False)
         total_time = time.perf_counter() - start_time
         if self._running:
             self.stat_infer = int(infer_ms)
