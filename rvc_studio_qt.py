@@ -49,8 +49,8 @@ try:
         QThread, QTimer, QUrl, QVariantAnimation, Signal,
     )
     from PySide6.QtGui import (
-        QColor, QCursor, QDesktopServices, QFont, QIcon, QImage, QKeySequence, QPainter, QPainterPath,
-        QPalette, QPen, QPixmap, QPolygonF, QRadialGradient,
+        QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QIcon, QImage, QKeySequence, QPainter,
+        QPainterPath, QPalette, QPen, QPixmap, QPolygonF, QRadialGradient,
     )
     from PySide6.QtWidgets import (
         QAbstractItemView,
@@ -77,6 +77,7 @@ try:
         QRadioButton,
         QScrollArea,
         QSizeGrip,
+        QSizePolicy,
         QSlider,
         QStackedWidget,
         QSystemTrayIcon,
@@ -1479,6 +1480,41 @@ def field_row(label, widget, label_w=78):
     return row
 
 
+class ElidedLabel(QLabel):
+    """自动省略超长单行文本而不撑宽父布局（悬停显示完整内容）。"""
+
+    def __init__(self, text="", parent=None):
+        super().__init__(text, parent)
+        self._full_text = str(text or "")
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        self.setMinimumWidth(0)
+
+    def minimumSizeHint(self):
+        sh = super().minimumSizeHint()
+        return QSize(0, sh.height())
+
+    def setText(self, text):
+        self._full_text = str(text or "")
+        super().setText(self._full_text)
+        self.updateGeometry()
+        self.update()
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setFont(self.font())
+        p.setPen(self.palette().color(self.foregroundRole()))
+        r = self.contentsRect()
+        fm = QFontMetrics(self.font())
+        elided = fm.elidedText(self._full_text, Qt.ElideRight, max(0, r.width()))
+        if elided != self._full_text:
+            if self.toolTip() != self._full_text:
+                self.setToolTip(self._full_text)
+        elif self.toolTip() == self._full_text:
+            self.setToolTip("")
+        p.drawText(r, int(self.alignment()) | Qt.TextSingleLine, elided)
+        p.end()
+
+
 class WaveformWidget(QWidget):
     """滚动波形：镜像填充 + 自适应增益 + 网格。"""
 
@@ -2585,10 +2621,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.1.6")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.1.7")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.1.6"
+    APP_VERSION = "v3.1.7"
 
 
 _ORPHAN_STUDIO_WORKERS = []
@@ -2754,6 +2790,8 @@ class Studio(QMainWindow):
                 self.setObjectName("winRoot")
 
             def paintEvent(self, _ev):
+                if self._st.isMaximized():
+                    return
                 p = QPainter(self)
                 p.setRenderHint(QPainter.Antialiasing)
                 dark = (getattr(self._st, "theme", "light") == "dark")
@@ -2778,6 +2816,7 @@ class Studio(QMainWindow):
         outer = QVBoxLayout(root)
         outer.setContentsMargins(12, 12, 12, 12)
         outer.setSpacing(0)
+        self._outer_layout = outer
 
         shell_frame = QFrame()
         shell_frame.setObjectName("appShell")
@@ -3016,6 +3055,12 @@ class Studio(QMainWindow):
         b_min.setCursor(Qt.PointingHandCursor)
         b_min.setToolTip("最小化")
         b_min.clicked.connect(self.showMinimized)
+        self.btn_max = QPushButton("□")
+        self.btn_max.setObjectName("winCtrl")
+        self.btn_max.setFixedSize(28, 24)
+        self.btn_max.setCursor(Qt.PointingHandCursor)
+        self.btn_max.setToolTip("最大化")
+        self.btn_max.clicked.connect(self._toggle_maximize)
         b_cls = QPushButton("×")
         b_cls.setObjectName("winClose")
         b_cls.setFixedSize(28, 24)
@@ -3028,8 +3073,27 @@ class Studio(QMainWindow):
         lay.addSpacing(2)
         lay.addWidget(self.btn_mini)
         lay.addWidget(b_min)
+        lay.addWidget(self.btn_max)
         lay.addWidget(b_cls)
         return bar
+
+    def _toggle_maximize(self):
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+        self._sync_max_state()
+
+    def _sync_max_state(self):
+        mx = self.isMaximized()
+        if hasattr(self, "_outer_layout"):
+            m = 0 if mx else 12
+            self._outer_layout.setContentsMargins(m, m, m, m)
+        if hasattr(self, "btn_max"):
+            self.btn_max.setText("❐" if mx else "□")
+            self.btn_max.setToolTip("还原" if mx else "最大化")
+        if hasattr(self, "_shadow_root"):
+            self._shadow_root.update()
 
     def _toggle_theme(self):
         self._apply_theme("dark" if self.theme == "light" else "light", animate=True)
@@ -3142,14 +3206,69 @@ class Studio(QMainWindow):
             pop._theme_overlay = tov
             tov.start()
 
+    def changeEvent(self, event):
+        if event.type() == event.Type.WindowStateChange:
+            self._sync_max_state()
+        super().changeEvent(event)
+
+    def nativeEvent(self, eventType, message):
+        """Windows 无边框窗体四边/四角原生拖拽缩放（支持 4K 任意 DPI 缩放与多屏负坐标）。"""
+        if sys.platform == "win32" and not self.isMaximized() and eventType in (b"windows_generic_MSG", "windows_generic_MSG"):
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                msg = wintypes.MSG.from_address(int(message))
+                if msg.message == 0x0084:  # WM_NCHITTEST
+                    x = ctypes.c_short(msg.lParam & 0xFFFF).value
+                    y = ctypes.c_short((msg.lParam >> 16) & 0xFFFF).value
+                    rc = wintypes.RECT()
+                    if ctypes.windll.user32.GetWindowRect(int(msg.hWnd), ctypes.byref(rc)):
+                        dpr = max(1.0, float(self.devicePixelRatioF()))
+                        # 外缘 12px 投影 + 内缘 6px 抓手区，兼顾精准缩放与不误触内部按钮
+                        pad = int(round(18 * dpr))
+                        on_l = x < rc.left + pad
+                        on_r = x >= rc.right - pad
+                        on_t = y < rc.top + pad
+                        on_b = y >= rc.bottom - pad
+                        if on_t and on_l:
+                            return True, 13  # HTTOPLEFT
+                        if on_t and on_r:
+                            return True, 14  # HTTOPRIGHT
+                        if on_b and on_l:
+                            return True, 16  # HTBOTTOMLEFT
+                        if on_b and on_r:
+                            return True, 17  # HTBOTTOMRIGHT
+                        if on_l:
+                            return True, 10  # HTLEFT
+                        if on_r:
+                            return True, 11  # HTRIGHT
+                        if on_t:
+                            return True, 12  # HTTOP
+                        if on_b:
+                            return True, 15  # HTBOTTOM
+            except Exception:
+                pass
+        return super().nativeEvent(eventType, message)
+
     def resizeEvent(self, event):
         if getattr(self, "_theme_overlay", None) is not None:
             self._theme_overlay.abort()
             self._theme_overlay = None
         super().resizeEvent(event)
 
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton and event.position().y() <= 46:
+            self._toggle_maximize()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton and event.position().y() <= 68:
+            if self.isMaximized():
+                self.showNormal()
+                self._sync_max_state()
             self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             event.accept()
             return
@@ -4705,6 +4824,7 @@ class Studio(QMainWindow):
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         inner = QWidget()
+        inner.setMinimumWidth(0)
         lay = QVBoxLayout(inner)
         lay.setContentsMargins(20, 8, 20, 14)
         lay.setSpacing(14)
@@ -4722,7 +4842,7 @@ class Studio(QMainWindow):
         info.setSpacing(3)
         title_row = QHBoxLayout()
         title_row.setSpacing(8)
-        self.lbl_hero_model = QLabel("未选择模型")
+        self.lbl_hero_model = ElidedLabel("未选择模型")
         self.lbl_hero_model.setObjectName("heroModel")
         self.chip_status = QLabel("● 待机")
         self.chip_status.setObjectName("statusPill")
@@ -4737,7 +4857,7 @@ class Studio(QMainWindow):
         title_row.addWidget(self.chip_status)
         title_row.addWidget(self.lbl_hero_ptt)
         title_row.addStretch(1)
-        self.lbl_preset = QLabel("参数预设：自动保存")
+        self.lbl_preset = ElidedLabel("参数预设：自动保存")
         self.lbl_preset.setObjectName("sectionHint")
         info.addLayout(title_row)
         info.addWidget(self.lbl_preset)
@@ -4771,7 +4891,9 @@ class Studio(QMainWindow):
         self.index_combo = QComboBox()
         self.index_combo.setEditable(True)
         self.index_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.index_combo.setMinimumContentsLength(12)
+        self.index_combo.setMinimumContentsLength(8)
+        self.index_combo.setMinimumWidth(0)
+        self.index_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.index_combo.currentTextChanged.connect(self._on_index_changed)
         btn_idx = QPushButton("浏览")
         btn_idx.setObjectName("ghost")
@@ -6807,9 +6929,24 @@ _INSTANCE_LOCK = None
 
 def main():
     _install_crash_log()
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            try:
+                # 声明 Per-Monitor DPI Aware V2，避免 4K 150%/175% 缩放下系统位图拉伸导致文字发糊
+                ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+            except Exception:
+                try:
+                    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+                except Exception:
+                    pass
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Mavic.RVCStudio.v29")
+        except Exception:
+            pass
     try:
-        import ctypes
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Mavic.RVCStudio.v29")
+        QApplication.setHighDpiScaleFactorRoundingPolicy(
+            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+        )
     except Exception:
         pass
     app = QApplication(sys.argv)
@@ -6828,7 +6965,9 @@ def main():
     tick = make_tick_icon(os.path.join(tempfile.gettempdir(), "rvc_qt_tick_light.png"), T["TICK"])
     arrow = make_arrow_icon(os.path.join(tempfile.gettempdir(), "rvc_qt_arrow_light.png"), T["SECOND"])
     app.setStyleSheet(build_qss(T, tick, arrow))
-    app.setFont(QFont("Microsoft YaHei UI", 10))
+    font = QFont("Microsoft YaHei UI", 10)
+    font.setStyleStrategy(QFont.PreferAntialias)
+    app.setFont(font)
     win = Studio()
     win.show()
     sys.exit(app.exec())
