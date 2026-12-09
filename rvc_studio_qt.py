@@ -2621,10 +2621,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.1.7")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.1.8")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.1.7"
+    APP_VERSION = "v3.1.8"
 
 
 _ORPHAN_STUDIO_WORKERS = []
@@ -4186,8 +4186,15 @@ class Studio(QMainWindow):
         for cb in (self.in_combo, self.out_combo, self.monitor_combo):
             cb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
             cb.setMinimumContentsLength(16)
-        self.monitor_combo.setToolTip("主控台「试听」回放所用的耳机/音响（不经过虚拟麦、不发给队友）")
+        self.monitor_combo.setToolTip("实时监听（耳返）与主控台「试听」回放所用的耳机/音响（不经过虚拟麦、不发给队友）")
         self.monitor_combo.currentIndexChanged.connect(lambda _i: self._on_monitor_changed())
+        self.chk_live_monitor = QCheckBox("实时监听")
+        self.chk_live_monitor.setChecked(False)
+        self.chk_live_monitor.setCursor(Qt.PointingHandCursor)
+        self.chk_live_monitor.setToolTip(
+            "将变声后的实时输出同步送到监听设备（耳机耳返），不影响虚拟麦进游戏；请戴耳机开启以防回声"
+        )
+        self.chk_live_monitor.toggled.connect(self._on_live_monitor_toggled)
         self.btn_test_mon = QPushButton("测试声音")
         self.btn_test_mon.setObjectName("ghost")
         self.btn_test_mon.setCursor(Qt.PointingHandCursor)
@@ -4196,10 +4203,30 @@ class Studio(QMainWindow):
         mon_row = QHBoxLayout()
         mon_row.setSpacing(10)
         mon_row.addLayout(field_row("监听设备", self.monitor_combo), 1)
+        mon_row.addWidget(self.chk_live_monitor)
         mon_row.addWidget(self.btn_test_mon)
+
+        self.sl_mon_vol = QSlider(Qt.Horizontal)
+        self.sl_mon_vol.setRange(0, 150)
+        self.sl_mon_vol.setValue(100)
+        self.sl_mon_vol.setToolTip("实时监听（耳返）独立音量（0%–150%，不影响输出给队友的音量）")
+        self.lbl_mon_vol = QLabel("100%")
+        self.lbl_mon_vol.setObjectName("hint")
+        self.lbl_mon_vol.setFixedWidth(40)
+        self.lbl_mon_vol.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.sl_mon_vol.valueChanged.connect(self._on_monitor_volume_changed)
+        self.sl_mon_vol.sliderReleased.connect(self._save_settings)
+        mon_vol_wrap = QWidget()
+        mon_vol_row = QHBoxLayout(mon_vol_wrap)
+        mon_vol_row.setContentsMargins(0, 0, 0, 0)
+        mon_vol_row.setSpacing(10)
+        mon_vol_row.addWidget(self.sl_mon_vol, 1)
+        mon_vol_row.addWidget(self.lbl_mon_vol)
+
         card_lay.addLayout(field_row("输入设备", self.in_combo))
         card_lay.addLayout(field_row("输出设备", self.out_combo))
         card_lay.addLayout(mon_row)
+        card_lay.addLayout(field_row("监听音量", mon_vol_wrap))
 
         row = QHBoxLayout()
         row.setSpacing(14)
@@ -4273,8 +4300,8 @@ class Studio(QMainWindow):
 
     def _audition_tip_label(self):
         tlab = QLabel(
-            "· 试听小贴士：Voicemeeter 监听含全频直听+骨传导，游戏语音会做 ~8 kHz 编码压缩；"
-            "用主控台「试听」直接耳机回放（静音也能悄声自检），可配合「语音听感」提前模拟队友听到的音色。"
+            "· 监听与试听：勾选「实时监听」即可将变声输出同步耳返到耳机，同时虚拟麦正常进游戏（请戴耳机防回声）；"
+            "不想实时听延迟时也可用主控台「试听」录一段回放自检（静音态同样可用）。"
         )
         tlab.setObjectName("hint")
         tlab.setWordWrap(True)
@@ -4904,6 +4931,16 @@ class Studio(QMainWindow):
         self.btn_mute.setCursor(Qt.PointingHandCursor)
         self.btn_mute.setToolTip("一键静音 / 解除静音（支持全局热键）")
         self.btn_mute.clicked.connect(self._toggle_mute)
+        self.btn_live_mon = QPushButton("监听")
+        self.btn_live_mon.setObjectName("auditionBtn")
+        self.btn_live_mon.setCheckable(True)
+        self.btn_live_mon.setCursor(Qt.PointingHandCursor)
+        self.btn_live_mon.setToolTip("左键开关实时监听（耳机耳返，不影响虚拟麦）· 右键快速切换监听设备")
+        self.btn_live_mon.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.btn_live_mon.customContextMenuRequested.connect(
+            lambda pos: self._show_audition_menu(pos, anchor=self.btn_live_mon)
+        )
+        self.btn_live_mon.toggled.connect(self._on_live_monitor_toggled)
         self.btn_audition = QPushButton("试听")
         self.btn_audition.setObjectName("auditionBtn")
         self.btn_audition.setCursor(Qt.PointingHandCursor)
@@ -4943,6 +4980,7 @@ class Studio(QMainWindow):
             h_idx.addSpacing(4)
             h_idx.addWidget(vsep)
             h_idx.addSpacing(4)
+            h_idx.addWidget(self.btn_live_mon)
             h_idx.addWidget(self.btn_audition)
             self.btn_tools = QPushButton("工具 ▾")
             self.btn_tools.setObjectName("auditionBtn")
@@ -4955,6 +4993,7 @@ class Studio(QMainWindow):
         else:
             h_idx.addWidget(btn_idx)
             h_idx.addWidget(self.btn_mute)
+            h_idx.addWidget(self.btn_live_mon)
             h_idx.addWidget(self.btn_audition)
             h_idx.addWidget(self.btn_calibrate)
             h_idx.addWidget(self.btn_offline)
@@ -5628,16 +5667,61 @@ class Studio(QMainWindow):
         self.monitor_combo.setCurrentIndex(0)
 
     def _update_audition_tooltip(self):
-        if not hasattr(self, "btn_audition") or not hasattr(self, "monitor_combo"):
+        if not hasattr(self, "monitor_combo"):
             return
         disp = self.monitor_combo.currentText() or "自动"
-        self.btn_audition.setToolTip(
-            "试听回放（当前监听：%s）\n左键开始/回放（静音也能悄声自检）· 右键可快速切换监听设备" % disp
+        if hasattr(self, "btn_audition"):
+            self.btn_audition.setToolTip(
+                "试听回放（当前监听：%s）\n左键开始/回放（静音也能悄声自检）· 右键可快速切换监听设备" % disp
+            )
+        if hasattr(self, "btn_live_mon"):
+            vol = self.sl_mon_vol.value() if hasattr(self, "sl_mon_vol") else 100
+            st_txt = "已开启" if self.btn_live_mon.isChecked() else "已关闭"
+            self.btn_live_mon.setToolTip(
+                "实时监听 / 耳返（%s · 设备：%s · 音量 %d%%）\n左键一键开关（不影响虚拟麦进游戏）· 右键可切换监听设备"
+                % (st_txt, disp, vol)
+            )
+
+    def _sync_live_monitor_to_engine(self):
+        if self.engine is None or not hasattr(self.engine, "set_live_monitor"):
+            return
+        enabled = self.chk_live_monitor.isChecked() if hasattr(self, "chk_live_monitor") else False
+        mon = self._get_monitor_device()
+        host = self.host_combo.currentText() if hasattr(self, "host_combo") else ""
+        vol = (self.sl_mon_vol.value() / 100.0) if hasattr(self, "sl_mon_vol") else 1.0
+        self.engine.set_live_monitor(
+            enabled=enabled, preferred_name=mon, preferred_hostapi=host, gain=vol,
         )
 
     def _on_monitor_changed(self):
         self._update_audition_tooltip()
+        self._sync_live_monitor_to_engine()
         self._save_settings()
+
+    def _on_live_monitor_toggled(self, checked):
+        on = bool(checked)
+        if hasattr(self, "chk_live_monitor") and self.chk_live_monitor.isChecked() != on:
+            self.chk_live_monitor.blockSignals(True)
+            self.chk_live_monitor.setChecked(on)
+            self.chk_live_monitor.blockSignals(False)
+        if hasattr(self, "btn_live_mon"):
+            if self.btn_live_mon.isChecked() != on:
+                self.btn_live_mon.blockSignals(True)
+                self.btn_live_mon.setChecked(on)
+                self.btn_live_mon.blockSignals(False)
+            self.btn_live_mon.setText("监听中" if on else "监听")
+            set_widget_prop(self.btn_live_mon, "state", "rec" if on else "idle")
+        self._update_audition_tooltip()
+        self._sync_live_monitor_to_engine()
+        self._save_settings()
+
+    def _on_monitor_volume_changed(self, value):
+        val = max(0, min(150, int(value)))
+        if hasattr(self, "lbl_mon_vol"):
+            self.lbl_mon_vol.setText("%d%%" % val)
+        if self.engine is not None and hasattr(self.engine, "set_live_monitor"):
+            self.engine.set_live_monitor(gain=val / 100.0)
+        self._update_audition_tooltip()
 
     def _test_monitor_device(self):
         mon = self._get_monitor_device()
@@ -5656,7 +5740,7 @@ class Studio(QMainWindow):
             return
         self.append_log("引擎加载中，请稍候 2 秒再试测试音")
 
-    def _show_audition_menu(self, pos):
+    def _show_audition_menu(self, pos, anchor=None):
         if not hasattr(self, "monitor_combo") or self.monitor_combo.count() == 0:
             return
         menu = _style_popup_menu(QMenu(self))
@@ -5671,7 +5755,8 @@ class Studio(QMainWindow):
         menu.addSeparator()
         a_test = menu.addAction("▶  播放监听测试音")
         a_test.triggered.connect(self._test_monitor_device)
-        menu.exec(self.btn_audition.mapToGlobal(pos))
+        target = anchor if anchor is not None else self.btn_audition
+        menu.exec(target.mapToGlobal(pos))
 
     def _reset_audition_ui(self):
         self._audition_state = "idle"
@@ -6108,7 +6193,28 @@ class Studio(QMainWindow):
             self.monitor_combo.blockSignals(True)
             self._set_monitor_device(data.get("monitor_device"))
             self.monitor_combo.blockSignals(False)
-            self._update_audition_tooltip()
+        if hasattr(self, "sl_mon_vol"):
+            try:
+                mvol = max(0, min(150, int(data.get("monitor_volume", 100))))
+            except Exception:
+                mvol = 100
+            self.sl_mon_vol.blockSignals(True)
+            self.sl_mon_vol.setValue(mvol)
+            self.sl_mon_vol.blockSignals(False)
+            if hasattr(self, "lbl_mon_vol"):
+                self.lbl_mon_vol.setText("%d%%" % mvol)
+        live_mon_on = bool(data.get("live_monitor", False))
+        if hasattr(self, "chk_live_monitor"):
+            self.chk_live_monitor.blockSignals(True)
+            self.chk_live_monitor.setChecked(live_mon_on)
+            self.chk_live_monitor.blockSignals(False)
+        if hasattr(self, "btn_live_mon"):
+            self.btn_live_mon.blockSignals(True)
+            self.btn_live_mon.setChecked(live_mon_on)
+            self.btn_live_mon.blockSignals(False)
+            self.btn_live_mon.setText("监听中" if live_mon_on else "监听")
+            set_widget_prop(self.btn_live_mon, "state", "rec" if live_mon_on else "idle")
+        self._update_audition_tooltip()
         self.rb_sr_model.setChecked(data.get("sr_type") == "sr_model")
         self.rb_sr_dev.setChecked(data.get("sr_type") != "sr_model")
         f0 = data.get("f0method", "rmvpe")
@@ -6181,6 +6287,8 @@ class Studio(QMainWindow):
             "input": self.in_combo.currentText(),
             "output": self.out_combo.currentText(),
             "monitor_device": self._get_monitor_device(),
+            "live_monitor": self.chk_live_monitor.isChecked() if hasattr(self, "chk_live_monitor") else False,
+            "monitor_volume": self.sl_mon_vol.value() if hasattr(self, "sl_mon_vol") else 100,
             "sr_type": "sr_model" if self.rb_sr_model.isChecked() else "sr_device",
             "f0method": "pm" if self.rb_pm.isChecked() else ("fcpe" if self.rb_fcpe.isChecked() else "rmvpe"),
             "show_scope": self.chk_scope.isChecked(),
@@ -6291,6 +6399,7 @@ class Studio(QMainWindow):
             eng.set_auto_gain(self.chk_auto_gain.isChecked())
         eng.set_gain(self.sliders["input_gain"].value() / 100.0,
                      self.sliders["output_gain"].value() / 100.0)
+        self._sync_live_monitor_to_engine()
         self._active_route = (
             values["sg_hostapi"],
             values["sg_input_device"],

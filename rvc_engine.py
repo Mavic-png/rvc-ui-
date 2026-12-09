@@ -312,6 +312,22 @@ class VoiceEngine:
         self._audition_max_samples = 0
         self._audition_stop = threading.Event()
         self._audition_thread = None
+        # ---- 实时监听（耳返）独立辅助输出流 ----
+        self.live_monitor_enabled = False
+        self.live_monitor_gain = 1.0
+        self._mon_pref_name = ""
+        self._mon_pref_hostapi = ""
+        self._mon_lock = threading.Lock()
+        self._mon_stream = None
+        self._mon_ring = None
+        self._mon_sr = 48000
+        self._mon_src_sr = 48000
+        self._mon_cb_buf = np.zeros(480, dtype=np.float32)
+        self._mon_last_sample = 0.0
+        self._mon_underrun = False
+        self._mon_gain_cur = 1.0
+        self._mon_paused_by_audition = False
+        self._mon_device_label = ""
         self._faulted = False
         self.cuda_faulted = False
         self.last_error = None
@@ -752,6 +768,7 @@ class VoiceEngine:
         if t is not None and t.is_alive() and t is not threading.current_thread():
             t.join(timeout=1.0)
         self._audition_thread = None
+        self._mon_paused_by_audition = False
 
     @staticmethod
     def _is_virtual_cable(name):
@@ -876,6 +893,7 @@ class VoiceEngine:
             return False
         arr = np.clip(arr, -0.98, 0.98)
         self._audition_stop.clear()
+        self._mon_paused_by_audition = True
         peak_db = 20.0 * float(np.log10(max(peak, 1e-6)))
         primary = cands[0]
 
@@ -949,6 +967,7 @@ class VoiceEngine:
                     last_exc = "%s [%s]: %s" % (dev_name, api_name, exc)
             if not played:
                 err = last_exc or "监听设备打开失败"
+            self._mon_paused_by_audition = False
             if on_done:
                 try:
                     on_done(err)
@@ -982,6 +1001,204 @@ class VoiceEngine:
             preferred_hostapi=preferred_hostapi, exclude_name=exclude_name,
             on_done=on_done,
         )
+
+    def set_live_monitor(self, enabled=None, preferred_name=None, preferred_hostapi=None, gain=None):
+        """配置并热切换实时监听（耳返）独立辅助输出流，不阻塞主虚拟麦输出。"""
+        need_restart = False
+        if gain is not None:
+            self.live_monitor_gain = max(0.0, min(1.5, float(gain)))
+        if preferred_name is not None:
+            new_pref = str(preferred_name or "").strip()
+            if new_pref != self._mon_pref_name:
+                self._mon_pref_name = new_pref
+                need_restart = True
+        if preferred_hostapi is not None:
+            new_host = str(preferred_hostapi or "").strip()
+            if new_host != self._mon_pref_hostapi:
+                self._mon_pref_hostapi = new_host
+                need_restart = True
+        if enabled is not None:
+            new_en = bool(enabled)
+            if new_en != self.live_monitor_enabled:
+                self.live_monitor_enabled = new_en
+                need_restart = True
+        if not self._running:
+            return
+        if not self.live_monitor_enabled:
+            self.stop_live_monitor()
+        elif need_restart or self._mon_stream is None:
+            self.stop_live_monitor()
+            self.start_live_monitor()
+
+    def _is_same_as_main_output(self, dev_name):
+        main_out = (getattr(self.cfg, "sg_output_device", "") or "").strip()
+        dn = (dev_name or "").strip()
+        if not main_out or not dn:
+            return False
+        return dn == main_out or dn.startswith(main_out) or main_out.startswith(dn)
+
+    def start_live_monitor(self):
+        """启动独立实时监听输出流（WASAPI 优先 + 自动回退 + 同设备防回声跳过）。"""
+        with self._mon_lock:
+            if self._mon_stream is not None:
+                return True
+            main_out = (getattr(self.cfg, "sg_output_device", "") or "").strip()
+            host = self._mon_pref_hostapi or (getattr(self.cfg, "sg_hostapi", "") or "")
+            cands = self.resolve_monitor_candidates(
+                preferred_name=self._mon_pref_name,
+                preferred_hostapi=host,
+                exclude_name=main_out,
+            )
+            if not cands:
+                self._log("实时监听：未找到可用的耳机/扬声器输出设备")
+                return False
+            if self._is_same_as_main_output(cands[0][1]):
+                self._log("实时监听：当前监听设备与主输出设备相同，已跳过双开以避免回声")
+                return False
+            src_sr = max(8000, int(getattr(self.cfg, "samplerate", 48000) or 48000))
+            last_exc = ""
+            for dev_idx, dev_name, dev_sr, api_name in cands[:4]:
+                if self._is_same_as_main_output(dev_name):
+                    continue
+                try:
+                    mon_sr = max(8000, int(dev_sr or 48000))
+                    mon_block = max(64, mon_sr // 100)  # 10 ms 回调块
+                    max_out = max(1, int(sd.query_devices(dev_idx)["max_output_channels"]))
+                    ch_tries = []
+                    for _c in (min(2, max_out), max_out, 1):
+                        if 1 <= _c <= max_out and _c not in ch_tries:
+                            ch_tries.append(_c)
+                    ring = _AudioRingBuffer(max(4 * mon_block, int(0.4 * mon_sr)))
+                    ring.write(np.zeros(max(mon_block, int(0.02 * mon_sr)), dtype=np.float32))
+                    self._mon_src_sr = src_sr
+                    self._mon_sr = mon_sr
+                    self._mon_ring = ring
+                    self._mon_cb_buf = np.zeros(mon_block, dtype=np.float32)
+                    self._mon_last_sample = 0.0
+                    self._mon_underrun = False
+                    self._mon_gain_cur = float(self.live_monitor_gain)
+                    st = None
+                    open_err = None
+                    for cand_ch in ch_tries:
+                        try:
+                            st = sd.OutputStream(
+                                device=dev_idx, samplerate=mon_sr, channels=cand_ch,
+                                dtype="float32", blocksize=mon_block,
+                                callback=self._monitor_callback,
+                            )
+                            break
+                        except Exception as _oe:  # noqa: BLE001
+                            open_err = _oe
+                    if st is None:
+                        raise open_err or RuntimeError("无法打开实时监听流")
+                    st.start()
+                    self._mon_stream = st
+                    self._mon_device_label = "%s [%s]" % (dev_name, api_name)
+                    self._log("实时监听已开启（%s · %d Hz）", self._mon_device_label, mon_sr)
+                    return True
+                except Exception as exc:  # noqa: BLE001
+                    last_exc = "%s [%s]: %s" % (dev_name, api_name, exc)
+                    self._mon_ring = None
+            self._log("实时监听开启失败：%s", last_exc or "无可用监听设备")
+            return False
+
+    def stop_live_monitor(self):
+        """安全停止并关闭实时监听辅助流。"""
+        with self._mon_lock:
+            st, self._mon_stream = self._mon_stream, None
+            ring, self._mon_ring = self._mon_ring, None
+            was_active = bool(self._mon_device_label)
+            self._mon_device_label = ""
+        if st is not None:
+            try:
+                st.abort()
+            except Exception:
+                pass
+            try:
+                st.close()
+            except Exception:
+                pass
+        if ring is not None:
+            ring.clear()
+        if was_active and self._running:
+            self._log("实时监听已关闭")
+
+    def _push_live_monitor(self, y_mono):
+        """将主回调产出的单声道帧异步推入监听环形缓冲（含跨采样率轻量重采样与时钟漂移追帧）。"""
+        ring = self._mon_ring
+        if ring is None or self._mon_stream is None or self._mon_paused_by_audition:
+            return
+        src_sr = self._mon_src_sr
+        dst_sr = self._mon_sr
+        if src_sr != dst_sr and y_mono.size > 1:
+            n_out = max(1, int(round(y_mono.size * float(dst_sr) / float(src_sr))))
+            sig = np.interp(
+                np.linspace(0.0, y_mono.size - 1, n_out, dtype=np.float32),
+                np.arange(y_mono.size, dtype=np.float32),
+                y_mono,
+            ).astype(np.float32, copy=False)
+        else:
+            sig = y_mono
+        ring.write(sig)
+        # 防止主输出声卡与耳机声卡硬件时钟微小差异导致延迟持续堆积（上限 ~90ms，回落至 ~35ms）
+        max_keep = max(1024, int(0.090 * dst_sr))
+        if ring.available > max_keep:
+            ring.trim_to(max(512, int(0.035 * dst_sr)))
+
+    def _monitor_callback(self, outdata, frames, times, status):
+        """独立实时监听 10 ms 回调：读取监听缓冲、平滑音量与防咔哒淡入淡出。"""
+        try:
+            ring = self._mon_ring
+            if ring is None or not self._running or self._faulted:
+                outdata.fill(0.0)
+                return
+            if self._mon_cb_buf.shape[0] != frames:
+                self._mon_cb_buf = np.zeros(frames, dtype=np.float32)
+            buf = self._mon_cb_buf
+            got = ring.read_into(buf)
+            if got < frames:
+                fade_start = float(buf[got - 1]) if got > 0 else float(self._mon_last_sample)
+                fade_n = min(64, frames - got)
+                if fade_n > 0 and abs(fade_start) > 1e-5:
+                    if fade_n == 64:
+                        np.multiply(self._fade_out_64, fade_start, out=buf[got : got + 64])
+                    else:
+                        buf[got : got + fade_n] = np.linspace(
+                            fade_start, 0.0, fade_n, dtype=np.float32
+                        )
+                self._mon_underrun = True
+            elif self._mon_underrun:
+                fade_n = min(64, frames)
+                if fade_n == 64:
+                    buf[:64] *= self._fade_in_64
+                elif fade_n > 0:
+                    buf[:fade_n] *= np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+                self._mon_underrun = False
+            self._mon_last_sample = float(buf[-1]) if frames > 0 else 0.0
+
+            target_g = 0.0 if self._mon_paused_by_audition else float(self.live_monitor_gain)
+            prev_g = float(self._mon_gain_cur)
+            if abs(target_g - prev_g) > 1e-4:
+                buf *= np.linspace(prev_g, target_g, frames, dtype=np.float32)
+                self._mon_gain_cur = target_g
+            elif target_g < 1e-4:
+                buf.fill(0.0)
+            elif abs(target_g - 1.0) > 1e-4:
+                buf *= target_g
+            np.clip(buf, -0.98, 0.98, out=buf)
+
+            if outdata.ndim == 1:
+                outdata[:] = buf
+            elif outdata.shape[1] <= 2:
+                outdata[:] = buf[:, None]
+            else:
+                outdata[:, :2] = buf[:, None]
+                outdata[:, 2:] = 0.0
+        except Exception:
+            try:
+                outdata.fill(0.0)
+            except Exception:
+                pass
 
     def set_scope(self, enabled):
         self.show_scope = bool(enabled)
@@ -2101,6 +2318,8 @@ class VoiceEngine:
                 self._log("多声道输出兼容已启用（%d 声道设备：人声映射至前左/前右，环绕与低音炮声道静音）", out_ch)
         except Exception:
             pass
+        if self.live_monitor_enabled:
+            self.start_live_monitor()
 
     def stop_stream(self):
         stream, self.stream = self.stream, None
@@ -2131,6 +2350,7 @@ class VoiceEngine:
         if getattr(self, "fx_rack", None) is not None:
             self.fx_rack.reset()
         self.stat_running = False
+        self.stop_live_monitor()
         self.stop_audition()
         self.stop_audition_playback()
         self.in_rms_last = 0.0
@@ -2221,6 +2441,10 @@ class VoiceEngine:
             else:
                 outdata[:, :2] = y_out[:, None]
                 outdata[:, 2:] = 0.0
+
+            # 若开启了实时监听（耳返），异步送入耳机监听缓冲（不阻塞主输出）
+            if self._mon_stream is not None and not self._mon_paused_by_audition:
+                self._push_live_monitor(y_out)
 
             ig = float(getattr(self, "input_gain", 1.0) or 1.0)
             inv_n = 1.0 / float(max(1, frames))
