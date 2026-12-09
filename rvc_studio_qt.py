@@ -2621,10 +2621,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.1.8")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.1.9")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.1.8"
+    APP_VERSION = "v3.1.9"
 
 
 _ORPHAN_STUDIO_WORKERS = []

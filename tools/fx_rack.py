@@ -304,6 +304,22 @@ def _biquad_peaking(fc, gain_db, q, sr):
     return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
 
 
+def _biquad_low_shelf(fc, gain_db, slope, sr):
+    fc = max(40.0, min(float(fc), sr * 0.45))
+    a = 10.0 ** (float(gain_db) / 40.0)
+    w0 = 2.0 * math.pi * fc / float(sr)
+    cos_w, sin_w = math.cos(w0), math.sin(w0)
+    alpha = sin_w / 2.0 * math.sqrt(max(1e-6, (a + 1.0 / a) * (1.0 / max(0.1, float(slope)) - 1.0) + 2.0))
+    sq = 2.0 * math.sqrt(a) * alpha
+    b0 = a * ((a + 1.0) - (a - 1.0) * cos_w + sq)
+    b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w)
+    b2 = a * ((a + 1.0) - (a - 1.0) * cos_w - sq)
+    a0 = (a + 1.0) + (a - 1.0) * cos_w + sq
+    a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cos_w)
+    a2 = (a + 1.0) + (a - 1.0) * cos_w - sq
+    return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
+
+
 def _biquad_high_shelf(fc, gain_db, slope, sr):
     fc = max(200.0, min(float(fc), sr * 0.45))
     a = 10.0 ** (float(gain_db) / 40.0)
@@ -576,19 +592,19 @@ class _VocalEQNode:
 
 
 class _ExciterNode:
-    """高频空气感激励器（Aphex 原理：高通提取 + 轻柔偶次谐波饱和 + 去直流回混）。"""
+    """高频空气感激励器（防混叠偶次谐波：带限基频 -> 平滑偶次谐波 -> 高通回混，无相移凹陷）。"""
 
     def __init__(self, sr):
         self.sr = max(8000, int(sr))
         self._sig = None
-        self._hp_sos = None
-        self._hp_zi = None
+        self._src_sos = None
+        self._src_zi = None
         self._post_sos = None
         self._post_zi = None
 
     def reset(self):
-        if self._hp_sos is not None:
-            self._hp_zi = np.zeros((self._hp_sos.shape[0], 2), dtype=np.float64)
+        if self._src_sos is not None:
+            self._src_zi = np.zeros((self._src_sos.shape[0], 2), dtype=np.float64)
         if self._post_sos is not None:
             self._post_zi = np.zeros((self._post_sos.shape[0], 2), dtype=np.float64)
 
@@ -600,14 +616,18 @@ class _ExciterNode:
         self._sig = sig
         self.sr = int(sr)
         nyq = sr * 0.5
-        f_hi = max(1200.0, min(float(fc), nyq * 0.85))
-        new_hp = butter(2, f_hi, btype="highpass", fs=sr, output="sos")
-        new_post = butter(2, [f_hi, min(14000.0, nyq * 0.92)], btype="bandpass", fs=sr, output="sos")
-        if sr_changed or self._hp_zi is None or self._hp_zi.shape[0] != new_hp.shape[0]:
-            self._hp_zi = np.zeros((new_hp.shape[0], 2), dtype=np.float64)
+        f_hi = max(1800.0, min(float(fc), nyq * 0.72))
+        # 基频提取严格限制在 Nyquist * 0.44 以下，确保 2 次谐波不越过奈奎斯特产生混叠电音
+        f_src_lo = max(600.0, min(f_hi * 0.48, nyq * 0.30))
+        f_src_hi = max(f_src_lo + 400.0, min(f_hi * 0.95, nyq * 0.44))
+        f_out_hi = max(f_hi + 600.0, min(15000.0, nyq * 0.90))
+        new_src = butter(2, [f_src_lo, f_src_hi], btype="bandpass", fs=sr, output="sos")
+        new_post = butter(2, [f_hi, f_out_hi], btype="bandpass", fs=sr, output="sos")
+        if sr_changed or self._src_zi is None or self._src_zi.shape[0] != new_src.shape[0]:
+            self._src_zi = np.zeros((new_src.shape[0], 2), dtype=np.float64)
         if sr_changed or self._post_zi is None or self._post_zi.shape[0] != new_post.shape[0]:
             self._post_zi = np.zeros((new_post.shape[0], 2), dtype=np.float64)
-        self._hp_sos = new_hp
+        self._src_sos = new_src
         self._post_sos = new_post
 
     def process(self, x, params, sr):
@@ -617,11 +637,12 @@ class _ExciterNode:
         self._rebuild(float(params.get("freq_hz", 4500.0)), sr)
         drive = max(1.0, float(params.get("drive", 2.0)))
         x64 = np.asarray(x, dtype=np.float64)
-        hi, self._hp_zi = sosfilt(self._hp_sos, x64, zi=self._hp_zi)
-        # 偶次+奇次柔和谐波生成，再带通清理混叠/直流
-        sat = np.tanh(hi * drive) + 0.25 * (hi * hi * drive)
-        harm, self._post_zi = sosfilt(self._post_sos, sat - hi, zi=self._post_zi)
-        return (x64 + (0.45 * amt) * harm).astype(np.float32)
+        src, self._src_zi = sosfilt(self._src_sos, x64, zi=self._src_zi)
+        # C1 平滑纯偶次谐波发生器（无线性基频泄漏，不与干声产生分频点相位抵消）
+        u = src * (0.65 * drive)
+        even = (u * u) / (np.abs(u) + 0.12)
+        harm, self._post_zi = sosfilt(self._post_sos, even, zi=self._post_zi)
+        return (x64 + (0.38 * amt) * harm).astype(np.float32)
 
 
 class _WarmthNode:
@@ -766,24 +787,25 @@ class _SchroederReverbNode:
             wet_in = delayed
 
         decay_s = max(0.08, float(params.get("decay_s", 0.22)))
-        damp = 0.28
+        damp = 0.42
         wet_sum = np.zeros(n, dtype=np.float64)
         for ci, d in enumerate(self.comb_delays):
-            g = min(0.96, 10.0 ** (-3.0 * float(d) / (float(self.sr) * decay_s)))
+            g = min(0.95, 10.0 ** (-3.0 * float(d) / (float(self.sr) * decay_s)))
             buf, pos, zi = self.comb_bufs[ci], self.comb_pos[ci], self.comb_lp_zi[ci]
+            sign = 1.0 if (ci % 2 == 0) else -1.0
             i = 0
             while i < n:
                 step = min(n - i, d)
                 del_s = _ring_read(buf, pos, step)
                 flt, zi = lfilter([1.0 - damp], [1.0, -damp], del_s, zi=zi)
-                out_c = wet_in[i:i + step] + g * flt
-                _ring_write(buf, pos, out_c)
-                wet_sum[i:i + step] += out_c
+                _ring_write(buf, pos, wet_in[i:i + step] + g * flt)
+                # 仅累加延迟后的反射信号（绝不直通 wet_in），并正负交替抵消梳状共模峰
+                wet_sum[i:i + step] += sign * del_s
                 pos = (pos + step) % d
                 i += step
             self.comb_pos[ci], self.comb_lp_zi[ci] = pos, zi
 
-        diff = wet_sum * (1.0 / float(len(self.comb_delays)))
+        diff = wet_sum * (1.25 / math.sqrt(float(len(self.comb_delays))))
         for ai, d in enumerate(self.ap_delays):
             buf, pos = self.ap_bufs[ai], self.ap_pos[ai]
             out_ap = np.empty(n, dtype=np.float64)
@@ -879,53 +901,8 @@ class _DelayNode:
 
 
 class _ChorusNode:
-    """向量化微调制双轨人声合唱（分数延迟线性插值，零延迟且音色顺滑）。"""
+    """单声道安全微调制人声加厚（Haas 区间三相位分散 + 220–4200 Hz 柔化湿声，去单声道 Flanger 金属电音感）。"""
 
-    def __init__(self, sr):
-        self.sr = 0
-        self._init_sr(sr)
-
-    def _init_sr(self, sr):
-        sr = max(8000, int(sr))
-        if sr == self.sr:
-            return
-        self.sr = sr
-        self.hist_len = max(512, int(round(0.04 * sr)))
-        self.reset()
-
-    def reset(self):
-        self.hist = np.zeros(self.hist_len, dtype=np.float64)
-        self.phase = 0.0
-
-    def process(self, x, params, sr):
-        mix = float(params.get("mix_pct", 0.0)) / 100.0
-        if mix <= 0.001 or x.size == 0:
-            return x
-        self._init_sr(sr)
-        rate = max(0.1, float(params.get("rate_hz", 0.8)))
-        depth_s = max(0.5, min(10.0, float(params.get("depth_ms", 3.0)))) * 0.001 * self.sr
-        base_d = max(depth_s + 2.0, 0.012 * self.sr)
-        x64 = np.asarray(x, dtype=np.float64)
-        n = x64.shape[0]
-        ext = np.concatenate((self.hist, x64))
-        idx = np.arange(n, dtype=np.float64)
-        ph = self.phase + 2.0 * math.pi * rate * idx / float(self.sr)
-        self.phase = float((self.phase + 2.0 * math.pi * rate * n / float(self.sr)) % (2.0 * math.pi))
-        # 双相位反相声部叠加，加厚且不偏音
-        d1 = base_d + depth_s * np.sin(ph)
-        d2 = (base_d * 1.23) + (depth_s * 0.85) * np.sin(ph + 2.094)
-        base_pos = float(self.hist_len) + idx
-        def _tap(delay_arr):
-            rp = np.clip(base_pos - delay_arr, 0.0, float(ext.shape[0] - 2))
-            i0 = rp.astype(np.int64)
-            fr = rp - i0
-            return ext[i0] * (1.0 - fr) + ext[i0 + 1] * fr
-        wet = 0.5 * (_tap(d1) + _tap(d2))
-        self.hist = ext[-self.hist_len:].copy()
-        return ((1.0 - mix * 0.5) * x64 + mix * wet).astype(np.float32)
-
-
-class _VoiceSimNode:
     def __init__(self, sr):
         self.sr = 0
         self._init_sr(sr)
@@ -936,24 +913,90 @@ class _VoiceSimNode:
             return
         self.sr = sr
         nyq = sr * 0.5
-        self.bp = butter(2, [min(320.0, nyq * 0.2), min(3400.0, nyq * 0.85)], btype="bandpass", fs=sr, output="sos")
-        self.pres = _biquad_peaking(1800.0, 2.5, 1.2, sr)
+        self.hist_len = max(1024, int(round(0.06 * sr)))
+        # 仅对湿声保留中频主体，避免单声道高频梳状金属味与低频抵消
+        self.wet_bp = butter(2, [min(220.0, nyq * 0.2), min(4200.0, nyq * 0.8)], btype="bandpass", fs=sr, output="sos")
         self.reset()
 
     def reset(self):
-        self.bp_zi = np.zeros((self.bp.shape[0], 2), dtype=np.float64)
-        self.pr_zi = np.zeros((self.pres.shape[0], 2), dtype=np.float64)
+        self.hist = np.zeros(self.hist_len, dtype=np.float64)
+        self.wet_bp_zi = np.zeros((self.wet_bp.shape[0], 2), dtype=np.float64)
+        self.phase = 0.0
+
+    def process(self, x, params, sr):
+        mix = float(params.get("mix_pct", 0.0)) / 100.0
+        if mix <= 0.001 or x.size == 0:
+            return x
+        self._init_sr(sr)
+        rate = max(0.1, float(params.get("rate_hz", 0.8)))
+        # 限制单声道调制深度防止颤音/电子感，落在 19–28 ms 哈斯自然加厚区
+        depth_s = max(0.3, min(4.5, float(params.get("depth_ms", 3.0)) * 0.55)) * 0.001 * self.sr
+        base_d = max(depth_s + 4.0, 0.019 * self.sr)
+        x64 = np.asarray(x, dtype=np.float64)
+        n = x64.shape[0]
+        ext = np.concatenate((self.hist, x64))
+        idx = np.arange(n, dtype=np.float64)
+        ph = self.phase + 2.0 * math.pi * rate * idx / float(self.sr)
+        self.phase = float((self.phase + 2.0 * math.pi * rate * n / float(self.sr)) % (2.0 * math.pi))
+        # 三相位非对称延迟抽头分散梳状峰谷
+        d1 = base_d + depth_s * np.sin(ph)
+        d2 = (base_d * 1.27) + (depth_s * 0.85) * np.sin(ph + 2.0944)
+        d3 = (base_d * 1.51) + (depth_s * 0.72) * np.sin(ph + 4.1888)
+        base_pos = float(self.hist_len) + idx
+
+        def _tap(delay_arr):
+            rp = np.clip(base_pos - delay_arr, 0.0, float(ext.shape[0] - 2))
+            i0 = rp.astype(np.int64)
+            fr = rp - i0
+            return ext[i0] * (1.0 - fr) + ext[i0 + 1] * fr
+
+        wet_raw = (_tap(d1) - 0.85 * _tap(d2) + 0.75 * _tap(d3)) * 0.42
+        wet, self.wet_bp_zi = sosfilt(self.wet_bp, wet_raw, zi=self.wet_bp_zi)
+        self.hist = ext[-self.hist_len:].copy()
+        return (x64 + (0.58 * mix) * wet).astype(np.float32)
+
+
+class _VoiceSimNode:
+    """串联参数化语音听感修饰（无干湿并联带通相位抵消，平滑过渡到语音频响与暖饱和）。"""
+
+    def __init__(self, sr):
+        self.sr = max(8000, int(sr))
+        self._sig = None
+        self._sos = None
+        self._zi = None
+
+    def reset(self):
+        if self._sos is not None:
+            self._zi = np.zeros((self._sos.shape[0], 2), dtype=np.float64)
+
+    def _rebuild(self, mix, sr):
+        sr = max(8000, int(sr))
+        q_mix = round(float(mix), 2)
+        sig = (sr, q_mix)
+        if sig == self._sig:
+            return
+        sr_changed = (sr != self.sr)
+        self._sig = sig
+        self.sr = sr
+        new_sos = np.vstack([
+            _biquad_low_shelf(300.0, -12.0 * q_mix, 0.707, sr),
+            _biquad_peaking(1800.0, 2.5 * q_mix, 1.1, sr),
+            _biquad_high_shelf(3800.0, -12.0 * q_mix, 0.707, sr),
+        ])
+        if sr_changed or self._zi is None or self._zi.shape[0] != new_sos.shape[0]:
+            self._zi = np.zeros((new_sos.shape[0], 2), dtype=np.float64)
+        self._sos = new_sos
 
     def process(self, x, params, sr):
         mix = float(params.get("amount", 0.0)) / 100.0
         if mix <= 0.001 or x.size == 0:
             return x
-        self._init_sr(sr)
+        self._rebuild(mix, sr)
         x64 = np.asarray(x, dtype=np.float64)
-        w, self.bp_zi = sosfilt(self.bp, x64, zi=self.bp_zi)
-        w, self.pr_zi = sosfilt(self.pres, w, zi=self.pr_zi)
-        w = np.tanh(w * 1.25) / 1.25
-        return ((1.0 - mix) * x64 + mix * w).astype(np.float32)
+        y, self._zi = sosfilt(self._sos, x64, zi=self._zi)
+        drv = 1.0 + 0.35 * mix
+        y = np.tanh(y * drv) / math.tanh(drv)
+        return y.astype(np.float32)
 
 
 class FxRack:
