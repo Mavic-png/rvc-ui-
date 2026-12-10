@@ -637,27 +637,42 @@ class FastRVC(rvc_for_realtime.RVC):
         if last_rvc is not None and str(getattr(last_rvc, "device", "")) != str(config.device):
             last_rvc = None
         orig_is_half = bool(getattr(config, "is_half", False))
-        full_fp32 = self._should_use_full_fp32(config.device)
+        prec_mode = str(getattr(config, "precision_mode", "auto") or "auto").strip().lower()
+        if prec_mode not in ("auto", "fp16", "fp32"):
+            prec_mode = "auto"
+        if prec_mode == "fp16" and orig_is_half:
+            full_fp32 = False
+            want_half = True
+            want_vocoder_fp32 = False
+        elif prec_mode == "fp32":
+            full_fp32 = True
+            want_half = False
+            want_vocoder_fp32 = True
+        else:
+            full_fp32 = self._should_use_full_fp32(config.device)
+            want_half = orig_is_half and not full_fp32
+            want_vocoder_fp32 = True
         if last_rvc is not None and getattr(last_rvc, "model", None) is not None:
             try:
-                full_fp32 = next(last_rvc.model.parameters()).dtype == torch.float32
+                old_is_fp32 = next(last_rvc.model.parameters()).dtype == torch.float32
+                if old_is_fp32 == want_half:
+                    last_rvc = None
             except Exception:
                 pass
-        want_half = orig_is_half and not full_fp32
-        # 显存 >= 6 GB 自动全链路 FP32（HuBERT + RMVPE + net_g）；低显存卡保持 HuBERT/RMVPE FP16 同时
-        # 仍通过 is_half=False 代理配置让 net_g 保留原生 23-bit FP32 权重（零修改上游 infer/rtrvc.py）。
-        fp32_cfg = _Fp32ConfigProxy(config)
+        # FP16 模式：支持半精度的 CUDA 显卡全链路（HuBERT + RMVPE + net_g）运行 FP16，显著降低显存与算力占用；
+        # 自动/FP32 模式：通过 is_half=False 代理配置让 net_g 保留原生 23-bit FP32 权重。
+        init_cfg = _Fp32ConfigProxy(config) if want_vocoder_fp32 else config
         with _torch_load_compat():
             if want_half or (not _HAS_INFER_HUBERT):
                 seed_rvc = last_rvc
                 if seed_rvc is None:
                     hubert_model = load_hubert_model(config.device, want_half)
                     seed_rvc = types.SimpleNamespace(model=hubert_model, pth_path="")
-                self._call_base_init(key, formant, pth_path, index_path, 0.0, fp32_cfg, seed_rvc)
+                self._call_base_init(key, formant, pth_path, index_path, 0.0, init_cfg, seed_rvc)
                 self.config = config
                 self.is_half = bool(want_half)
             else:
-                self._call_base_init(key, formant, pth_path, index_path, 0.0, fp32_cfg, last_rvc)
+                self._call_base_init(key, formant, pth_path, index_path, 0.0, init_cfg, last_rvc)
                 self.config = config
                 self.is_half = False
         if getattr(self, "net_g", None) is None:
@@ -682,7 +697,7 @@ class FastRVC(rvc_for_realtime.RVC):
         except Exception:
             _gf0_params = []
         self._get_f0_needs_ncpu = ("n_cpu" in _gf0_params) or (len(_gf0_params) >= 4)
-        self.full_fp32 = not self.is_half
+        self.full_fp32 = (not self.is_half) and bool(want_vocoder_fp32)
         self.index_path = index_path
         self.index_rate = 0.0
         self._index_bundle = None
@@ -691,7 +706,7 @@ class FastRVC(rvc_for_realtime.RVC):
         self.f0_smooth = True
         self.preserve_unvoiced = True
         self.protect = 0.33
-        self.vocoder_fp32 = True
+        self.vocoder_fp32 = bool(want_vocoder_fp32)
         self.coherent_flow_noise = True
         self.naturalness = 0.0
         self._f0_ema_semi = None
@@ -703,6 +718,8 @@ class FastRVC(rvc_for_realtime.RVC):
 
         if self.vocoder_fp32:
             self.net_g = self.net_g.float()
+        elif self.is_half:
+            self.net_g = self.net_g.half()
         _patch_net_g_hifi(self.net_g, getattr(self, "if_f0", 1))
 
         inter_ch = int(getattr(getattr(self.net_g, "enc_p", None), "out_channels", 192))
@@ -903,11 +920,22 @@ class FastRVC(rvc_for_realtime.RVC):
             arr = np.asarray(f0, dtype=np.float32).reshape(-1)
             if arr.size >= 5:
                 f0 = self._clean_f0_spikes(arr)
-        coarse, pitchf = super().get_f0_post(f0)
-        if not torch.is_tensor(coarse):
-            coarse = torch.from_numpy(np.asarray(coarse, dtype=np.int64)).to(self.device)
-        if not torch.is_tensor(pitchf):
-            pitchf = torch.from_numpy(np.asarray(pitchf, dtype=np.float32)).to(self.device)
+        # 直接内置标准 RVC Mel 量化，避免不同版本上游 infer/rtrvc.py 返回单张量或非二元组时解包崩溃
+        if not torch.is_tensor(f0):
+            pitchf = torch.from_numpy(np.asarray(f0, dtype=np.float32))
+        else:
+            pitchf = f0
+        pitchf = pitchf.float().to(self.device).reshape(-1)
+        f0_mel = 1127.0 * torch.log(1.0 + torch.clamp(pitchf, min=0.0) / 700.0)
+        f0_mel_min = float(getattr(self, "f0_mel_min", 1127.0 * math.log(1.0 + 50.0 / 700.0)))
+        f0_mel_max = float(getattr(self, "f0_mel_max", 1127.0 * math.log(1.0 + 1100.0 / 700.0)))
+        span = max(1e-6, f0_mel_max - f0_mel_min)
+        f0_mel = torch.where(
+            f0_mel > 0.0,
+            (f0_mel - f0_mel_min) * 254.0 / span + 1.0,
+            f0_mel,
+        )
+        coarse = torch.round(f0_mel.clamp(1.0, 255.0)).long()
         return coarse, pitchf
 
     def _reshape_f0_natural(self, f0_shifted, f0_up_key):
@@ -1186,7 +1214,9 @@ class FastRVC(rvc_for_realtime.RVC):
         dec_len_v = lpad_v + rl_v + rpad_v
         n_res_v = max(1, int(math.ceil(dec_len_v * factor))) if abs(factor - 1.0) > 1e-5 else dec_len_v
         fp32_flag = int(bool(getattr(self, "vocoder_fp32", True)))
-        feats_dec = feats.float() if fp32_flag else feats
+        feats_dec = feats.float() if fp32_flag else feats.half()
+        if noise_z.dtype != feats_dec.dtype:
+            noise_z = noise_z.to(dtype=feats_dec.dtype)
         p_len_tensor = self._plen_cache.get(p_len)
         if p_len_tensor is None:
             p_len_tensor = torch.tensor([p_len], device=self.device, dtype=torch.long)

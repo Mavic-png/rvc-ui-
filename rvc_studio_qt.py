@@ -2621,10 +2621,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.1.9")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.1.10")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.1.9"
+    APP_VERSION = "v3.1.10"
 
 
 _ORPHAN_STUDIO_WORKERS = []
@@ -2750,6 +2750,7 @@ class Studio(QMainWindow):
         self.tray = None
         self.engine = None
         self._infer_device_pref = "auto"
+        self._precision_pref = "auto"
         self.worker = None
         self._starting = False
         self._hot_worker = None
@@ -2938,6 +2939,8 @@ class Studio(QMainWindow):
         self._fill_infer_devices()
         if hasattr(engine, "apply_infer_device"):
             engine.apply_infer_device(getattr(self, "_infer_device_pref", "auto"))
+        if hasattr(engine, "apply_precision_mode"):
+            engine.apply_precision_mode(getattr(self, "_precision_pref", "auto"))
         self.btn_start.setEnabled(True)
         self._stop_load_spinner()
         if self._modern and not self.running:
@@ -2972,6 +2975,27 @@ class Studio(QMainWindow):
             self.lbl_restart.setVisible(True)
         elif self.engine is not None and hasattr(self.engine, "apply_infer_device"):
             self.engine.apply_infer_device(pref)
+
+    def _sync_precision_combo(self):
+        if not hasattr(self, "precision_combo"):
+            return
+        pref = str(getattr(self, "_precision_pref", "auto") or "auto").strip().lower()
+        self.precision_combo.blockSignals(True)
+        idx = self.precision_combo.findData(pref)
+        self.precision_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.precision_combo.blockSignals(False)
+
+    def _on_precision_changed(self, _idx):
+        if not hasattr(self, "precision_combo"):
+            return
+        pref = str(self.precision_combo.currentData() or "auto").strip().lower()
+        self._precision_pref = pref
+        self._save_settings()
+        if self.running:
+            self.lbl_restart.setText("推理精度已修改，重启音频后生效")
+            self.lbl_restart.setVisible(True)
+        elif self.engine is not None and hasattr(self.engine, "apply_precision_mode"):
+            self.engine.apply_precision_mode(pref)
 
     def _tick_load_spinner(self):
         if self.engine is not None or not hasattr(self, "btn_start"):
@@ -3024,7 +3048,7 @@ class Studio(QMainWindow):
         else:
             QMessageBox.warning(
                 self, "音频已停止",
-                "声卡回调异常：%s\n\n已自动停止音频。可以先直接重新点击“开始变声”。\n"
+                "音频处理异常：%s\n\n已自动停止音频（不一定是声卡问题，请先查看上方报错信息）。\n"
                 "完整堆栈已写入：\n%s" % (message, crash_log))
 
     def _build_titlebar(self):
@@ -4763,6 +4787,28 @@ class Studio(QMainWindow):
         else:
             gpu_row.addWidget(lbl_gpu_tip)
         l_buf.addLayout(gpu_row)
+
+        prec_row = QHBoxLayout()
+        prec_row.setSpacing(10)
+        lbl_prec = QLabel("推理精度")
+        lbl_prec.setObjectName("fieldLabel")
+        self.precision_combo = QComboBox()
+        self.precision_combo.setMinimumWidth(300)
+        self.precision_combo.addItem("自动（推荐：显存 ≥ 6 GB 全 FP32）", "auto")
+        self.precision_combo.addItem("FP16（低占用 / 省显存，不支持则自动回退）", "fp16")
+        self.precision_combo.addItem("FP32（最高精度，全链路单精度）", "fp32")
+        self.precision_combo.setToolTip("可手动切换 FP16 / FP32 推理精度以平衡画质与显卡占用；切换后重启音频生效")
+        self.precision_combo.currentIndexChanged.connect(self._on_precision_changed)
+        lbl_prec_tip = QLabel("FP16 可明显降低显卡占用与显存 · 16系/CPU 自动回退 FP32")
+        lbl_prec_tip.setObjectName("helper")
+        prec_row.addWidget(lbl_prec)
+        prec_row.addWidget(self.precision_combo, 1)
+        if self._modern:
+            self.precision_combo.setToolTip(self.precision_combo.toolTip() + "\n" + lbl_prec_tip.text())
+            lbl_prec.setFixedWidth(78)
+        else:
+            prec_row.addWidget(lbl_prec_tip)
+        l_buf.addLayout(prec_row)
         if self._modern:
             l_buf.addWidget(self.lbl_restart)
         lay.addWidget(c_buf)
@@ -6254,7 +6300,9 @@ class Studio(QMainWindow):
         except Exception:
             self._mini_opacity = 0.96
         self._infer_device_pref = str(data.get("infer_device") or "auto").strip() or "auto"
+        self._precision_pref = str(data.get("precision_mode") or "auto").strip().lower() or "auto"
         self._fill_infer_devices()
+        self._sync_precision_combo()
         self._raw_fx_rack_backup = data.get("fx_rack") if isinstance(data.get("fx_rack"), dict) else None
         self._preset_guard = True
         try:
@@ -6305,6 +6353,7 @@ class Studio(QMainWindow):
             "mini_pos": self._mini_pos,
             "mini_opacity": round(float(self._mini_opacity), 2),
             "infer_device": getattr(self, "_infer_device_pref", "auto"),
+            "precision_mode": getattr(self, "_precision_pref", "auto"),
             "sliders": {k: s.value() for k, s in self.sliders.items()},
             "model_presets": self.model_presets,
             "pinned_models": self.pinned_models,
@@ -6373,6 +6422,7 @@ class Studio(QMainWindow):
             "O_noise_reduce": self.chk_out_nr.isChecked(),
             "show_scope": self.chk_scope.isChecked(),
             "infer_device": getattr(self, "_infer_device_pref", "auto"),
+            "precision_mode": getattr(self, "_precision_pref", "auto"),
         })
         return v
 
@@ -6567,12 +6617,17 @@ class Studio(QMainWindow):
             self.stat_overrun.setText("%d / %d" % (ov, uf))
             be = st.get("index_backend", "none")
             if hasattr(self, "stat_index"):
-                fp = "FP32 · " if st.get("vocoder_fp32") else ""
+                fp = "FP32 · " if st.get("vocoder_fp32") else "FP16 · "
                 self.stat_index.setText(
                     fp + ("GPU" if be == "gpu_fp16" else ("CPU" if be == "cpu_faiss" else "无索引"))
                 )
             if hasattr(self, "stat_precision"):
-                self.stat_precision.setText("FP32" if st.get("vocoder_fp32") else "FP16")
+                if st.get("full_fp32"):
+                    self.stat_precision.setText("FP32")
+                elif st.get("vocoder_fp32"):
+                    self.stat_precision.setText("混合")
+                else:
+                    self.stat_precision.setText("FP16")
             self._update_index_badge(backend=be)
             self.lbl_side_stat.setText("运行 · %d ms · 溢出 %d" % (st["delay_ms"], ov + uf))
             self._sync_mini_meta()

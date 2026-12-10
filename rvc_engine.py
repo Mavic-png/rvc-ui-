@@ -629,6 +629,7 @@ class VoiceEngine:
         self.rvc_config.is_half = bool(target_half)
         self.rvc_config.dtype = torch.float16 if target_half else torch.float32
         self.rvc_config.dml = bool(target_dml)
+        self.rvc_config.precision_mode = str(getattr(self, "precision_mode", "auto") or "auto")
         if old_dev_str != target_dev_str:
             self._release_old_rvc(getattr(self, "rvc", None))
             self.rvc = None
@@ -649,6 +650,24 @@ class VoiceEngine:
         else:
             self._activate_cuda_device(target_dev)
         return target_dev_str
+
+    def apply_precision_mode(self, mode="auto"):
+        """切换推理精度模式（auto / fp16 / fp32），下次启动或重启音频流时生效。"""
+        m = str(mode or "auto").strip().lower()
+        if m not in ("auto", "fp16", "fp32"):
+            m = "auto"
+        old_m = str(getattr(self, "precision_mode", "auto") or "auto")
+        self.precision_mode = m
+        self.rvc_config.precision_mode = m
+        if (not self._running) and old_m != m and getattr(self, "rvc", None) is not None:
+            self._release_old_rvc(self.rvc)
+            self.rvc = None
+            try:
+                from tools.cuda_graph import empty_cuda_cache_safely
+                empty_cuda_cache_safely(getattr(self.rvc_config, "device", "cuda:0"))
+            except Exception:
+                pass
+        return m
 
     def status(self):
         delay = 0.0
@@ -2022,13 +2041,15 @@ class VoiceEngine:
         elif idx_be == "cpu_faiss":
             self._log("已启用 CPU FAISS 索引检索（索引较大自动回退）")
         if getattr(self.rvc, "vocoder_fp32", False):
-            fp_tag = "全链路 FP32" if getattr(self.rvc, "full_fp32", False) else "FP32 声码器"
-            self._log(
-                "高音质引擎就绪：%s · 对称上下文 · 谐波锁相 · 清音保护 %.2f · 前瞻 %d ms",
-                fp_tag,
-                float(getattr(self.cfg, "protect", 0.33)),
-                int(round(float(getattr(self.cfg, "lookahead_time", 0.04)) * 1000)),
-            )
+            fp_tag = "全链路 FP32" if getattr(self.rvc, "full_fp32", False) else "混合精度 (FP16 + FP32 声码器)"
+        else:
+            fp_tag = "全链路 FP16（低占用）"
+        self._log(
+            "高音质引擎就绪：%s · 对称上下文 · 谐波锁相 · 清音保护 %.2f · 前瞻 %d ms",
+            fp_tag,
+            float(getattr(self.cfg, "protect", 0.33)),
+            int(round(float(getattr(self.cfg, "lookahead_time", 0.04)) * 1000)),
+        )
         dev_sr = self.get_device_samplerate()
         want_sr = (
             self.rvc.tgt_sr
