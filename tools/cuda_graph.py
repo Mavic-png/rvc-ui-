@@ -152,8 +152,23 @@ def detect_cuda_graph_support(device):
         return False
 
 
+_user_pref_enabled = True
+
+
+def set_cuda_graph_preference(enabled, device=None):
+    """由界面开关动态控制是否启用 CUDA Graph（安全模式 RVC_CUDA_GRAPH=0 或运行期 CUDA 故障后强制保持关闭）。"""
+    global _user_pref_enabled
+    _user_pref_enabled = bool(enabled)
+    if (not _user_pref_enabled) or _initial_env == "0" or _disabled_reason is not None:
+        os.environ[ENV_NAME] = "0"
+        return False
+    if device is not None:
+        return configure_cuda_graph(device)
+    return True
+
+
 def configure_cuda_graph(device):
-    if _initial_env == "0" or _disabled_reason is not None:
+    if (not _user_pref_enabled) or _initial_env == "0" or _disabled_reason is not None:
         os.environ[ENV_NAME] = "0"
         return False
     if _device_type(device) != "cuda" or not torch.cuda.is_available():

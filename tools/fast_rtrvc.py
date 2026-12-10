@@ -926,6 +926,7 @@ class FastRVC(rvc_for_realtime.RVC):
         else:
             pitchf = f0
         pitchf = pitchf.float().to(self.device).reshape(-1)
+        pitchf = torch.nan_to_num(pitchf, nan=0.0, posinf=0.0, neginf=0.0)
         f0_mel = 1127.0 * torch.log(1.0 + torch.clamp(pitchf, min=0.0) / 700.0)
         f0_mel_min = float(getattr(self, "f0_mel_min", 1127.0 * math.log(1.0 + 50.0 / 700.0)))
         f0_mel_max = float(getattr(self, "f0_mel_max", 1127.0 * math.log(1.0 + 1100.0 / 700.0)))

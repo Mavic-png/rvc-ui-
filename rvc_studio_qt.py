@@ -2621,10 +2621,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.1.10")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.1.11")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.1.10"
+    APP_VERSION = "v3.1.11"
 
 
 _ORPHAN_STUDIO_WORKERS = []
@@ -2751,6 +2751,7 @@ class Studio(QMainWindow):
         self.engine = None
         self._infer_device_pref = "auto"
         self._precision_pref = "auto"
+        self._cuda_graph_pref = (os.environ.get("RVC_CUDA_GRAPH") != "0")
         self.worker = None
         self._starting = False
         self._hot_worker = None
@@ -2941,6 +2942,10 @@ class Studio(QMainWindow):
             engine.apply_infer_device(getattr(self, "_infer_device_pref", "auto"))
         if hasattr(engine, "apply_precision_mode"):
             engine.apply_precision_mode(getattr(self, "_precision_pref", "auto"))
+        if hasattr(engine, "apply_cuda_graph_enabled"):
+            engine.apply_cuda_graph_enabled(
+                bool(getattr(self, "_cuda_graph_pref", True)) and os.environ.get("RVC_CUDA_GRAPH") != "0"
+            )
         self.btn_start.setEnabled(True)
         self._stop_load_spinner()
         if self._modern and not self.running:
@@ -2997,6 +3002,24 @@ class Studio(QMainWindow):
         elif self.engine is not None and hasattr(self.engine, "apply_precision_mode"):
             self.engine.apply_precision_mode(pref)
 
+    def _sync_cuda_graph_checkbox(self):
+        if not hasattr(self, "chk_cuda_graph"):
+            return
+        safe_forced = (os.environ.get("RVC_CUDA_GRAPH") == "0")
+        en = bool(getattr(self, "_cuda_graph_pref", True)) and (not safe_forced)
+        self.chk_cuda_graph.blockSignals(True)
+        self.chk_cuda_graph.setChecked(en)
+        self.chk_cuda_graph.blockSignals(False)
+
+    def _on_cuda_graph_toggled(self, checked):
+        self._cuda_graph_pref = bool(checked)
+        self._save_settings()
+        if self.running:
+            self.lbl_restart.setText("CUDA Graph 设置已修改，重启音频后生效")
+            self.lbl_restart.setVisible(True)
+        elif self.engine is not None and hasattr(self.engine, "apply_cuda_graph_enabled"):
+            self.engine.apply_cuda_graph_enabled(bool(checked))
+
     def _tick_load_spinner(self):
         if self.engine is not None or not hasattr(self, "btn_start"):
             self._stop_load_spinner()
@@ -3037,13 +3060,17 @@ class Studio(QMainWindow):
         crash_log = os.path.join(RVC_DIR, "logs", "realtime_crash.log")
         self.append_log("详细堆栈：%s" % crash_log)
         if is_cuda:
+            if getattr(self, "_cuda_graph_pref", True):
+                self._cuda_graph_pref = False
+                self._sync_cuda_graph_checkbox()
+                self._save_settings()
+                self.append_log("检测到 CUDA 异常，已自动关闭 CUDA Graph 加速（下次启动生效，避免反复触发 TDR 黑屏）")
             QMessageBox.critical(
                 self, "GPU 出错（音频已自动停止）",
-                "声卡回调里检测到 CUDA 错误：%s\n\n"
+                "GPU 推理检测到 CUDA 错误：%s\n\n"
                 "GPU 上下文已经失效，本进程无法继续推理。\n"
-                "请完全关闭 RVC Studio 再重新打开（不要只点开始）。\n\n"
-                "完整堆栈已写入：\n%s\n\n"
-                "如果反复出现，可用 go-rvc-studio-qt-safe.bat 启动（关闭 CUDA Graph）做对照排查。"
+                "已自动为你关闭「CUDA Graph 加速」，请完全关闭 RVC Studio 后重新打开（不要只点开始）。\n\n"
+                "完整堆栈已写入：\n%s"
                 % (message, crash_log))
         else:
             QMessageBox.warning(
@@ -4809,6 +4836,22 @@ class Studio(QMainWindow):
         else:
             prec_row.addWidget(lbl_prec_tip)
         l_buf.addLayout(prec_row)
+
+        cg_row = QHBoxLayout()
+        cg_row.setSpacing(10)
+        self.chk_cuda_graph = QCheckBox("启用 CUDA Graph 加速")
+        self.chk_cuda_graph.setChecked(bool(getattr(self, "_cuda_graph_pref", True)))
+        self.chk_cuda_graph.setToolTip(
+            "开启可进一步压低推理抖动；如在游戏/OBS 并发时遇到显卡 TDR 黑屏或 CUDA 错误，请关闭此项（崩溃后会自动关闭）"
+        )
+        self.chk_cuda_graph.toggled.connect(self._on_cuda_graph_toggled)
+        lbl_cg_tip = QLabel("如遇显卡黑屏 / TDR 复位可关闭（发生 CUDA 崩溃后会自动关闭）")
+        lbl_cg_tip.setObjectName("helper")
+        cg_row.addWidget(self.chk_cuda_graph)
+        if not self._modern:
+            cg_row.addWidget(lbl_cg_tip)
+        cg_row.addStretch(1)
+        l_buf.addLayout(cg_row)
         if self._modern:
             l_buf.addWidget(self.lbl_restart)
         lay.addWidget(c_buf)
@@ -6301,8 +6344,10 @@ class Studio(QMainWindow):
             self._mini_opacity = 0.96
         self._infer_device_pref = str(data.get("infer_device") or "auto").strip() or "auto"
         self._precision_pref = str(data.get("precision_mode") or "auto").strip().lower() or "auto"
+        self._cuda_graph_pref = bool(data.get("cuda_graph_enabled", True))
         self._fill_infer_devices()
         self._sync_precision_combo()
+        self._sync_cuda_graph_checkbox()
         self._raw_fx_rack_backup = data.get("fx_rack") if isinstance(data.get("fx_rack"), dict) else None
         self._preset_guard = True
         try:
@@ -6354,6 +6399,7 @@ class Studio(QMainWindow):
             "mini_opacity": round(float(self._mini_opacity), 2),
             "infer_device": getattr(self, "_infer_device_pref", "auto"),
             "precision_mode": getattr(self, "_precision_pref", "auto"),
+            "cuda_graph_enabled": bool(getattr(self, "_cuda_graph_pref", True)),
             "sliders": {k: s.value() for k, s in self.sliders.items()},
             "model_presets": self.model_presets,
             "pinned_models": self.pinned_models,
@@ -6423,6 +6469,7 @@ class Studio(QMainWindow):
             "show_scope": self.chk_scope.isChecked(),
             "infer_device": getattr(self, "_infer_device_pref", "auto"),
             "precision_mode": getattr(self, "_precision_pref", "auto"),
+            "cuda_graph_enabled": bool(getattr(self, "_cuda_graph_pref", True)),
         })
         return v
 

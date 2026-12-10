@@ -437,13 +437,31 @@ class VoiceEngine:
                 self._logger.exception("failed to write crash log: %s", path)
                 continue
 
+    @staticmethod
+    def _extract_error_summary(text):
+        """从完整堆栈中提取真正报错行，跳过 PyTorch CUDA 尾部固定提示（如 TORCH_USE_CUDA_DSA）。"""
+        lines = [ln.strip() for ln in str(text or "").strip().splitlines() if ln.strip()]
+        if not lines:
+            return "音频处理异常"
+        skip_prefixes = (
+            "CUDA kernel errors might be asynchronously reported",
+            "For debugging consider passing CUDA_LAUNCH_BLOCKING",
+            "Compile with `TORCH_USE_CUDA_DSA`",
+            "Compile with 'TORCH_USE_CUDA_DSA'",
+            "Device-side assertions were explicitly enabled",
+        )
+        for ln in reversed(lines):
+            if any(ln.startswith(p) for p in skip_prefixes):
+                continue
+            return ln[:300]
+        return lines[-1][:300]
+
     def _handle_callback_error(self, from_pa_callback=False):
         text = traceback.format_exc()
         faulted_stream = getattr(self, "stream", None)
         self._faulted = True
         self._running = False
-        lines = [ln for ln in text.strip().splitlines() if ln.strip()]
-        self.last_error = (lines[-1] if lines else "音频回调异常")[:300]
+        self.last_error = self._extract_error_summary(text)
         is_cuda_err = ("CUDA" in text) or ("illegal memory" in text)
         if is_cuda_err:
             self.cuda_faulted = True
@@ -668,6 +686,31 @@ class VoiceEngine:
             except Exception:
                 pass
         return m
+
+    def apply_cuda_graph_enabled(self, enabled=True):
+        """应用用户 CUDA Graph 开关偏好；关闭时立即清理已抓取的图缓存，避免 WDDM 下触发 TDR。"""
+        en = bool(enabled)
+        self.cuda_graph_pref = en
+        dev = getattr(self.rvc_config, "device", "cpu")
+        try:
+            from tools.cuda_graph import set_cuda_graph_preference
+
+            ok = set_cuda_graph_preference(en, device=dev)
+        except Exception:
+            ok = False
+        if not en:
+            for obj in (
+                getattr(self, "rvc", None),
+                getattr(getattr(self, "rvc", None), "net_g", None),
+                getattr(self, "resampler", None),
+                getattr(self, "resampler2", None),
+            ):
+                if obj is not None:
+                    try:
+                        clear_cuda_graph_cache(obj)
+                    except Exception:
+                        pass
+        return bool(ok)
 
     def status(self):
         delay = 0.0

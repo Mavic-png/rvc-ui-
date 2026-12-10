@@ -81,6 +81,11 @@
 
 ## 更新日志
 
+### v3.1.11（新增 CUDA Graph 开关与崩溃自动降级 + 修复 CUDA 报错摘要截断）
+- **新增「启用 CUDA Graph 加速」界面开关与崩溃自动降级**：在「性能与日志」新增一键开关并持久化保存；一旦捕获到 CUDA / GPU 驱动 TDR 异常，软件会**自动记住并关闭 CUDA Graph**，下次重启后直接以安全模式运行，无需手动寻找 `safe.bat`，有效防黑屏 TDR 复发
+- **修复 CUDA 报错弹窗摘要截断**：提取堆栈错误摘要时自动跳过 PyTorch 尾部固定提示（`Compile with TORCH_USE_CUDA_DSA...`），弹窗直接展示真正出错的 `RuntimeError: CUDA error: ...` 行
+- **加固 `get_f0_post` 数值边界**：增加 `torch.nan_to_num` 清洗，防止极端 `NaN/Inf` 音高值进入 `emb_pitch` 触发 GPU 越界断言
+
 ### v3.1.10（新增 FP16 / FP32 推理精度手动切换 + 修复部分整合包 `get_f0_post` 解包崩溃）
 - **新增推理精度手动选择（自动 / FP16 / FP32）**：在「性能与日志 → 推理精度」新增下拉选项并持久化保存；支持半精度的 N 卡可手动切至 **FP16（全链路半精度）** 显著降低显卡与显存占用，不支持半精度的显卡（GTX 16 系 / CPU / DirectML）自动安全回退 FP32；性能面板同步区分显示 `FP32` / `混合` / `FP16`
 - **修复部分上游 RVC 整合包 `ValueError: too many values to unpack (expected 2)` 崩溃**：`FastRVC.get_f0_post` 不再依赖上游 `infer/rtrvc.py` 的返回值签名，直接内置标准 PyTorch Mel 量化，彻底兼容返回单张量或非二元组的上游整合包
