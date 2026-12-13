@@ -5,11 +5,13 @@
 在音频回调里调用 feed()，只做轻量的峰值/RMS/削波/静音/F0 统计。
 界面通过 snapshot() 读取，不持有回调线程锁。
 """
+from collections import deque
 import json
 import math
 import os
 import threading
 import time
+import uuid
 
 import numpy as np
 
@@ -19,7 +21,7 @@ def _to_mono_1d(arr):
     if a.ndim >= 2:
         a = a[:, 0]
     a = a.reshape(-1)
-    if a.size and not np.all(np.isfinite(a)):
+    if a.size and not np.isfinite(a).all():
         a = np.nan_to_num(a, nan=0.0, posinf=0.0, neginf=0.0)
     return a
 
@@ -50,7 +52,7 @@ class AudioDiagnostics:
             self.out_rms_last = 0.0
             self.f0_valid = 0
             self.f0_total = 0
-            self.f0_values = []
+            self.f0_values = deque(maxlen=2000)
             self._rec_started = 0.0
             self._rec_max_seconds = 60.0
             self._rec_in = []
@@ -69,21 +71,23 @@ class AudioDiagnostics:
         ip = ir = in_sq = 0.0
         in_cl = 0
         if inp.size:
-            inp64 = inp.astype(np.float64)
-            abs_in = np.abs(inp64)
-            ip = float(np.max(abs_in))
-            in_sq = float(np.sum(inp64 * inp64))
+            in_mn = float(inp.min())
+            in_mx = float(inp.max())
+            ip = -in_mn if (-in_mn > in_mx) else in_mx
+            in_sq = float(np.dot(inp.astype(np.float64, copy=False), inp.astype(np.float64, copy=False)))
             ir = math.sqrt(in_sq / inp.size)
-            in_cl = int(np.count_nonzero(abs_in >= 0.999))
+            if ip >= 0.999:
+                in_cl = int(np.count_nonzero(np.abs(inp) >= 0.999))
         op = orms = out_sq = 0.0
         out_cl = 0
         if out.size:
-            out64 = out.astype(np.float64)
-            abs_out = np.abs(out64)
-            op = float(np.max(abs_out))
-            out_sq = float(np.sum(out64 * out64))
+            out_mn = float(out.min())
+            out_mx = float(out.max())
+            op = -out_mn if (-out_mn > out_mx) else out_mx
+            out_sq = float(np.dot(out.astype(np.float64, copy=False), out.astype(np.float64, copy=False)))
             orms = math.sqrt(out_sq / out.size)
-            out_cl = int(np.count_nonzero(abs_out >= 0.999))
+            if op >= 0.999:
+                out_cl = int(np.count_nonzero(np.abs(out) >= 0.999))
         f0_total_add = 0
         f0_valid_add = 0
         f0_head = ()
@@ -97,7 +101,7 @@ class AudioDiagnostics:
                 valid = vals[np.isfinite(vals) & (vals > 0)]
                 f0_valid_add = int(valid.size)
                 if valid.size:
-                    f0_head = tuple(float(v) for v in valid[:64])
+                    f0_head = valid[:64].tolist()
 
         with self._lock:
             if inp.size:
@@ -125,16 +129,15 @@ class AudioDiagnostics:
                 self.f0_valid += f0_valid_add
                 if f0_head:
                     self.f0_values.extend(f0_head)
-                    if len(self.f0_values) > 2000:
-                        del self.f0_values[: len(self.f0_values) - 2000]
             if self._recording and inp.size and out.size:
                 elapsed = time.monotonic() - self._rec_started
                 if elapsed > self._rec_max_seconds:
                     self._recording = False
                 else:
-                    self._rec_in.append(inp.copy())
-                    self._rec_out.append(out.copy())
-                    self._rec_frames += min(inp.size, out.size)
+                    m = min(inp.size, out.size)
+                    self._rec_in.append(inp[:m].copy())
+                    self._rec_out.append(out[:m].copy())
+                    self._rec_frames += m
 
     # ---------- 界面侧 ----------
     def snapshot(self):
@@ -246,18 +249,24 @@ class AudioDiagnostics:
         parent = os.path.dirname(os.path.abspath(path))
         if parent:
             os.makedirs(parent, exist_ok=True)
+        tmp = "%s.%s.tmp" % (path, uuid.uuid4().hex[:8])
         try:
-            from scipy.io import wavfile
-            wavfile.write(path, self.sample_rate, pcm)
-            return True
-        except Exception:
-            import wave
             try:
-                with wave.open(path, "wb") as wf:
+                from scipy.io import wavfile
+                wavfile.write(tmp, self.sample_rate, pcm)
+            except Exception:
+                import wave
+                with wave.open(tmp, "wb") as wf:
                     wf.setnchannels(2)
                     wf.setsampwidth(2)
                     wf.setframerate(self.sample_rate)
                     wf.writeframes(pcm.tobytes())
-                return True
-            except Exception:
-                return False
+            os.replace(tmp, path)
+            return True
+        except Exception:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            return False

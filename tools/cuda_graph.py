@@ -77,10 +77,11 @@ def _looks_like_cuda_error(exc):
 def disable_cuda_graphs(reason):
     """运行期永久关闭 CUDA Graph（后续调用全部走 eager）。"""
     global _disabled_reason
-    if _disabled_reason is not None:
-        return
-    _disabled_reason = str(reason)
-    os.environ[ENV_NAME] = "0"
+    with _probe_lock:
+        if _disabled_reason is not None:
+            return
+        _disabled_reason = str(reason)
+        os.environ[ENV_NAME] = "0"
     logger.warning("CUDA Graph disabled at runtime: %s", _disabled_reason)
 
 
@@ -137,8 +138,9 @@ def detect_cuda_graph_support(device):
             torch.cuda.synchronize(cuda_device)
             graph = torch.cuda.CUDAGraph()
             cap_stream = torch.cuda.Stream(device=cuda_device)
-            with torch.cuda.graph(graph, stream=cap_stream):
-                captured = probe.square() + 1
+            with _capture_lock:
+                with torch.cuda.graph(graph, stream=cap_stream):
+                    captured = probe.square() + 1
             probe.copy_(torch.arange(32, device=cuda_device, dtype=torch.float32))
             graph.replay()
             torch.cuda.synchronize(cuda_device)
@@ -158,32 +160,33 @@ _user_pref_enabled = True
 def set_cuda_graph_preference(enabled, device=None):
     """由界面开关动态控制是否启用 CUDA Graph（安全模式 RVC_CUDA_GRAPH=0 或运行期 CUDA 故障后强制保持关闭）。"""
     global _user_pref_enabled
-    _user_pref_enabled = bool(enabled)
-    if (not _user_pref_enabled) or _initial_env == "0" or _disabled_reason is not None:
-        os.environ[ENV_NAME] = "0"
-        return False
+    with _probe_lock:
+        _user_pref_enabled = bool(enabled)
+        if (not _user_pref_enabled) or _initial_env == "0" or _disabled_reason is not None:
+            os.environ[ENV_NAME] = "0"
+            return False
     if device is not None:
         return configure_cuda_graph(device)
     return True
 
 
 def configure_cuda_graph(device):
-    if (not _user_pref_enabled) or _initial_env == "0" or _disabled_reason is not None:
-        os.environ[ENV_NAME] = "0"
-        return False
-    if _device_type(device) != "cuda" or not torch.cuda.is_available():
-        os.environ[ENV_NAME] = "0"
-        return False
-    if _initial_env == "1":
-        os.environ[ENV_NAME] = "1"
-        return True
-    key = str(_cuda_device(device))
     with _probe_lock:
+        if (not _user_pref_enabled) or _initial_env == "0" or _disabled_reason is not None:
+            os.environ[ENV_NAME] = "0"
+            return False
+        if _device_type(device) != "cuda" or not torch.cuda.is_available():
+            os.environ[ENV_NAME] = "0"
+            return False
+        if _initial_env == "1":
+            os.environ[ENV_NAME] = "1"
+            return True
+        key = str(_cuda_device(device))
         if key not in _probe_results:
             _probe_results[key] = detect_cuda_graph_support(device)
         ok = bool(_probe_results[key])
         os.environ[ENV_NAME] = "1" if ok else "0"
-    return ok
+        return ok
 
 
 def cuda_graph_enabled(device):
@@ -212,10 +215,22 @@ class _DestroyedGraphError(RuntimeError):
 _cache_attr_lock = threading.RLock()
 
 
+class _SharedPoolState:
+    __slots__ = ("pool", "lock", "done_event", "last_stream_id")
+
+    def __init__(self, pool, device):
+        self.pool = pool
+        self.lock = threading.RLock()
+        with torch.cuda.device(device):
+            self.done_event = torch.cuda.Event(blocking=False)
+        self.last_stream_id = None
+
+
 class _CapturedCall:
-    def __init__(self, function, inputs, namespace=""):
+    def __init__(self, function, inputs, namespace="", pool_state=None):
         started = time.perf_counter()
         self.lock = threading.RLock()
+        self._pool_state = pool_state
         self._destroyed = False
         self.namespace = namespace
         self.inputs = tuple(torch.empty_like(value) for value in inputs)
@@ -233,45 +248,82 @@ class _CapturedCall:
             torch.cuda.synchronize(device)
             self.graph = torch.cuda.CUDAGraph()
             cap_stream = torch.cuda.Stream(device=device)
-            with _capture_lock:
-                with torch.cuda.graph(self.graph, stream=cap_stream), torch.no_grad():
-                    self.output = function(*self.inputs)
+            p_lock = pool_state.lock if pool_state is not None else None
+            if p_lock is not None:
+                p_lock.acquire()
+            try:
+                with _capture_lock:
+                    g_ctx = (
+                        torch.cuda.graph(self.graph, pool=pool_state.pool, stream=cap_stream)
+                        if pool_state is not None
+                        else torch.cuda.graph(self.graph, stream=cap_stream)
+                    )
+                    with g_ctx, torch.no_grad():
+                        self.output = function(*self.inputs)
+            finally:
+                if p_lock is not None:
+                    p_lock.release()
+            self.done_event = torch.cuda.Event(blocking=False) if pool_state is None else None
         self.capture_ms = (time.perf_counter() - started) * 1000.0
-        self.done_event = None
+        self._last_stream_id = None
         del output
 
     def replay(self, inputs):
-        with self.lock:
-            if self._destroyed or self.graph is None or not self.inputs:
-                raise _DestroyedGraphError("CUDA graph already destroyed")
-            device = self.inputs[0].device
-            with torch.cuda.device(device):
-                stream = torch.cuda.current_stream(device)
-                if self.done_event is not None:
-                    stream.wait_event(self.done_event)
-                for static, value in zip(self.inputs, inputs):
-                    static.copy_(value, non_blocking=True)
-                self.graph.replay()
-                output = _clone_output(self.output)
-                self.done_event = torch.cuda.Event(blocking=False)
-                self.done_event.record(stream)
-                return output
+        ps = self._pool_state
+        if ps is not None:
+            ps.lock.acquire()
+        try:
+            with self.lock:
+                if self._destroyed or self.graph is None or not self.inputs:
+                    raise _DestroyedGraphError("CUDA graph already destroyed")
+                device = self.inputs[0].device
+                with torch.cuda.device(device):
+                    stream = torch.cuda.current_stream(device)
+                    sid = getattr(stream, "cuda_stream", id(stream))
+                    if ps is not None:
+                        if ps.last_stream_id is not None and ps.last_stream_id != sid:
+                            stream.wait_event(ps.done_event)
+                    elif self._last_stream_id is not None and self._last_stream_id != sid:
+                        stream.wait_event(self.done_event)
+                    for static, value in zip(self.inputs, inputs):
+                        static.copy_(value, non_blocking=True)
+                    self.graph.replay()
+                    output = _clone_output(self.output)
+                    if ps is not None:
+                        ps.done_event.record(stream)
+                        ps.last_stream_id = sid
+                    else:
+                        self.done_event.record(stream)
+                        self._last_stream_id = sid
+                    return output
+        finally:
+            if ps is not None:
+                ps.lock.release()
 
     def destroy(self):
-        """销毁前先同步：图的私有显存池不能在有 kernel 还在跑时归还给分配器。"""
-        with self.lock:
-            if self._destroyed:
-                return
-            self._destroyed = True
-            device = None
-            if self.inputs:
-                device = self.inputs[0].device
-            if device is not None:
-                _safe_synchronize(device)
-            self.done_event = None
-            self.output = None
-            self.inputs = ()
-            self.graph = None
+        """销毁前按锁序（pool_lock -> entry.lock -> _capture_lock）同步，杜绝共享显存池并发访问。"""
+        ps = self._pool_state
+        if ps is not None:
+            ps.lock.acquire()
+        try:
+            with self.lock:
+                if self._destroyed:
+                    return
+                self._destroyed = True
+                device = None
+                if self.inputs:
+                    device = self.inputs[0].device
+                if device is not None:
+                    with _capture_lock:
+                        _safe_synchronize(device)
+                self.done_event = None
+                self._last_stream_id = None
+                self.output = None
+                self.inputs = ()
+                self.graph = None
+        finally:
+            if ps is not None:
+                ps.lock.release()
 
 
 class _GraphCache:
@@ -279,11 +331,33 @@ class _GraphCache:
         self.entries = OrderedDict()
         self.failures = set()
         self.lock = threading.RLock()
+        self._pool_lock = threading.RLock()
+        self._pools = {}
         self.capture_count = 0
         self.replay_count = 0
         self.fallback_count = 0
         self.eviction_count = 0
         self.capture_ms = 0.0
+        self._pending_sig = None
+        self._pending_hits = 0
+        self._last_capture_t = 0.0
+
+    def _get_pool_state(self, device):
+        if not hasattr(torch.cuda, "graph_pool_handle"):
+            return None
+        dev = _cuda_device(device)
+        key = str(dev)
+        with self.lock:
+            ps = self._pools.get(key)
+            if ps is None:
+                try:
+                    with torch.cuda.device(dev):
+                        pool = torch.cuda.graph_pool_handle()
+                    ps = _SharedPoolState(pool, dev)
+                    self._pools[key] = ps
+                except Exception:
+                    return None
+            return ps
 
     @property
     def max_entries(self):
@@ -322,13 +396,26 @@ class _GraphCache:
             if entry is not None:
                 self.entries.move_to_end(signature)
             elif self.capture_count >= self.max_captures:
-                # 参数频繁变化（例如拖动音高/声线滑杆）时不要无限抓图：
-                # 抓一张图要几百毫秒，还会不断淘汰旧图，实时回调会被拖爆。
-                self.fallback_count += 1
-                return function(*inputs)
+                # 超过常规抓图上限（如连续拖动声线滑杆）时默认走 eager；
+                # 但若同一参数稳定命中 >= 4 次且距上次抓图 >= 2s（未超硬上限 3×），允许为稳定形态补抓一张图。
+                hard_cap = self.max_captures * 3
+                now = time.perf_counter()
+                if signature == self._pending_sig:
+                    self._pending_hits += 1
+                else:
+                    self._pending_sig = signature
+                    self._pending_hits = 1
+                if not (
+                    self.capture_count < hard_cap
+                    and self._pending_hits >= 4
+                    and (now - self._last_capture_t) >= 2.0
+                ):
+                    self.fallback_count += 1
+                    return function(*inputs)
         if entry is None:
             try:
-                entry = _CapturedCall(function, inputs, str(key))
+                ps = self._get_pool_state(inputs[0].device)
+                entry = _CapturedCall(function, inputs, str(key), pool_state=ps)
             except Exception as exc:
                 with self.lock:
                     self.failures.add(signature)
@@ -349,6 +436,9 @@ class _GraphCache:
                     self.entries[signature] = entry
                     self.capture_count += 1
                     self.capture_ms += entry.capture_ms
+                    self._last_capture_t = time.perf_counter()
+                    self._pending_sig = None
+                    self._pending_hits = 0
             if duplicate_entry is not None:
                 duplicate_entry.destroy()
         try:

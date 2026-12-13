@@ -194,23 +194,38 @@ class _PedalCard(QWidget):
         self.refresh_style()
 
     def set_visual(self, selected, enabled, is_pre, master_on, summary, gr_db=0.0):
-        self._selected = bool(selected)
-        self._enabled = bool(enabled)
-        self._is_pre = bool(is_pre)
-        self._master_on = bool(master_on)
-        self._summary = summary or ""
-        self._gr_db = float(gr_db or 0.0)
-        if not self._is_core:
+        new_sel = bool(selected)
+        new_en = bool(enabled)
+        new_pre = bool(is_pre)
+        new_master = bool(master_on)
+        new_sum = summary or ""
+        new_gr = float(gr_db or 0.0)
+        drawn_gr = float(getattr(self, "_drawn_gr_db", self._gr_db))
+        gr_changed = abs(new_gr - drawn_gr) > 0.08
+        tag_changed = (not self._is_core) and (new_pre != self._is_pre)
+        sum_changed = (new_sum != self._summary)
+        self._selected = new_sel
+        self._enabled = new_en
+        self._is_pre = new_pre
+        self._master_on = new_master
+        self._summary = new_sum
+        self._gr_db = new_gr
+        if gr_changed:
+            self._drawn_gr_db = new_gr
+        if tag_changed:
             self._lbl_tag.setText("前级" if self._is_pre else "后级")
-        self._lbl_sub.setText(self._summary)
-        self.refresh_style()
+        if sum_changed:
+            self._lbl_sub.setText(self._summary)
+        self.refresh_style(dirty=gr_changed)
 
-    def refresh_style(self, force=False):
+    def refresh_style(self, force=False, dirty=False):
         t = self._t()
         if self._is_core:
             fg = t["SEL_FG"]
             key = ("core", fg)
             if not force and key == self._style_key:
+                if dirty:
+                    self.update()
                 return
             self._style_key = key
             self._lbl_tag.setStyleSheet("font-size: 9px; font-weight: 700; color: %s; border: none; background: transparent;" % fg)
@@ -222,7 +237,8 @@ class _PedalCard(QWidget):
         active = self._enabled and self._master_on
         key = (active, self._enabled, self._is_pre, self._selected, t["INK"], t["CARD"])
         if not force and key == self._style_key:
-            self.update()
+            if dirty:
+                self.update()
             return
         self._style_key = key
         tag_c = t["AMBER"] if (self._is_pre and active) else t["HELPER"]
@@ -1488,13 +1504,82 @@ class FxRackPage(QScrollArea):
 
     def set_state(self, raw_state, silent=True):
         self._state = normalize_state(raw_state)
-        self._guard = True
-        try:
-            self._refresh_all_views(rebuild_sliders=True)
-        finally:
-            self._guard = False
+        self._dirty_view = False
+        if not self.isVisible():
+            self._dirty_view = True
+        else:
+            self._guard = True
+            try:
+                self._refresh_all_views(rebuild_sliders=True)
+            finally:
+                self._guard = False
         if not silent:
             self._emit_state()
+
+    def get_module_param(self, mid, key, default=0.0):
+        mods = self._state.get("modules") or {}
+        return float(mods.get(mid, {}).get(key, default))
+
+    def update_module_param(self, mid, key, val, enabled=None, ensure_mounted=False):
+        """轻量原地更新单个模块参数（含合法范围夹紧与导轨规范化），避免反复重建控件树。"""
+        mods = self._state.get("modules") or {}
+        if mid not in mods or mid not in FX_SPECS:
+            return self._state
+        ms = mods[mid]
+        v = float(val)
+        for p in FX_SPECS[mid]["params"]:
+            if p["key"] == key:
+                v = max(float(p["min"]), min(float(p["max"]), v))
+                break
+        ms[key] = v
+        if enabled is not None:
+            ms["enabled"] = bool(enabled)
+        order = self._state["order"]
+        order_changed = False
+        if ensure_mounted and mid not in order:
+            ins = order.index("limiter") if "limiter" in order else len(order)
+            order.insert(ins, mid)
+            self._state["order"] = normalize_order(order)
+            order_changed = True
+        if not self.isVisible():
+            self._dirty_view = True
+            return self._state
+        self._guard = True
+        try:
+            if order_changed:
+                self._refresh_all_views(rebuild_sliders=False)
+            else:
+                self.chain_board.sync_order_and_cards(self._state, self._selected_id, self._meters)
+                if mid == self._selected_id:
+                    ctrl = self._param_controls.get(key)
+                    if ctrl is not None:
+                        sl, val_lbl, p = ctrl
+                        step = float(p.get("step", 1.0))
+                        steps_n = max(1, int(round((float(p["max"]) - float(p["min"])) / step)))
+                        raw = max(0, min(steps_n, int(round((float(val) - float(p["min"])) / step))))
+                        sl.setValue(raw)
+                        val_lbl.setText(_fmt_param_val(p, float(val)))
+                    if enabled is not None:
+                        t = self._t()
+                        accent = _cat_color(mid)
+                        mod_on = bool(ms.get("enabled", False))
+                        self.btn_mod_toggle.setText("● 已启用" if mod_on else "○ 已旁通")
+                        self.btn_mod_toggle.setStyleSheet(
+                            "QPushButton { color: %s; font-weight: 600; }" % (accent if mod_on else t["HELPER"])
+                        )
+        finally:
+            self._guard = False
+        return self._state
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if getattr(self, "_dirty_view", False):
+            self._dirty_view = False
+            self._guard = True
+            try:
+                self._refresh_all_views(rebuild_sliders=True)
+            finally:
+                self._guard = False
 
     def update_meters(self, meters):
         if not isinstance(meters, dict):

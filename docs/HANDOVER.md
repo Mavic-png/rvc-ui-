@@ -1,7 +1,7 @@
 # RVC Studio 项目简介与交接文档
 
-最后更新：2026-12-01
-当前主线版本：v3.0.12（界面标识；自 `v3.0.1` 起统一按 `+0.0.1` 逐版递增：`v3.0.2` → … → `v3.0.11` → `v3.0.12` …）
+最后更新：2026-12-13
+当前主线版本：v3.1.13（已含效果机架、实时监听、FP16/FP32 精度切换、CUDA Graph 开关、自动化回归测试与性能/安全加固）
 
 ---
 
@@ -67,7 +67,11 @@ Release  v3.0.12
 | `rvc_engine.py` | 10 ms 异步环形缓冲回调、RVC 推理调度、20 ms SOLA、实时降噪热切、气口柔化、EQ、限幅、延迟统计 |
 | `tools/fast_rtrvc.py` | 子类化加速引擎（GPU FP16 索引、中文路径、RMVPE 置信度门控、清音保护、FP32/相位锁相运行时热补丁） |
 | `tools/gtcrn_denoiser.py` | 16 kHz 因果轻量 AI 输入降噪器（配合 `tools/denoise/gtcrn_simple.onnx`） |
-| `tools/updater.py` | 内置自动更新、GitHub 全历史版本号切换、白名单原子覆盖与 `backups/` 本地回滚引擎（零第三方依赖） |
+| `tools/updater.py` | 内置自动更新、GitHub 全历史版本号切换、HTTPS/路径/体积边界校验、无 pycache 污染备份与回滚引擎（零第三方依赖） |
+| `tools/fx_rack.py` / `tools/fx_rack_widget.py` | 跨 RVC 前后级 12 模块实时 DSP 效果机架与拖拽 UI（链内统一 float64、防抖持久化与原地参数更新） |
+| `tools/calibrator.py` / `tools/calib_dialog.py` / `tools/offline_dialog.py` | HuBERT 浅层声纹自动校准与离线高音质批量变声 |
+| `tools/launcher.py` | 跨编码启动器与 PySide6 自动检测 |
+| `tests/` | 自动化回归测试套件（DSP 效果机架、GTCRN、校准、环形缓冲/耳返重采样、CUDA Graph、更新器安全与原子 IO） |
 | `audio_diagnostics.py` | 历史离线单声道峰值/RMS/F0 分析模块（`v3.0.2` 起主界面不再调用） |
 | `tools/cuda_graph.py` | CUDA Graph 抓图上限（默认 16）、同步淘汰与失败退回 eager |
 | `tools/file_io.py` | 文本读取编码兼容辅助 |

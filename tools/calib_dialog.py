@@ -5,14 +5,13 @@ import threading
 
 import numpy as np
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QPainter, QPainterPath
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QDialog,
     QFileDialog,
     QFrame,
-    QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
     QProgressBar,
@@ -238,13 +237,9 @@ class CalibrationDialog(QDialog):
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(12, 12, 12, 12)
+        self._dark_shadow = bool(dark)
         shell = QFrame()
         shell.setObjectName("trayShell")
-        shadow = QGraphicsDropShadowEffect(shell)
-        shadow.setBlurRadius(28)
-        shadow.setOffset(0, 6)
-        shadow.setColor(QColor(0, 0, 0, 145) if dark else QColor(24, 24, 27, 48))
-        shell.setGraphicsEffect(shadow)
         slay = QVBoxLayout(shell)
         slay.setContentsMargins(20, 16, 20, 16)
         slay.setSpacing(12)
@@ -880,7 +875,12 @@ class CalibrationDialog(QDialog):
         excl = self.studio.out_combo.currentText() if hasattr(self.studio, "out_combo") else ""
 
         def _done(err=""):
-            self._play_done.emit(key, err or "")
+            if getattr(self, "_closing", False):
+                return
+            try:
+                self._play_done.emit(key, err or "")
+            except RuntimeError:
+                pass
 
         ok = eng.play_audition(audio, sr, preferred_name=mon, preferred_hostapi=host, exclude_name=excl, on_done=_done)
         if not ok:
@@ -947,15 +947,23 @@ class CalibrationDialog(QDialog):
         return any(w.isRunning() for w in list(_ORPHAN_CALIB_WORKERS) + list(self._live_workers))
 
     def _cleanup_workers(self):
+        self._closing = True
         self._stop_playback()
         for w in list(self._live_workers):
             try:
                 if hasattr(w, "request_stop"):
                     w.request_stop()
                 if w.isRunning():
-                    w.wait(10000)
+                    w.wait(4000)
                 if w.isRunning():
-                    # 仍未退出时脱离父对象并托管，避免 Qt 销毁运行中 QThread 触发 0xC0000409 崩溃
+                    # 仍未退出时先断开全部信号再脱离父对象托管，防野回调与 0xC0000409 崩溃
+                    for sig_name in ("level", "progress", "finished_ok", "failed", "finished"):
+                        sig = getattr(w, sig_name, None)
+                        if sig is not None:
+                            try:
+                                sig.disconnect()
+                            except Exception:
+                                pass
                     w.setParent(None)
                     _ORPHAN_CALIB_WORKERS.append(w)
                     w.finished.connect(
@@ -971,6 +979,20 @@ class CalibrationDialog(QDialog):
         self._run_worker = None
         self._rec_busy = False
         self._run_busy = False
+
+    def paintEvent(self, _event):
+        # 轻量分层柔影替代整窗体 QGraphicsDropShadowEffect，避免录麦动画期间每帧全窗 CPU 模糊
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = self.rect().adjusted(12, 12, -12, -12)
+        dark = getattr(self, "_dark_shadow", False)
+        alphas = (28, 18, 11, 6, 3) if dark else (14, 9, 6, 3, 2)
+        for i, a in enumerate(alphas):
+            d = i * 2 + 1
+            path = QPainterPath()
+            path.addRoundedRect(r.adjusted(-d, -d + 2, d, d + 4), 14 + d * 0.5, 14 + d * 0.5)
+            p.fillPath(path, QColor(0, 0, 0, a))
+        p.end()
 
     def reject(self):
         self._cleanup_workers()

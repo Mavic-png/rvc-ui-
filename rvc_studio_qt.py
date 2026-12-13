@@ -898,6 +898,12 @@ class DesignSlider(QSlider):
 
     def _paint(self):
         p = QPainter(self)
+        try:
+            self._paint_body(p)
+        finally:
+            p.end()
+
+    def _paint_body(self, p):
         p.setRenderHint(QPainter.Antialiasing)
         w, h = self.width(), self.height()
         cy = h / 2.0
@@ -1210,8 +1216,16 @@ class ThemeTransitionOverlay(QWidget):
         outer_r = self._progress * (self._max_r + self._feather)
         inner_r = max(0.0, outer_r - self._feather)
 
-        buf = self._old_img.copy()
-        buf.setDevicePixelRatio(self._dpr)
+        buf = getattr(self, "_scratch_img", None)
+        if buf is None or buf.size() != self._old_img.size() or buf.format() != self._old_img.format():
+            buf = self._old_img.copy()
+            buf.setDevicePixelRatio(self._dpr)
+            self._scratch_img = buf
+        else:
+            cp = QPainter(buf)
+            cp.setCompositionMode(QPainter.CompositionMode_Source)
+            cp.drawImage(0, 0, self._old_img)
+            cp.end()
         if outer_r > 0.5:
             bp = QPainter(buf)
             bp.setRenderHint(QPainter.Antialiasing)
@@ -1550,6 +1564,12 @@ class WaveformWidget(QWidget):
 
     def _paint(self):
         p = QPainter(self)
+        try:
+            self._paint_body(p)
+        finally:
+            p.end()
+
+    def _paint_body(self, p):
         p.setRenderHint(QPainter.Antialiasing)
         w, h = self.width(), self.height()
         if w < 10 or h < 10:
@@ -1589,27 +1609,22 @@ class WaveformWidget(QWidget):
         n = data.size
         cols = max(2, w - 2)
         step = max(1, n // cols)
+        n_cols = min(cols, n // step)
+        if n_cols < 2:
+            return
         mid = h / 2.0
         amp = (h - 14) / 2.0
 
-        tops, bottoms = [], []
-        for x in range(cols):
-            seg = data[x * step:(x + 1) * step]
-            if seg.size == 0:
-                continue
-            hi = float(seg.max()) * gain
-            lo = float(seg.min()) * gain
-            hi = max(-1.0, min(1.0, hi))
-            lo = max(-1.0, min(1.0, lo))
-            tops.append((x + 1, mid - hi * amp))
-            bottoms.append((x + 1, mid - lo * amp))
-        if len(tops) < 2:
-            return
+        # 向量化包络降采样（替代逐像素 Python 循环）
+        grid = data[: n_cols * step].reshape(n_cols, step)
+        hi_v = np.clip(grid.max(axis=1) * gain, -1.0, 1.0)
+        lo_v = np.clip(grid.min(axis=1) * gain, -1.0, 1.0)
+        top_ys = (mid - hi_v * amp).tolist()
+        bot_ys = (mid - lo_v * amp).tolist()
+        top_pts = [QPointF(x + 1, y) for x, y in enumerate(top_ys)]
+        bot_pts = [QPointF(x + 1, y) for x, y in enumerate(bot_ys)]
 
-        poly = QPolygonF(
-            [QPointF(x, y) for x, y in tops]
-            + [QPointF(x, y) for x, y in reversed(bottoms)]
-        )
+        poly = QPolygonF(top_pts + bot_pts[::-1])
         col = QColor(T.get(self.color_key, T["INK"]))
         fill = QColor(col)
         fill.setAlpha(62)
@@ -1619,8 +1634,8 @@ class WaveformWidget(QWidget):
 
         p.setBrush(Qt.NoBrush)
         p.setPen(QPen(col, 1.4))
-        p.drawPolyline([QPointF(x, y) for x, y in tops])
-        p.drawPolyline([QPointF(x, y) for x, y in bottoms])
+        p.drawPolyline(top_pts)
+        p.drawPolyline(bot_pts)
 
         p.setPen(QColor(T["HELPER"]))
         p.setFont(QFont("Microsoft YaHei UI", 7))
@@ -1891,8 +1906,6 @@ class TrayPopover(QWidget):
         if self._btn_theme is not None:
             self._btn_theme.set_dark(dark)
             self._btn_theme.setToolTip("切换到暖纸浅色" if dark else "切换到炭黑夜间")
-        if hasattr(self, "fx_rack_page") and self.fx_rack_page is not None:
-            self.fx_rack_page.apply_theme(T)
         for w in self.findChildren(QWidget):
             _safe_update_widget(w)
         _safe_update_widget(self)
@@ -2460,6 +2473,19 @@ def _parse_win_hotkey(spec):
     return None
 
 
+if sys.platform == "win32":
+    import ctypes as _win_ctypes
+    from ctypes import wintypes as _win_wintypes
+    try:
+        _WIN_USER32 = _win_ctypes.windll.user32
+    except Exception:
+        _WIN_USER32 = None
+else:
+    _win_ctypes = None
+    _win_wintypes = None
+    _WIN_USER32 = None
+
+
 class _WinHotkeyFilter(QAbstractNativeEventFilter):
     """拦截 Win32 WM_HOTKEY（纯 RegisterHotKey，无键盘钩子，不触发反作弊）。"""
 
@@ -2468,22 +2494,9 @@ class _WinHotkeyFilter(QAbstractNativeEventFilter):
         self._on_trigger = on_trigger
 
     def nativeEventFilter(self, event_type, message):
-        if sys.platform == "win32" and event_type in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+        if _win_wintypes is not None and event_type in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
             try:
-                import ctypes
-
-                class _MSG(ctypes.Structure):
-                    _fields_ = [
-                        ("hwnd", ctypes.c_void_p),
-                        ("message", ctypes.c_uint),
-                        ("wParam", ctypes.c_size_t),
-                        ("lParam", ctypes.c_ssize_t),
-                        ("time", ctypes.c_uint),
-                        ("pt_x", ctypes.c_long),
-                        ("pt_y", ctypes.c_long),
-                    ]
-
-                msg = _MSG.from_address(int(message))
+                msg = _win_wintypes.MSG.from_address(int(message))
                 if msg.message == 0x0312:  # WM_HOTKEY
                     self._on_trigger(int(msg.wParam))
                     return True, 0
@@ -2621,10 +2634,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.1.12")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.1.13")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.1.12"
+    APP_VERSION = "v3.1.13"
 
 
 _ORPHAN_STUDIO_WORKERS = []
@@ -2877,6 +2890,11 @@ class Studio(QMainWindow):
         self._hot_model_timer = QTimer(self)
         self._hot_model_timer.setSingleShot(True)
         self._hot_model_timer.timeout.connect(self._run_hot_model_switch)
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(450)
+        self._save_timer.timeout.connect(self._save_settings)
+        self._latest_index_rate = 0.0
         self.refresh_devices(scan_models=False)
         self._load_settings()
         self._sync_mini_meta()
@@ -3264,17 +3282,18 @@ class Studio(QMainWindow):
 
     def nativeEvent(self, eventType, message):
         """Windows 无边框窗体四边/四角原生拖拽缩放（支持 4K 任意 DPI 缩放与多屏负坐标）。"""
-        if sys.platform == "win32" and not self.isMaximized() and eventType in (b"windows_generic_MSG", "windows_generic_MSG"):
+        if (
+            _WIN_USER32 is not None
+            and not self.isMaximized()
+            and eventType in (b"windows_generic_MSG", "windows_generic_MSG")
+        ):
             try:
-                import ctypes
-                from ctypes import wintypes
-
-                msg = wintypes.MSG.from_address(int(message))
+                msg = _win_wintypes.MSG.from_address(int(message))
                 if msg.message == 0x0084:  # WM_NCHITTEST
-                    x = ctypes.c_short(msg.lParam & 0xFFFF).value
-                    y = ctypes.c_short((msg.lParam >> 16) & 0xFFFF).value
-                    rc = wintypes.RECT()
-                    if ctypes.windll.user32.GetWindowRect(int(msg.hWnd), ctypes.byref(rc)):
+                    x = _win_ctypes.c_short(msg.lParam & 0xFFFF).value
+                    y = _win_ctypes.c_short((msg.lParam >> 16) & 0xFFFF).value
+                    rc = _win_wintypes.RECT()
+                    if _WIN_USER32.GetWindowRect(int(msg.hWnd), _win_ctypes.byref(rc)):
                         dpr = max(1.0, float(self.devicePixelRatioF()))
                         # 外缘 12px 投影 + 内缘 6px 抓手区，兼顾精准缩放与不误触内部按钮
                         pad = int(round(18 * dpr))
@@ -3493,6 +3512,8 @@ class Studio(QMainWindow):
             btn.style().unpolish(btn)
             btn.style().polish(btn)
         self._refresh_nav_icons(active_index=index)
+        if index == 3 and self.running:
+            self._poll_status()
 
     def _refresh_nav_icons(self, active_index=None):
         if not self._modern or not hasattr(self, "nav_buttons"):
@@ -3859,6 +3880,17 @@ class Studio(QMainWindow):
         model_cats = {}
         seen_inodes = {}
         dir_pth_counts = {}
+        indexes = []
+        seen_idx = set()
+
+        def _add_index(full, rel_to_rvc):
+            if "trained_" in os.path.basename(full).lower():
+                return
+            fid = self._file_identity(full)
+            if fid in seen_idx:
+                return
+            seen_idx.add(fid)
+            indexes.append(os.path.relpath(full, RVC_DIR).replace("\\", "/") if rel_to_rvc else full)
 
         def _walk_root(root_dir, is_default):
             if not root_dir or not os.path.isdir(root_dir):
@@ -3868,7 +3900,11 @@ class Studio(QMainWindow):
                 dn[:] = sorted(d for d in dn if d.lower() not in _SKIP_SCAN_DIRS)
                 dp_key = os.path.normcase(os.path.abspath(dp))
                 for f in sorted(fn):
-                    if not f.lower().endswith(".pth"):
+                    fl = f.lower()
+                    if fl.endswith(".index"):
+                        _add_index(os.path.normpath(os.path.join(dp, f)), rel_to_rvc=is_default)
+                        continue
+                    if not fl.endswith(".pth"):
                         continue
                     is_ckpt = bool(re.search(r"_e\d+_s\d+\.pth$", f))
                     if is_ckpt and not show_ckpt:
@@ -3925,37 +3961,17 @@ class Studio(QMainWindow):
         self._rebuild_model_list()
 
         cur_idx = self.index_combo.currentText().strip()
-        idx_paths = (
-            glob.glob(os.path.join(RVC_DIR, "assets", "indices", "*.index"))
-            + glob.glob(os.path.join(RVC_DIR, "assets", "indices", "**", "*.index"), recursive=True)
-            + glob.glob(os.path.join(WEIGHTS_DIR, "*.index"))
-            + glob.glob(os.path.join(WEIGHTS_DIR, "**", "*.index"), recursive=True)
-            + glob.glob(os.path.join(LOGS_DIR, "*", "*.index"))
-        )
-        indexes = []
-        seen_idx = set()
-        for p in sorted(idx_paths):
-            if not os.path.isfile(p) or "trained_" in os.path.basename(p).lower():
-                continue
-            fid = self._file_identity(p)
-            if fid in seen_idx:
-                continue
-            seen_idx.add(fid)
-            indexes.append(os.path.relpath(p, RVC_DIR).replace("\\", "/"))
-        for ed in self.extra_model_dirs:
-            if not ed or not os.path.isdir(ed):
-                continue
-            for dp, dn, fn in os.walk(ed):
+        # WEIGHTS_DIR 与 extra_model_dirs 已在单次 _walk_root 中收集完毕，这里仅补扫 assets/indices 与 logs/*
+        idx_dir = os.path.join(RVC_DIR, "assets", "indices")
+        if os.path.isdir(idx_dir):
+            for dp, dn, fn in os.walk(idx_dir):
                 dn[:] = sorted(d for d in dn if d.lower() not in _SKIP_SCAN_DIRS)
                 for f in sorted(fn):
-                    if not f.lower().endswith(".index") or "trained_" in f.lower():
-                        continue
-                    full = os.path.normpath(os.path.join(dp, f))
-                    fid = self._file_identity(full)
-                    if fid in seen_idx:
-                        continue
-                    seen_idx.add(fid)
-                    indexes.append(full)
+                    if f.lower().endswith(".index"):
+                        _add_index(os.path.normpath(os.path.join(dp, f)), rel_to_rvc=True)
+        for p in sorted(glob.glob(os.path.join(LOGS_DIR, "*", "*.index"))):
+            if os.path.isfile(p):
+                _add_index(os.path.normpath(p), rel_to_rvc=True)
         indexes.sort(key=lambda s: (os.path.isabs(s), s.lower()))
         extra_idxs = [cur_idx] + [
             str(p.get("index") or "").strip()
@@ -4035,7 +4051,13 @@ class Studio(QMainWindow):
         if not self.running or self.engine is None:
             return
         if self._hot_busy:
-            self._hot_pending = (fn, label, status_hint)
+            # 按 label 去重并保序排队：同类型连续修改只保留最新值，不同类型（如切算法+切索引）不互踩
+            q = getattr(self, "_hot_queue", None)
+            if q is None:
+                q = []
+                self._hot_queue = q
+            q[:] = [item for item in q if item[1] != label]
+            q.append((fn, label, status_hint))
             return
         if status_hint and hasattr(self, "chip_status"):
             self.chip_status.setText(status_hint)
@@ -4052,9 +4074,9 @@ class Studio(QMainWindow):
         self._hot_busy = False
         if not ok and label:
             self.append_log("热切换失败：%s" % label)
-        if self._hot_pending is not None:
-            fn, nxt_label, nxt_hint = self._hot_pending
-            self._hot_pending = None
+        q = getattr(self, "_hot_queue", None)
+        if q:
+            fn, nxt_label, nxt_hint = q.pop(0)
             self._enqueue_hot_task(fn, nxt_label, nxt_hint)
             return
         if self.running and hasattr(self, "chip_status"):
@@ -4141,6 +4163,7 @@ class Studio(QMainWindow):
                 set_widget_prop(badge, "state", "off")
                 badge.setToolTip("当前未加载特征索引")
             return
+        self._last_badge_be = None
         txt = self.index_combo.currentText() if idx_text is None else idx_text
         active = txt not in ("", "（不使用索引）")
         badge.setText("已选索引" if active else "未使用")
@@ -4908,9 +4931,8 @@ class Studio(QMainWindow):
         s.valueChanged.connect(lambda v, lv=value, f=fmt, sf=suffix: lv.setText(f(v) + sf))
 
         def _apply_text(k=key, sl=s, f=fmt, sf=suffix, lo=lo, hi=hi):
-            import re as _re
             txt = value.text().replace(sf, "")
-            m = _re.search(r"[-+]?\d*\.?\d+", txt)
+            m = re.search(r"[-+]?\d*\.?\d+", txt)
             if not m:
                 value.setText(f(sl.value()) + sf)
                 return
@@ -4925,7 +4947,6 @@ class Studio(QMainWindow):
             value.setText(f(sl.value()) + sf)
 
         value.editingFinished.connect(_apply_text)
-        value.returnPressed.connect(_apply_text)
         self.sliders[key] = s
         self.value_edits[key] = value
         top.addWidget(lab)
@@ -5393,43 +5414,37 @@ class Studio(QMainWindow):
         finally:
             self._fx_syncing = False
             self._preset_guard = False
-        self._save_settings()
+        self._schedule_save_settings()
 
     def _sync_slider_to_fx_rack(self, key, raw, push_engine=True):
         if getattr(self, "_fx_syncing", False):
             return
         if not hasattr(self, "fx_rack_page") or self.fx_rack_page is None:
             return
-        st = self.fx_rack_page.get_state()
-        mods = st["modules"]
-        order = list(st["order"])
-
-        def _ensure_mounted(mid):
-            if mid not in order:
-                ins = order.index("limiter") if "limiter" in order else len(order)
-                order.insert(ins, mid)
-
         if key == "deess":
-            mods["deesser"]["amount"] = float(raw)
-            mods["deesser"]["enabled"] = float(raw) > 0.5
-            if float(raw) > 0.5:
-                _ensure_mounted("deesser")
+            st = self.fx_rack_page.update_module_param(
+                "deesser", "amount", float(raw),
+                enabled=(float(raw) > 0.5), ensure_mounted=(float(raw) > 0.5),
+            )
         elif key == "eq_high":
             if float(raw) > 0.05:
-                mods["eq"]["high_shelf_db"] = -float(raw)
-                mods["eq"]["enabled"] = True
-                _ensure_mounted("eq")
-            elif float(mods["eq"].get("high_shelf_db", 0.0)) < 0.0:
-                mods["eq"]["high_shelf_db"] = 0.0
+                st = self.fx_rack_page.update_module_param(
+                    "eq", "high_shelf_db", -float(raw),
+                    enabled=True, ensure_mounted=True,
+                )
+            else:
+                cur_hs = self.fx_rack_page.get_module_param("eq", "high_shelf_db", 0.0)
+                if cur_hs < 0.0:
+                    st = self.fx_rack_page.update_module_param("eq", "high_shelf_db", 0.0)
+                else:
+                    return
         elif key == "voice_sim":
-            mods["voice_sim"]["amount"] = float(raw)
-            mods["voice_sim"]["enabled"] = float(raw) > 0.5
-            if float(raw) > 0.5:
-                _ensure_mounted("voice_sim")
+            st = self.fx_rack_page.update_module_param(
+                "voice_sim", "amount", float(raw),
+                enabled=(float(raw) > 0.5), ensure_mounted=(float(raw) > 0.5),
+            )
         else:
             return
-        st["order"] = order
-        self.fx_rack_page.set_state(st, silent=True)
         if push_engine and self.engine is not None and hasattr(self.engine, "set_fx_rack_state"):
             self.engine.set_fx_rack_state(st)
 
@@ -5551,39 +5566,54 @@ class Studio(QMainWindow):
             if key in ("deess", "eq_high", "voice_sim"):
                 self._sync_slider_to_fx_rack(key, raw, push_engine=False)
             return
+        no_fx_ui = getattr(self, "fx_rack_page", None) is None
         if key == "voice_sim":
-            if self.engine is not None:
+            if self.engine is not None and (no_fx_ui or getattr(self.engine, "fx_rack", None) is None):
                 self.engine.set_voice_sim(raw / 100.0)
             self._sync_slider_to_fx_rack(key, raw)
+            self._schedule_save_settings()
             return
         if key == "naturalness":
             if self.engine is not None and hasattr(self.engine, "set_naturalness"):
                 self.engine.set_naturalness(raw / 100.0)
+            self._schedule_save_settings()
             return
         if key == "eq_high":
-            if self.engine is not None:
+            if self.engine is not None and (no_fx_ui or getattr(self.engine, "fx_rack", None) is None):
                 self.engine.set_eq_high(raw)
             self._sync_slider_to_fx_rack(key, raw)
+            self._schedule_save_settings()
             return
         if key == "deess":
+            if self.engine is not None and (no_fx_ui or getattr(self.engine, "fx_rack", None) is None):
+                self.engine._apply_slider("deess", raw / 100.0)
             self._sync_slider_to_fx_rack(key, raw)
+            self._schedule_save_settings()
+            return
         if self.engine is not None and key in ("input_gain", "output_gain"):
             self.engine.set_gain(
                 self.sliders["input_gain"].value() / 100.0,
                 self.sliders["output_gain"].value() / 100.0,
             )
+            self._schedule_save_settings()
+            return
         if key in BUFFER_KEYS:
             self._sync_latency_preset()
+            self._schedule_save_settings()
             if self.running:
                 self.lbl_restart.setText("缓冲参数已修改，重启音频后生效")
                 self.lbl_restart.setVisible(True)
             return
+        if key == "index_rate":
+            self._latest_index_rate = raw / 100.0
         if not self.running:
+            self._schedule_save_settings()
             return
         if key == "formant":
             # 防抖 150ms 下发 formant，避免拖动时连续抓 CUDA Graph 导致卡顿和打满缓存
             self._pending_formant = raw / 100.0
             self._formant_timer.start(150)
+            self._schedule_save_settings()
             return
         if key == "index_rate":
             self._index_rate_seq = getattr(self, "_index_rate_seq", 0) + 1
@@ -5595,7 +5625,7 @@ class Studio(QMainWindow):
                         eng = self.engine
                         my_seq = self._index_rate_seq
                         def _load_idx(p=idx_path, s=my_seq):
-                            cur_rate = self.sliders["index_rate"].value() / 100.0 if "index_rate" in self.sliders else 0.0
+                            cur_rate = float(getattr(self, "_latest_index_rate", 0.0))
                             if getattr(self, "_index_rate_seq", 0) != s and cur_rate <= 0.0:
                                 return False
                             return eng.hot_switch_index(p, cur_rate)
@@ -5604,6 +5634,7 @@ class Studio(QMainWindow):
                             "加载索引",
                             "● 加载索引中…",
                         )
+                        self._schedule_save_settings()
                         return
         scale = {"formant": 100.0, "index_rate": 100.0, "rms_mix_rate": 100.0,
                  "protect": 100.0, "deess": 100.0}.get(key)
@@ -5613,6 +5644,7 @@ class Studio(QMainWindow):
             self.engine._apply_slider(key, raw)
         except Exception:
             pass
+        self._schedule_save_settings()
 
     def _on_scope_toggled(self, checked):
         on = bool(checked)
@@ -5641,7 +5673,12 @@ class Studio(QMainWindow):
         ][:parts]
 
     def _ui_wave_visible(self):
-        main_vis = self.isVisible() and not self.isMinimized()
+        main_vis = (
+            self.isVisible()
+            and not self.isMinimized()
+            and hasattr(self, "pages")
+            and self.pages.currentIndex() == 0
+        )
         mini_vis = hasattr(self, "mini_bar") and self.mini_bar.isVisible()
         return main_vis, mini_vis
 
@@ -5840,7 +5877,14 @@ class Studio(QMainWindow):
             act = menu.addAction(lbl)
             act.setCheckable(True)
             act.setChecked(val == cur)
-            act.triggered.connect(lambda _c=False, v=val: (self._set_monitor_device(v), self._on_monitor_changed()))
+            act.triggered.connect(
+                lambda _c=False, v=val: (
+                    self.monitor_combo.blockSignals(True),
+                    self._set_monitor_device(v),
+                    self.monitor_combo.blockSignals(False),
+                    self._on_monitor_changed(),
+                )
+            )
         menu.addSeparator()
         a_test = menu.addAction("▶  播放监听测试音")
         a_test.triggered.connect(self._test_monitor_device)
@@ -6248,7 +6292,9 @@ class Studio(QMainWindow):
                 norm_dirs.append(nd)
         self.extra_model_dirs = norm_dirs
         self._update_dir_button_hint()
-        self._apply_theme(data.get("theme", "light"))
+        saved_theme = data.get("theme", "light")
+        if saved_theme != self.theme:
+            self._apply_theme(saved_theme)
 
         def set_combo(combo, value, editable):
             if not value:
@@ -6372,7 +6418,19 @@ class Studio(QMainWindow):
                 self._sync_slider_to_fx_rack("voice_sim", self.sliders["voice_sim"].value())
         self._sync_latency_preset()
 
+    def _schedule_save_settings(self):
+        if getattr(self, "_preset_guard", False) or getattr(self, "_switching_model_ui", False):
+            return
+        tmr = getattr(self, "_save_timer", None)
+        if tmr is not None:
+            tmr.start()
+        else:
+            self._save_settings()
+
     def _save_settings(self):
+        tmr = getattr(self, "_save_timer", None)
+        if tmr is not None and tmr.isActive():
+            tmr.stop()
         data = {
             "pth": self.pth_combo.currentText(),
             "index": self.index_combo.currentText(),
@@ -6552,7 +6610,11 @@ class Studio(QMainWindow):
         self._formant_timer.stop()
         self._hot_model_timer.stop()
         self._hot_pending = None
+        if hasattr(self, "_hot_queue") and self._hot_queue:
+            self._hot_queue.clear()
         self._pending_formant = None
+        if getattr(self, "_save_timer", None) is not None and self._save_timer.isActive():
+            self._save_settings()
         self._reset_audition_ui()
         self.wave_out.clear()
         self.wave_in.clear()
@@ -6650,34 +6712,41 @@ class Studio(QMainWindow):
             return
         if st["running"]:
             self._last_delay_ms = int(st["delay_ms"])
-            self.stat_sr.setText("%d Hz" % st["sr"])
-            self.stat_delay.setText("%d ms" % st["delay_ms"])
-            self.stat_infer.setText("%d ms" % st["infer_ms"])
-            cb_avg = float(st.get("cb_avg_ms", 0.0))
-            blk_ms = max(1.0, float(st.get("block_ms", 250) or 250))
-            load_pct = int(round(cb_avg / blk_ms * 100.0))
-            self.stat_cb_avg.setText("%.1f ms (%d%%)" % (cb_avg, load_pct))
-            self.stat_cb_p95.setText("%.1f ms" % st.get("cb_p95_ms", 0.0))
-            self.stat_cb_p99.setText("%.1f ms" % st.get("cb_p99_ms", 0.0))
             ov = int(st.get("overflows", 0))
             uf = int(st.get("underflows", 0))
-            self.stat_overrun.setText("%d / %d" % (ov, uf))
             be = st.get("index_backend", "none")
-            if hasattr(self, "stat_index"):
-                fp = "FP32 · " if st.get("vocoder_fp32") else "FP16 · "
-                self.stat_index.setText(
-                    fp + ("GPU" if be == "gpu_fp16" else ("CPU" if be == "cpu_faiss" else "无索引"))
-                )
-            if hasattr(self, "stat_precision"):
-                if st.get("full_fp32"):
-                    self.stat_precision.setText("FP32")
-                elif st.get("vocoder_fp32"):
-                    self.stat_precision.setText("混合")
-                else:
-                    self.stat_precision.setText("FP16")
-            self._update_index_badge(backend=be)
-            self.lbl_side_stat.setText("运行 · %d ms · 溢出 %d" % (st["delay_ms"], ov + uf))
-            self._sync_mini_meta()
+            on_perf_page = hasattr(self, "pages") and self.pages.currentIndex() == 3
+            if on_perf_page:
+                self.stat_sr.setText("%d Hz" % st["sr"])
+                self.stat_delay.setText("%d ms" % st["delay_ms"])
+                self.stat_infer.setText("%d ms" % st["infer_ms"])
+                cb_avg = float(st.get("cb_avg_ms", 0.0))
+                blk_ms = max(1.0, float(st.get("block_ms", 250) or 250))
+                load_pct = int(round(cb_avg / blk_ms * 100.0))
+                self.stat_cb_avg.setText("%.1f ms (%d%%)" % (cb_avg, load_pct))
+                self.stat_cb_p95.setText("%.1f ms" % st.get("cb_p95_ms", 0.0))
+                self.stat_cb_p99.setText("%.1f ms" % st.get("cb_p99_ms", 0.0))
+                self.stat_overrun.setText("%d / %d" % (ov, uf))
+                if hasattr(self, "stat_index"):
+                    fp = "FP32 · " if st.get("vocoder_fp32") else "FP16 · "
+                    self.stat_index.setText(
+                        fp + ("GPU" if be == "gpu_fp16" else ("CPU" if be == "cpu_faiss" else "无索引"))
+                    )
+                if hasattr(self, "stat_precision"):
+                    if st.get("full_fp32"):
+                        self.stat_precision.setText("FP32")
+                    elif st.get("vocoder_fp32"):
+                        self.stat_precision.setText("混合")
+                    else:
+                        self.stat_precision.setText("FP16")
+            if be != getattr(self, "_last_badge_be", None):
+                self._last_badge_be = be
+                self._update_index_badge(backend=be)
+            side_txt = "运行 · %d ms · 溢出 %d" % (st["delay_ms"], ov + uf)
+            if self.lbl_side_stat.text() != side_txt:
+                self.lbl_side_stat.setText(side_txt)
+            if hasattr(self, "mini_bar") and self.mini_bar.isVisible():
+                self._sync_mini_meta()
             if hasattr(self, "fx_rack_page") and self.fx_rack_page is not None and self.fx_rack_page.isVisible():
                 self.fx_rack_page.update_meters(st.get("fx_meters") or {})
 
@@ -6959,6 +7028,14 @@ class Studio(QMainWindow):
                 if w.isRunning():
                     w.wait(timeout_ms)
                 if w.isRunning():
+                    # 脱离前先断开全部信号，防止孤儿线程回调已析构的 Studio/Dialog
+                    for sig_name in ("done", "ok", "failed", "progress", "finished"):
+                        sig = getattr(w, sig_name, None)
+                        if sig is not None:
+                            try:
+                                sig.disconnect()
+                            except Exception:
+                                pass
                     w.setParent(None)
                     _ORPHAN_STUDIO_WORKERS.append(w)
                     w.finished.connect(

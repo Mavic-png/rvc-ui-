@@ -68,9 +68,9 @@ GPU_INDEX_MAX_BYTES = 256 * 1024 * 1024
 # Flow 滑动一致隐变量环形白噪表长度（4096 帧 ≈ 41 秒，零逐块 CPU RNG 与 H2D 拷贝）
 _FLOW_NOISE_RING = 4096
 _FLOW_NOISE_PAD = 1024
-# 预生成 65536 采样高保真高斯白噪表，供 SineGen 在 CUDA Graph 内零 Philox RNG 复用（彻底避免双卡切卡 Offset increment 报错）
+# 预生成 262144 采样高保真高斯白噪表（覆盖 48kHz 长块零 repeat 分配），供 SineGen 在 CUDA Graph 内零 Philox RNG 复用
 _SINEGEN_NOISE_CPU = torch.from_numpy(
-    np.random.default_rng(1337).standard_normal(65536).astype(np.float32)
+    np.random.default_rng(1337).standard_normal(262144).astype(np.float32)
 )
 
 
@@ -233,10 +233,11 @@ def _patch_sinegen_hifi(sin_gen):
     def _hifi_forward(self, f0, upp):
         with torch.no_grad():
             f0_t = f0[:, None].transpose(1, 2)
-            f0_buf = torch.zeros(f0_t.shape[0], f0_t.shape[1], self.dim, device=f0_t.device)
-            f0_buf[:, :, 0] = f0_t[:, :, 0]
-            for idx in range(self.harmonic_num):
-                f0_buf[:, :, idx + 1] = f0_buf[:, :, 0] * (idx + 2)
+            harm_m = getattr(self, "_rvc_harm_mults", None)
+            if harm_m is None or harm_m.shape[-1] != self.dim or harm_m.device != f0_t.device or harm_m.dtype != f0_t.dtype:
+                harm_m = torch.arange(1, self.dim + 1, device=f0_t.device, dtype=f0_t.dtype).view(1, 1, self.dim)
+                self._rvc_harm_mults = harm_m
+            f0_buf = f0_t * harm_m
             rad_values = (f0_buf / self.sampling_rate) % 1
             if not getattr(self, "deterministic_phase", True):
                 rand_ini = torch.rand(f0_buf.shape[0], f0_buf.shape[2], device=f0_buf.device)
@@ -333,69 +334,87 @@ def _patch_net_g_hifi(net_g, if_f0=1):
             _scalar_cache[iv] = t
         return t
 
+    def _hifi_infer_core(
+        self, phone, phone_lengths, pitch, nsff0, sid, with_f0,
+        skip_head=None, return_length=None, return_length2=None,
+        noise_z=None, dec_left_pad=0, dec_right_pad=0, n_res_override=None,
+    ):
+        g = self.emb_g(sid).unsqueeze(-1)
+        noise_scale = float(getattr(self, "noise_scale", 0.66666))
+        lpad = 0
+        rpad = 0
+        dec_len = 0
+        trim_frames = None
+        if skip_head is not None and return_length is not None:
+            head = int(skip_head.item()) if isinstance(skip_head, torch.Tensor) else int(skip_head)
+            length = int(return_length.item()) if isinstance(return_length, torch.Tensor) else int(return_length)
+            flow_head = max(head - 24, 0) if _enc_has_skip else 0
+            dec_head = head - flow_head
+            if _enc_has_skip:
+                m_p, logs_p, x_mask = self.enc_p(phone, pitch, phone_lengths, _wrap_int(flow_head, _enc_skip_tensor))
+            else:
+                m_p, logs_p, x_mask = self.enc_p(phone, pitch, phone_lengths)
+            eps = noise_z.to(m_p.dtype) if (noise_z is not None and noise_z.shape == m_p.shape) else torch.randn_like(m_p)
+            z_p = (m_p + torch.exp(logs_p) * eps * noise_scale) * x_mask
+            z = self.flow(z_p, x_mask, g=g, reverse=True)
+            lpad = max(0, min(int(dec_left_pad), dec_head))
+            rpad = max(0, min(int(dec_right_pad), z.shape[-1] - (dec_head + length)))
+            dec_len = lpad + length + rpad
+            z = z[:, :, dec_head - lpad : dec_head + length + rpad]
+            x_mask = x_mask[:, :, dec_head - lpad : dec_head + length + rpad]
+            if with_f0:
+                nsff0 = nsff0[:, head - lpad : head + length + rpad]
+            rl2 = int(return_length2.item()) if isinstance(return_length2, torch.Tensor) else int(return_length2 or length)
+            if lpad > 0 or rpad > 0:
+                n_res_dec = int(n_res_override) if n_res_override else (
+                    int(math.ceil(rl2 * dec_len / float(length))) if rl2 != length else dec_len
+                )
+                if with_f0 and _dec_has_n_res and rl2 > 0 and n_res_dec > 0:
+                    # 消除 n_res 整数取整与 rl2/length 的微小比值差，保证 0.00 cents 准确音准
+                    pitch_corr = (n_res_dec / float(dec_len)) * (length / float(rl2))
+                    if abs(pitch_corr - 1.0) > 1e-5:
+                        nsff0 = nsff0 * pitch_corr
+                trim_frames = rl2 if _dec_has_n_res else length
+            else:
+                n_res_dec = rl2
+        else:
+            m_p, logs_p, x_mask = self.enc_p(phone, pitch, phone_lengths)
+            eps = noise_z.to(m_p.dtype) if (noise_z is not None and noise_z.shape == m_p.shape) else torch.randn_like(m_p)
+            z_p = (m_p + torch.exp(logs_p) * eps * noise_scale) * x_mask
+            z = self.flow(z_p, x_mask, g=g, reverse=True)
+            n_res_dec = return_length2
+        if with_f0:
+            if _dec_has_n_res:
+                o = self.dec(z * x_mask, nsff0, g=g, n_res=_wrap_int(n_res_dec, _dec_nres_tensor))
+            else:
+                o = self.dec(z * x_mask, nsff0, g=g)
+        else:
+            if _dec_has_n_res:
+                o = self.dec(z * x_mask, g=g, n_res=_wrap_int(n_res_dec, _dec_nres_tensor))
+            else:
+                o = self.dec(z * x_mask, g=g)
+        if trim_frames is not None and dec_len > 0:
+            upp = int(getattr(self.dec, "upp", 0) or 0)
+            if upp <= 0:
+                denom = int(n_res_dec) if (_dec_has_n_res and n_res_dec) else dec_len
+                upp = int(o.shape[-1] // max(1, denom))
+            start_s = int(round(lpad * o.shape[-1] / float(dec_len))) if lpad > 0 else 0
+            keep_s = int(trim_frames) * upp
+            if keep_s > 0:
+                o = o[:, :, start_s : start_s + keep_s]
+        return o, x_mask, (z, z_p, m_p, logs_p)
+
     if int(if_f0) == 1:
         def _hifi_infer_f0(
             self, phone, phone_lengths, pitch, nsff0, sid,
             skip_head=None, return_length=None, return_length2=None,
             noise_z=None, dec_left_pad=0, dec_right_pad=0, n_res_override=None,
         ):
-            g = self.emb_g(sid).unsqueeze(-1)
-            noise_scale = float(getattr(self, "noise_scale", 0.66666))
-            lpad = 0
-            rpad = 0
-            dec_len = 0
-            trim_frames = None
-            if skip_head is not None and return_length is not None:
-                head = int(skip_head.item()) if isinstance(skip_head, torch.Tensor) else int(skip_head)
-                length = int(return_length.item()) if isinstance(return_length, torch.Tensor) else int(return_length)
-                flow_head = max(head - 24, 0) if _enc_has_skip else 0
-                dec_head = head - flow_head
-                if _enc_has_skip:
-                    m_p, logs_p, x_mask = self.enc_p(phone, pitch, phone_lengths, _wrap_int(flow_head, _enc_skip_tensor))
-                else:
-                    m_p, logs_p, x_mask = self.enc_p(phone, pitch, phone_lengths)
-                eps = noise_z.to(m_p.dtype) if (noise_z is not None and noise_z.shape == m_p.shape) else torch.randn_like(m_p)
-                z_p = (m_p + torch.exp(logs_p) * eps * noise_scale) * x_mask
-                z = self.flow(z_p, x_mask, g=g, reverse=True)
-                lpad = max(0, min(int(dec_left_pad), dec_head))
-                rpad = max(0, min(int(dec_right_pad), z.shape[-1] - (dec_head + length)))
-                dec_len = lpad + length + rpad
-                z = z[:, :, dec_head - lpad : dec_head + length + rpad]
-                x_mask = x_mask[:, :, dec_head - lpad : dec_head + length + rpad]
-                nsff0 = nsff0[:, head - lpad : head + length + rpad]
-                rl2 = int(return_length2.item()) if isinstance(return_length2, torch.Tensor) else int(return_length2 or length)
-                if lpad > 0 or rpad > 0:
-                    n_res_dec = int(n_res_override) if n_res_override else (
-                        int(math.ceil(rl2 * dec_len / float(length))) if rl2 != length else dec_len
-                    )
-                    if _dec_has_n_res and rl2 > 0 and n_res_dec > 0:
-                        # 消除 n_res 整数取整与 rl2/length 的微小比值差，保证 0.00 cents 准确音准
-                        pitch_corr = (n_res_dec / float(dec_len)) * (length / float(rl2))
-                        if abs(pitch_corr - 1.0) > 1e-5:
-                            nsff0 = nsff0 * pitch_corr
-                    trim_frames = rl2 if _dec_has_n_res else length
-                else:
-                    n_res_dec = rl2
-            else:
-                m_p, logs_p, x_mask = self.enc_p(phone, pitch, phone_lengths)
-                eps = noise_z.to(m_p.dtype) if (noise_z is not None and noise_z.shape == m_p.shape) else torch.randn_like(m_p)
-                z_p = (m_p + torch.exp(logs_p) * eps * noise_scale) * x_mask
-                z = self.flow(z_p, x_mask, g=g, reverse=True)
-                n_res_dec = return_length2
-            if _dec_has_n_res:
-                o = self.dec(z * x_mask, nsff0, g=g, n_res=_wrap_int(n_res_dec, _dec_nres_tensor))
-            else:
-                o = self.dec(z * x_mask, nsff0, g=g)
-            if trim_frames is not None and dec_len > 0:
-                upp = int(getattr(self.dec, "upp", 0) or 0)
-                if upp <= 0:
-                    denom = int(n_res_dec) if (_dec_has_n_res and n_res_dec) else dec_len
-                    upp = int(o.shape[-1] // max(1, denom))
-                start_s = int(round(lpad * o.shape[-1] / float(dec_len))) if lpad > 0 else 0
-                keep_s = int(trim_frames) * upp
-                if keep_s > 0:
-                    o = o[:, :, start_s : start_s + keep_s]
-            return o, x_mask, (z, z_p, m_p, logs_p)
+            return _hifi_infer_core(
+                self, phone, phone_lengths, pitch, nsff0, sid, True,
+                skip_head=skip_head, return_length=return_length, return_length2=return_length2,
+                noise_z=noise_z, dec_left_pad=dec_left_pad, dec_right_pad=dec_right_pad, n_res_override=n_res_override,
+            )
 
         net_g.infer = types.MethodType(_hifi_infer_f0, net_g)
     else:
@@ -404,57 +423,11 @@ def _patch_net_g_hifi(net_g, if_f0=1):
             skip_head=None, return_length=None, return_length2=None,
             noise_z=None, dec_left_pad=0, dec_right_pad=0, n_res_override=None,
         ):
-            g = self.emb_g(sid).unsqueeze(-1)
-            noise_scale = float(getattr(self, "noise_scale", 0.66666))
-            lpad = 0
-            rpad = 0
-            dec_len = 0
-            trim_frames = None
-            if skip_head is not None and return_length is not None:
-                head = int(skip_head.item()) if isinstance(skip_head, torch.Tensor) else int(skip_head)
-                length = int(return_length.item()) if isinstance(return_length, torch.Tensor) else int(return_length)
-                flow_head = max(head - 24, 0) if _enc_has_skip else 0
-                dec_head = head - flow_head
-                if _enc_has_skip:
-                    m_p, logs_p, x_mask = self.enc_p(phone, None, phone_lengths, _wrap_int(flow_head, _enc_skip_tensor))
-                else:
-                    m_p, logs_p, x_mask = self.enc_p(phone, None, phone_lengths)
-                eps = noise_z.to(m_p.dtype) if (noise_z is not None and noise_z.shape == m_p.shape) else torch.randn_like(m_p)
-                z_p = (m_p + torch.exp(logs_p) * eps * noise_scale) * x_mask
-                z = self.flow(z_p, x_mask, g=g, reverse=True)
-                lpad = max(0, min(int(dec_left_pad), dec_head))
-                rpad = max(0, min(int(dec_right_pad), z.shape[-1] - (dec_head + length)))
-                dec_len = lpad + length + rpad
-                z = z[:, :, dec_head - lpad : dec_head + length + rpad]
-                x_mask = x_mask[:, :, dec_head - lpad : dec_head + length + rpad]
-                rl2 = int(return_length2.item()) if isinstance(return_length2, torch.Tensor) else int(return_length2 or length)
-                if lpad > 0 or rpad > 0:
-                    n_res_dec = int(n_res_override) if n_res_override else (
-                        int(math.ceil(rl2 * dec_len / float(length))) if rl2 != length else dec_len
-                    )
-                    trim_frames = rl2 if _dec_has_n_res else length
-                else:
-                    n_res_dec = rl2
-            else:
-                m_p, logs_p, x_mask = self.enc_p(phone, None, phone_lengths)
-                eps = noise_z.to(m_p.dtype) if (noise_z is not None and noise_z.shape == m_p.shape) else torch.randn_like(m_p)
-                z_p = (m_p + torch.exp(logs_p) * eps * noise_scale) * x_mask
-                z = self.flow(z_p, x_mask, g=g, reverse=True)
-                n_res_dec = return_length2
-            if _dec_has_n_res:
-                o = self.dec(z * x_mask, g=g, n_res=_wrap_int(n_res_dec, _dec_nres_tensor))
-            else:
-                o = self.dec(z * x_mask, g=g)
-            if trim_frames is not None and dec_len > 0:
-                upp = int(getattr(self.dec, "upp", 0) or 0)
-                if upp <= 0:
-                    denom = int(n_res_dec) if (_dec_has_n_res and n_res_dec) else dec_len
-                    upp = int(o.shape[-1] // max(1, denom))
-                start_s = int(round(lpad * o.shape[-1] / float(dec_len))) if lpad > 0 else 0
-                keep_s = int(trim_frames) * upp
-                if keep_s > 0:
-                    o = o[:, :, start_s : start_s + keep_s]
-            return o, x_mask, (z, z_p, m_p, logs_p)
+            return _hifi_infer_core(
+                self, phone, phone_lengths, None, None, sid, False,
+                skip_head=skip_head, return_length=return_length, return_length2=return_length2,
+                noise_z=noise_z, dec_left_pad=dec_left_pad, dec_right_pad=dec_right_pad, n_res_override=n_res_override,
+            )
 
         net_g.infer = types.MethodType(_hifi_infer_nof0, net_g)
     net_g._rvc_hifi_patched = True
@@ -571,6 +544,7 @@ def load_index_bundle(index_path, device, max_gpu_bytes=GPU_INDEX_MAX_BYTES):
     with open(index_path, "rb") as f:
         raw = np.frombuffer(f.read(), dtype=np.uint8)
     idx = faiss.deserialize_index(raw)
+    del raw
     ntotal = int(getattr(idx, "ntotal", 0) or 0)
     dim = int(getattr(idx, "d", 0) or 0)
     if ntotal <= 0 or dim <= 0:
@@ -830,16 +804,19 @@ class FastRVC(rvc_for_realtime.RVC):
         db = b.gpu_db
         k = min(8, db.shape[0])
         q_f16 = q_slice.to(torch.float16)
-        dot = torch.matmul(q_f16, db.t())
         if b.use_fp16_dist and b.gpu_half_n2 is not None:
-            score_proxy = b.gpu_half_n2 - dot
+            score_proxy = torch.addmm(
+                b.gpu_half_n2.expand(q_f16.shape[0], -1), q_f16, db.t(), beta=1.0, alpha=-1.0
+            )
             top_proxy, ix = torch.topk(score_proxy, k=k, dim=1, largest=False, sorted=False)
             q_n2 = (q_slice.float() ** 2).sum(dim=1, keepdim=True)
             d2 = torch.clamp(q_n2 + 2.0 * top_proxy.float(), min=1e-6)
         else:
+            dot = torch.matmul(q_f16, db.t()).float()
+            proxy = b.gpu_n2_f32 - 2.0 * dot
+            top_proxy, ix = torch.topk(proxy, k=k, dim=1, largest=False, sorted=False)
             q_n2 = (q_slice.float() ** 2).sum(dim=1, keepdim=True)
-            d2 = torch.clamp(q_n2 + b.gpu_n2_f32 - 2.0 * dot.float(), min=1e-6)
-            d2, ix = torch.topk(d2, k=k, dim=1, largest=False, sorted=False)
+            d2 = torch.clamp(q_n2 + top_proxy, min=1e-6)
         w = torch.reciprocal(d2).square()
         w = w / w.sum(dim=1, keepdim=True)
         mixed = torch.sum(db[ix].float() * w.unsqueeze(-1), dim=1)
@@ -1008,12 +985,17 @@ class FastRVC(rvc_for_realtime.RVC):
         out[voiced] = np.clip(np.power(2.0, semi / 12.0), 50.0, 1080.0).astype(np.float32)
         return out
 
-    def _release_quiet_tail_f0(self, f0, x_16k):
+    def _release_quiet_tail_f0(self, f0, x_16k, frm_precomputed=None):
         """句尾低能量气声/气泡音去浊：音量衰减至活跃说话 -22 dB 以下时释放 f0=0，让尾音自然化为轻气声而非机械蜂鸣。"""
         out = np.asarray(f0, dtype=np.float32)
-        if out.size < 4 or x_16k is None:
+        if out.size < 4 or (x_16k is None and frm_precomputed is None):
             return out
-        if torch.is_tensor(x_16k):
+        if frm_precomputed is not None:
+            n_f = min(out.size, int(frm_precomputed.size))
+            if n_f < 4:
+                return out
+            frm = frm_precomputed[:n_f]
+        elif torch.is_tensor(x_16k):
             x_1d = x_16k.detach().float().reshape(-1)
             n_f = min(out.size, int(x_1d.shape[0]) // 160)
             if n_f < 4:
@@ -1071,10 +1053,18 @@ class FastRVC(rvc_for_realtime.RVC):
                 x_t = x_t.unsqueeze(0)
             mel = rmvpe.mel_extractor(x_t, center=True)
         hidden = rmvpe.mel2hidden(mel)
+        # 在 hidden 同步前先向 GPU 提交 10ms RMS 计算，与 RMVPE 同一波完成，省去二次同步等待
+        frm_t = None
+        if getattr(self, "preserve_unvoiced", True) and torch.is_tensor(x):
+            x_1d = x.detach().float().reshape(-1)
+            n_fx = int(x_1d.shape[0]) // 160
+            if n_fx >= 4:
+                frm_t = torch.sqrt(x_1d[: n_fx * 160].view(n_fx, 160).square().mean(dim=1) + 1e-12)
         if "privateuseone" not in str(rmvpe.device):
             hidden_np = hidden.squeeze(0).float().cpu().numpy()
         else:
             hidden_np = np.asarray(hidden[0], dtype=np.float32)
+        frm_np = frm_t.cpu().numpy() if frm_t is not None else None
         max_prob = np.max(hidden_np, axis=1)
         f0 = rmvpe.decode(hidden_np, thred=0.03)
         voiced_raw = f0 > 0.0
@@ -1086,7 +1076,7 @@ class FastRVC(rvc_for_realtime.RVC):
         if getattr(self, "f0_conf_gate", True):
             f0, gated = self._gate_rmvpe_f0_by_conf(f0, max_prob)
         if getattr(self, "preserve_unvoiced", True):
-            f0 = self._release_quiet_tail_f0(f0, x)
+            f0 = self._release_quiet_tail_f0(f0, x, frm_precomputed=frm_np)
         self.last_f0_gated_frames = gated
         return self._finalize_f0(f0, f0_up_key)
 
@@ -1167,6 +1157,7 @@ class FastRVC(rvc_for_realtime.RVC):
             pitchf = torch.from_numpy(np.asarray(pitchf, dtype=np.float32)).to(self.device)
         return coarse, pitchf
 
+    @torch.no_grad()
     def infer(
         self, input_wav, block_frame_16k, skip_head, return_length, f0method, lookahead_16k=0,
     ):
@@ -1213,18 +1204,22 @@ class FastRVC(rvc_for_realtime.RVC):
             and self.index_rate > 0
             and float(getattr(self, "protect", 0.33)) < 0.5
         )
-        feats0 = feats.clone() if use_protect else None
+        idx_start = int(skip_head) // 2
+        feats0_tail = feats[:, idx_start:, :].clone() if use_protect else None
         try:
             self._apply_index_retrieval(feats, skip_head)
         except Exception:
             traceback.print_exc()
 
-        feats = F.interpolate(feats.permute(0, 2, 1), scale_factor=2).permute(0, 2, 1)[:, :p_len, :]
-        if use_protect and feats0 is not None and cache_pitchf is not None:
-            feats0 = F.interpolate(feats0.permute(0, 2, 1), scale_factor=2).permute(0, 2, 1)[:, :p_len, :]
-            prot = float(self.protect)
-            pitchff = torch.where(cache_pitchf > 0.0, 1.0, prot).unsqueeze(-1).to(feats.dtype)
-            feats = feats * pitchff + feats0 * (1.0 - pitchff)
+        feats = feats.repeat_interleave(2, dim=1)[:, :p_len, :]
+        if use_protect and feats0_tail is not None and cache_pitchf is not None:
+            up_start = idx_start * 2
+            up_len = p_len - up_start
+            if up_len > 0:
+                feats0_up = feats0_tail.repeat_interleave(2, dim=1)[:, :up_len, :]
+                prot = float(self.protect)
+                pitchff = torch.where(cache_pitchf[:, up_start:] > 0.0, 1.0, prot).unsqueeze(-1).to(feats.dtype)
+                feats[:, up_start:, :] = feats[:, up_start:, :] * pitchff + feats0_up * (1.0 - pitchff)
 
         sh_v, rl_v, rl2_v = int(skip_head), int(return_length), int(return_length2)
         flow_head = max(sh_v - 24, 0)
@@ -1236,13 +1231,13 @@ class FastRVC(rvc_for_realtime.RVC):
                 if getattr(self, "coherent_flow_noise", True)
                 else int(self._cpu_rng.integers(0, _FLOW_NOISE_RING))
             )
-            noise_z = self._noise_ring[:, :, start_nz : start_nz + flow_len].contiguous()
+            noise_z = self._noise_ring[:, :, start_nz : start_nz + flow_len].clone()
         else:
             rnd = self._cpu_rng.standard_normal((1, self._noise_ring.shape[1], flow_len)).astype(np.float32)
             noise_z = torch.from_numpy(rnd).to(device=self.device, dtype=torch.float32)
         nat = float(getattr(self, "naturalness", 0.0) or 0.0)
         if nat > 0.005:
-            noise_z = noise_z * (1.0 + 0.16 * nat)
+            noise_z.mul_(1.0 + 0.16 * nat)
         lpad_v = min(4, sh_v - flow_head)
         rpad_v = min(4, max(0, p_len - (sh_v + rl_v)))
         dec_len_v = lpad_v + rl_v + rpad_v
@@ -1281,6 +1276,13 @@ class FastRVC(rvc_for_realtime.RVC):
         upp_res = int(np.floor(factor * self.tgt_sr // 100))
         if upp_res != self.tgt_sr // 100:
             if upp_res not in self.resample_kernel:
+                # 限制共振峰重采样核缓存上限（最多 8 个），防止频繁拖动滑杆持续累积显存
+                while len(self.resample_kernel) >= 8:
+                    try:
+                        oldest_k = next(iter(self.resample_kernel))
+                        self.resample_kernel.pop(oldest_k, None)
+                    except StopIteration:
+                        break
                 self.resample_kernel[upp_res] = Resample(
                     orig_freq=upp_res,
                     new_freq=self.tgt_sr // 100,

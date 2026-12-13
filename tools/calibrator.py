@@ -102,16 +102,12 @@ def select_best_speech_window(wav, sr, max_sec=MAX_CALIB_SEC):
     max_f = int(max_sec / 0.02)
     if (e0 - s0) <= max_f:
         return arr[s0 * frame : e0 * frame].copy()
-    # 滑动窗口挑出有效语音能量最高的连续窗口
+    # 滑动窗口向量化挑出有效语音能量最高的连续窗口
     energy = (rms >= thr).astype(np.float32) * rms
     csum = np.concatenate(([0.0], np.cumsum(energy)))
-    best_s = s0
-    best_v = -1.0
-    for st in range(s0, max(s0 + 1, e0 - max_f + 1)):
-        v = float(csum[st + max_f] - csum[st])
-        if v > best_v:
-            best_v = v
-            best_s = st
+    end = max(s0 + 1, e0 - max_f + 1)
+    win_sums = csum[s0 + max_f : end + max_f] - csum[s0:end]
+    best_s = s0 + int(np.argmax(win_sums))
     return arr[best_s * frame : (best_s + max_f) * frame].copy()
 
 
@@ -285,10 +281,24 @@ def _get_mel_dct(sr, n_fft=1024, n_mels=40, n_mfcc=14, fmin=120.0, fmax=9500.0):
     return res
 
 
-def extract_f0_stats(wav_16k, rmvpe):
-    """使用现成 RMVPE 模型提取 10ms 帧基频序列与去离群后的统计分布。"""
-    arr = np.asarray(wav_16k, dtype=np.float32).reshape(-1)
-    f0 = np.asarray(rmvpe.infer_from_audio(arr, thred=0.03), dtype=np.float32).reshape(-1)
+_WIN_AC_CACHE = {}
+
+
+def _get_hann_win_ac(n_fft):
+    cached = _WIN_AC_CACHE.get(n_fft)
+    if cached is not None:
+        return cached
+    win = np.hanning(n_fft).astype(np.float32)
+    win_spec = np.abs(np.fft.rfft(win, n=n_fft)) ** 2
+    win_ac = np.fft.irfft(win_spec, n=n_fft)
+    win_ac = np.maximum(win_ac / max(float(win_ac[0]), 1e-10), 0.15).astype(np.float32)
+    res = (win, win_ac)
+    _WIN_AC_CACHE[n_fft] = res
+    return res
+
+
+def _f0_array_stats(f0):
+    f0 = np.asarray(f0, dtype=np.float32).reshape(-1)
     valid = f0[(f0 >= 55.0) & (f0 <= 1050.0)]
     if valid.size < 8:
         return {"f0": f0, "median": 0.0, "p20": 0.0, "p80": 0.0, "voiced_ratio": 0.0}
@@ -305,6 +315,13 @@ def extract_f0_stats(wav_16k, rmvpe):
     }
 
 
+def extract_f0_stats(wav_16k, rmvpe):
+    """使用现成 RMVPE 模型提取 10ms 帧基频序列与去离群后的统计分布。"""
+    arr = np.asarray(wav_16k, dtype=np.float32).reshape(-1)
+    f0 = np.asarray(rmvpe.infer_from_audio(arr, thred=0.03), dtype=np.float32).reshape(-1)
+    return _f0_array_stats(f0)
+
+
 def extract_timbre_profile(wav, sr, f0_10ms=None):
     """提取浊音段声道包络（MFCC 1..13、10频段 LTAS、共振峰质心、高频倾斜、齿音尖峰、谐波比）。"""
     arr = np.asarray(wav, dtype=np.float32).reshape(-1)
@@ -314,9 +331,8 @@ def extract_timbre_profile(wav, sr, f0_10ms=None):
     if arr.size < n_fft + hop:
         arr = np.pad(arr, (0, n_fft + hop - arr.size))
     n_frames = 1 + (arr.size - n_fft) // hop
-    win = np.hanning(n_fft).astype(np.float32)
-    idx = np.arange(n_fft)[None, :] + (np.arange(n_frames) * hop)[:, None]
-    frames = arr[idx] * win[None, :]
+    win, win_ac = _get_hann_win_ac(n_fft)
+    frames = np.lib.stride_tricks.sliding_window_view(arr, n_fft)[::hop] * win[None, :]
     spec = np.abs(np.fft.rfft(frames, axis=1)) ** 2 + 1e-12  # (T, F)
     rms = np.sqrt(np.mean(frames ** 2, axis=1) + 1e-12)
     rms_thr = max(float(np.percentile(rms, 90)) * 0.16, 1e-4)
@@ -370,23 +386,24 @@ def extract_timbre_profile(wav, sr, f0_10ms=None):
     high_tilt_db = hi_db - mid_db
     sibilance_p95_db = float(np.percentile(sib_frames, 95)) - mid_db
 
-    # 无偏自相关周期性 HNR（Praat 算法：除以窗函数自相关消除高音偏置）
-    win_spec = np.abs(np.fft.rfft(win, n=n_fft)) ** 2
-    win_ac = np.fft.irfft(win_spec, n=n_fft)
-    win_ac = np.maximum(win_ac / max(float(win_ac[0]), 1e-10), 0.15)
+    # 无偏自相关周期性 HNR（Praat 算法：批量 irfft + 缓存窗自相关）
     lag_lo = max(2, int(sr / 950.0))
     lag_hi = min(n_fft // 3, int(sr / 65.0))
-    hnrs = []
     v_idx = np.where(voiced)[0]
     step = max(1, v_idx.size // 40)
-    for fi in v_idx[::step]:
-        ac = np.fft.irfft(spec[fi], n=n_fft)
-        r0 = float(ac[0])
-        if r0 > 1e-10 and lag_hi > lag_lo:
-            norm_ac = (ac[lag_lo:lag_hi] / r0) / win_ac[lag_lo:lag_hi]
-            peak = float(np.max(norm_ac))
-            hnrs.append(max(0.0, min(1.0, peak)))
-    hnr = float(np.median(hnrs)) if hnrs else 0.5
+    sub_idx = v_idx[::step]
+    if sub_idx.size > 0 and lag_hi > lag_lo:
+        acs = np.fft.irfft(spec[sub_idx], n=n_fft, axis=1)
+        r0 = acs[:, 0]
+        ok = r0 > 1e-10
+        if np.any(ok):
+            norm_ac = (acs[ok, lag_lo:lag_hi] / r0[ok, None]) / win_ac[None, lag_lo:lag_hi]
+            peaks = np.clip(np.max(norm_ac, axis=1), 0.0, 1.0)
+            hnr = float(np.median(peaks))
+        else:
+            hnr = 0.5
+    else:
+        hnr = 0.5
     return {
         "mfcc": mfcc_mean,
         "ltas": ltas_norm,
@@ -398,10 +415,14 @@ def extract_timbre_profile(wav, sr, f0_10ms=None):
     }
 
 
-def extract_hubert_spk_emb(hubert_model, wav, sr, device):
+def extract_hubert_spk_emb(hubert_model, wav, sr, device, pre_cropped=False):
     """提取内置 HuBERT 浅层（Layer 1 + Layer 2）能量加权 Mean+Std 神经声纹向量（零额外模型）。"""
-    arr = _resample_np(wav, int(sr), TARGET_SR)
-    arr = select_best_speech_window(arr, TARGET_SR, max_sec=6.0)
+    if int(sr) == TARGET_SR:
+        arr = np.asarray(wav, dtype=np.float32).reshape(-1)
+    else:
+        arr = _resample_np(wav, int(sr), TARGET_SR)
+    if not pre_cropped or arr.size > int(TARGET_SR * 6.2):
+        arr = select_best_speech_window(arr, TARGET_SR, max_sec=6.0)
     if arr.size < 800:
         return None
     t = torch.from_numpy(arr).to(device).float().view(1, -1)
@@ -418,8 +439,33 @@ def extract_hubert_spk_emb(hubert_model, wav, sr, device):
             )
             if is_fairseq:
                 pm = torch.zeros(t.shape, dtype=torch.bool, device=device)
-                f1 = hubert_model.extract_features(source=t, padding_mask=pm, output_layer=1)[0].float().squeeze(0)
-                f2 = hubert_model.extract_features(source=t, padding_mask=pm, output_layer=2)[0].float().squeeze(0)
+                # 单次前向通过 forward hook 同步捕获 Layer 1 与 Layer 2，省去重复 CNN + Layer 1 计算
+                l1_cap = []
+                hook_h = None
+                enc = getattr(hubert_model, "encoder", None)
+                layers = getattr(enc, "layers", None) if enc is not None else None
+                if layers is not None and len(layers) >= 2:
+                    def _cap_l1(_mod, _inp, out):
+                        o = out[0] if isinstance(out, tuple) else out
+                        if torch.is_tensor(o):
+                            # fairseq TransformerEncoderLayer 输出 (T, B, C)，转回 (B, T, C)
+                            l1_cap.append(o.transpose(0, 1) if o.dim() == 3 and o.shape[1] == 1 else o)
+                    hook_h = layers[0].register_forward_hook(_cap_l1)
+                try:
+                    f2 = hubert_model.extract_features(source=t, padding_mask=pm, output_layer=2)[0].float().squeeze(0)
+                finally:
+                    if hook_h is not None:
+                        hook_h.remove()
+                if (
+                    l1_cap
+                    and l1_cap[0].dim() == 3
+                    and l1_cap[0].shape[0] == 1
+                    and l1_cap[0].shape[1] == f2.shape[0]
+                    and l1_cap[0].shape[2] == f2.shape[1]
+                ):
+                    f1 = l1_cap[0].float().squeeze(0)
+                else:
+                    f1 = hubert_model.extract_features(source=t, padding_mask=pm, output_layer=1)[0].float().squeeze(0)
             else:
                 out = hubert_model(t, output_hidden_states=True)
                 hs = getattr(out, "hidden_states", None)
@@ -433,10 +479,15 @@ def extract_hubert_spk_emb(hubert_model, wav, sr, device):
     if n_t < 4:
         return None
     hop = max(1, arr.size // n_t)
-    e = np.array(
-        [math.sqrt(float(np.mean(arr[i * hop : (i + 1) * hop] ** 2)) + 1e-12) for i in range(n_t)],
-        dtype=np.float32,
-    )
+    usable = n_t * hop
+    if usable <= arr.size:
+        frames = arr[:usable].reshape(n_t, hop)
+        e = np.sqrt(np.mean(frames * frames, axis=1, dtype=np.float64) + 1e-12).astype(np.float32)
+    else:
+        e = np.array(
+            [math.sqrt(float(np.mean(arr[i * hop : (i + 1) * hop] ** 2)) + 1e-12) for i in range(n_t)],
+            dtype=np.float32,
+        )
     mask = e >= max(float(np.percentile(e, 85)) * 0.18, 1e-4)
     if int(np.sum(mask)) < 4:
         mask = np.ones(n_t, dtype=bool)
@@ -542,15 +593,21 @@ def apply_post_dsp(
     sr = max(8000, int(sr))
     if y.size == 0:
         return y
-    # 1. RMS 包络融合（限幅 win <= n 防止 <40ms 短音频卷积广播崩溃）
+    # 1. RMS 包络融合（O(N) 前缀和精确等价于 mode="same" 盒式卷积，比 np.convolve 快数百倍）
     rms_mix = max(0.0, min(1.0, float(rms_mix_rate)))
     if rms_mix < 0.999 and wav_in_at_sr is not None and wav_in_at_sr.size > 0:
         n = min(y.size, wav_in_at_sr.size)
         x = np.asarray(wav_in_at_sr[:n], dtype=np.float32)
         win = min(n, max(1, int(round(sr * 0.04))))
-        ker = np.ones(win, dtype=np.float32) / float(win)
-        rms1 = np.sqrt(np.convolve(x * x, ker, mode="same")[:n] + 1e-8)
-        rms2 = np.sqrt(np.convolve(y[:n] * y[:n], ker, mode="same")[:n] + 1e-8)
+        pad_l = win // 2
+        pad_r = win - 1 - pad_l
+        inv_w = 1.0 / float(win)
+        cs = np.empty(n + win, dtype=np.float64)
+        cs[0] = 0.0
+        np.cumsum(np.pad(x.astype(np.float64) ** 2, (pad_l, pad_r)), out=cs[1:])
+        rms1 = np.sqrt(np.maximum((cs[win:] - cs[:-win]) * inv_w, 0.0) + 1e-8).astype(np.float32)
+        np.cumsum(np.pad(y[:n].astype(np.float64) ** 2, (pad_l, pad_r)), out=cs[1:])
+        rms2 = np.sqrt(np.maximum((cs[win:] - cs[:-win]) * inv_w, 0.0) + 1e-8).astype(np.float32)
         ratio = np.clip(rms1 / np.maximum(rms2, 1e-3), 0.0, 2.5)
         y[:n] = y[:n] * np.power(ratio, 1.0 - rms_mix)
     if abs(float(output_gain) - 1.0) > 1e-3:
@@ -566,14 +623,13 @@ def apply_post_dsp(
             return np.clip(y, -0.99, 0.99).astype(np.float32, copy=False)
         except Exception:
             pass
-    # 3. 回退后处理（DeEsser + 6.5kHz 高架衰减 EQ + 可选语音听感）
+    # 3. 回退后处理（复用 tools.fx_rack._DeEsserNode 避免反向导入整个 rvc_engine + 6.5kHz 高架 EQ）
     de_amt = max(0.0, min(1.0, float(deess)))
     if de_amt > 0.005:
         try:
-            from rvc_engine import DeEsser
-            ds = DeEsser(sr)
-            ds.set_amount(de_amt)
-            y = ds.process(y)
+            from tools.fx_rack import _DeEsserNode
+            ds = _DeEsserNode(sr)
+            y = np.asarray(ds.process(y, {"amount": de_amt * 100.0}, sr), dtype=np.float32)
         except Exception:
             pass
     eq_db = max(0.0, min(12.0, float(eq_high_db)))
@@ -612,7 +668,8 @@ def apply_post_dsp(
 class FastBatchConverter:
     """缓存单次 HuBERT + RMVPE + Index 检索，毫秒级离线合成任意 (pitch, formant, index_rate)。"""
 
-    def __init__(self, rvc, user_wav_16k, pad_sec=0.25, use_index=True):
+    def __init__(self, rvc, user_wav_16k, pad_sec=0.25, use_index=True,
+                 need_wav_in_tgt=True, resamplers_cache=None, rvc_dir=""):
         from tools.fast_rtrvc import extract_hubert_features
 
         self.rvc = rvc
@@ -627,30 +684,38 @@ class FastBatchConverter:
         self.p_len = n_frames_160
         self.trim_start_tgt = int(round(self.pad_16k * self.tgt_sr / float(TARGET_SR)))
         self.trim_len_tgt = int(round(self.raw_16k.size * self.tgt_sr / float(TARGET_SR)))
-        self.wav_in_tgt = _resample_np(self.raw_16k, TARGET_SR, self.tgt_sr)
-        self._resamplers = {}
+        self.wav_in_tgt = _resample_np(self.raw_16k, TARGET_SR, self.tgt_sr) if need_wav_in_tgt else None
+        self._resamplers = resamplers_cache if resamplers_cache is not None else {}
 
         wav_t = torch.from_numpy(padded).to(self.device)
         with torch.no_grad():
             inp = wav_t.half().view(1, -1) if rvc.is_half else wav_t.float().view(1, -1)
             feats = extract_hubert_features(rvc.model, inp, rvc.version, padding_mask=None)
             feats = torch.cat((feats, feats[:, -1:, :]), 1)
-        self.feats_base = feats  # (1, T_hub, C)
+            self.feats_base = feats  # (1, T_hub, C)
+            self.feats_base_up = feats.repeat_interleave(2, dim=1)[:, : self.p_len, :]
         self.feats_idx = None
+        self.feats_idx_up = None
 
-        # 若已挂载且启用索引，一次性算出全部帧的近邻向量，后续切换 index_rate 只需线性混合
+        # 若已挂载且启用索引，一次性算出全部帧的近邻向量并预上采样，后续切换 index_rate 只需线性混合
         bundle = getattr(rvc, "_index_bundle", None) if use_index else None
         if bundle is not None and getattr(bundle, "ntotal", 0) > 0:
             try:
                 self.feats_idx = self._compute_index_neighbors(feats, bundle)
+                with torch.no_grad():
+                    self.feats_idx_up = self.feats_idx.repeat_interleave(2, dim=1)[:, : self.p_len, :]
             except Exception:
                 self.feats_idx = None
+                self.feats_idx_up = None
 
         # 一次性提取用户基频
         if getattr(rvc, "if_f0", 1) == 1:
             if getattr(rvc, "model_rmvpe", None) is None:
                 from tools.fast_rtrvc import create_rmvpe_model
-                rmvpe_path = os.path.join(os.getcwd(), "assets", "rmvpe", "rmvpe.pt")
+                base_dir = rvc_dir or os.getcwd()
+                rmvpe_path = os.path.join(base_dir, "assets", "rmvpe", "rmvpe.pt")
+                if not os.path.isfile(rmvpe_path):
+                    rmvpe_path = os.path.join(os.getcwd(), "assets", "rmvpe", "rmvpe.pt")
                 rvc.model_rmvpe = create_rmvpe_model(rmvpe_path, is_half=rvc.is_half, device=rvc.device)
             self.rmvpe = rvc.model_rmvpe
             # 与实时 FastRVC 一致：RMVPE 置信度门控 + 30ms 短清音桥接 + 孤立八度劈叉清理
@@ -738,14 +803,12 @@ class FastBatchConverter:
         nat = max(0.0, min(1.0, float(naturalness or 0.0)))
 
         with torch.no_grad():
-            f_use = self.feats_base
-            use_idx = self.feats_idx is not None and float(index_rate) > 1e-4
+            use_idx = self.feats_idx_up is not None and float(index_rate) > 1e-4
             if use_idx:
                 rate = max(0.0, min(1.0, float(index_rate)))
-                f_mix = self.feats_idx * rate + self.feats_base * (1.0 - rate)
+                f_up = self.feats_idx_up * rate + self.feats_base_up * (1.0 - rate)
             else:
-                f_mix = f_use
-            f_up = F.interpolate(f_mix.permute(0, 2, 1), scale_factor=2).permute(0, 2, 1)[:, :p_len, :]
+                f_up = self.feats_base_up
             nz = self._fixed_noise * (1.0 + 0.16 * nat) if nat > 0.005 else self._fixed_noise
 
             if getattr(rvc, "if_f0", 1) == 1:
@@ -774,7 +837,7 @@ class FastBatchConverter:
                 pitch_t = torch.from_numpy(f0_coarse).to(self.device).unsqueeze(0)
                 pitchf_t = torch.from_numpy(f0_shift * (rl2 / float(p_len))).to(self.device, dtype=torch.float32).unsqueeze(0)
                 if use_idx and float(protect) < 0.5:
-                    f0_up = F.interpolate(self.feats_base.permute(0, 2, 1), scale_factor=2).permute(0, 2, 1)[:, :p_len, :]
+                    f0_up = self.feats_base_up
                     prot = float(protect)
                     pff = torch.where(pitchf_t > 0.0, 1.0, prot).unsqueeze(-1).to(f_up.dtype)
                     f_up = f_up * pff + f0_up * (1.0 - pff)
@@ -900,7 +963,7 @@ def run_calibration(
     conv = FastBatchConverter(rvc, user_16k, use_index=bool(has_index))
     if conv.rmvpe is None:
         raise RuntimeError("当前模型不含 F0 音高模块，暂不支持自动基频校准")
-    user_f0 = extract_f0_stats(user_16k, conv.rmvpe)
+    user_f0 = _f0_array_stats(conv.f0_core)
     if user_f0["median"] < 55.0:
         raise RuntimeError("未能稳定提取到基频，请在安静环境下清晰发声再试")
 
@@ -927,12 +990,21 @@ def run_calibration(
         if ref_f0["median"] < 55.0:
             raise RuntimeError("参考音频中未检测到清晰人声基频，请换一段更干净的干声片段")
         ref_prof = extract_timbre_profile(ref_at_tgt, tgt_sr, ref_f0["f0"])
-        ref_emb = extract_hubert_spk_emb(rvc.model, ref_at_tgt, tgt_sr, rvc.device)
+        ref_emb = extract_hubert_spk_emb(rvc.model, ref_16k, TARGET_SR, rvc.device, pre_cropped=True)
 
-        def _score_cand(wav_c):
+        _cand_cache = {}
+
+        def _eval_cand(p_v, f_v, ir_v, nat_v):
+            key = (int(p_v), round(float(f_v), 3), round(float(ir_v), 3), round(float(nat_v), 3))
+            hit = _cand_cache.get(key)
+            if hit is not None:
+                return hit
+            wav_c = conv.synthesize(p_v, f_v, ir_v, naturalness=nat_v)
             prof_c = extract_timbre_profile(wav_c, tgt_sr)
-            emb_c = extract_hubert_spk_emb(rvc.model, wav_c, tgt_sr, rvc.device) if ref_emb is not None else None
-            return compare_timbre(prof_c, ref_prof, cand_emb=emb_c, ref_emb=ref_emb), prof_c
+            emb_c = extract_hubert_spk_emb(rvc.model, wav_c, tgt_sr, rvc.device, pre_cropped=True) if ref_emb is not None else None
+            res = (compare_timbre(prof_c, ref_prof, cand_emb=emb_c, ref_emb=ref_emb), prof_c, wav_c)
+            _cand_cache[key] = res
+            return res
 
         # 1) 精确基频对齐 + 微调 ±1 st
         raw_semi = 12.0 * math.log2(ref_f0["median"] / user_f0["median"])
@@ -944,8 +1016,7 @@ def run_calibration(
         best_p_score = 1e9
         for p in p_cands:
             _check_cancel()
-            wav_p = conv.synthesize(p, 0.0, best_index, naturalness=best_nat / 100.0)
-            (dist_p, sim_p), _ = _score_cand(wav_p)
+            (dist_p, sim_p), _, _ = _eval_cand(p, 0.0, best_index, best_nat / 100.0)
             sc = dist_p + abs(p - raw_semi) * 0.05
             pitch_curve.append((p, sim_p))
             if sc < best_p_score:
@@ -958,8 +1029,7 @@ def run_calibration(
         best_f_score = 1e9
         for fv in f_grid:
             _check_cancel()
-            wav_f = conv.synthesize(best_pitch, fv, best_index, naturalness=best_nat / 100.0)
-            (dist_f, sim_f), _ = _score_cand(wav_f)
+            (dist_f, sim_f), _, _ = _eval_cand(best_pitch, fv, best_index, best_nat / 100.0)
             reg = 0.028 * (fv * fv)
             if dist_f + reg < best_f_score:
                 best_f_score = dist_f + reg
@@ -968,8 +1038,7 @@ def run_calibration(
         for fv in (round(best_formant - 0.12, 2), round(best_formant + 0.12, 2)):
             if abs(fv) <= 1.25:
                 _check_cancel()
-                wav_f = conv.synthesize(best_pitch, fv, best_index, naturalness=best_nat / 100.0)
-                (dist_f, sim_f), _ = _score_cand(wav_f)
+                (dist_f, sim_f), _, _ = _eval_cand(best_pitch, fv, best_index, best_nat / 100.0)
                 reg = 0.028 * (fv * fv)
                 if dist_f + reg < best_f_score:
                     best_f_score = dist_f + reg
@@ -982,18 +1051,16 @@ def run_calibration(
             best_i_score = 1e9
             for ir in (0.0, 0.25, 0.50, 0.72):
                 _check_cancel()
-                wav_i = conv.synthesize(best_pitch, best_formant, ir, naturalness=best_nat / 100.0)
-                (dist_i, sim_i), _ = _score_cand(wav_i)
+                (dist_i, sim_i), _, _ = _eval_cand(best_pitch, best_formant, ir, best_nat / 100.0)
                 sc_i = dist_i + 0.015 * ir
                 if sc_i < best_i_score:
                     best_i_score = sc_i
                     best_index = ir
                     best_sim = sim_i
 
-        # 4) 依据最终候选测高频 EQ、齿音与响度融合
+        # 4) 依据最终候选测高频 EQ、齿音与响度融合（直接复用缓存结果）
         _prog(86, "计算高频衰减、齿音抑制与响度融合…")
-        wav_best_raw = conv.synthesize(best_pitch, best_formant, best_index, naturalness=best_nat / 100.0)
-        prof_best = extract_timbre_profile(wav_best_raw, tgt_sr)
+        _, prof_best, _ = _eval_cand(best_pitch, best_formant, best_index, best_nat / 100.0)
         best_eq, best_deess = _recommend_eq_deess(prof_best, ref_prof)
         dyn_ratio = prof_best["rms_std_db"] / max(ref_prof["rms_std_db"], 1.5)
         base_rms = 0.22 if abs(best_pitch) >= 5 else 0.26
@@ -1153,31 +1220,41 @@ def run_calibration(
         "presets": presets,
         "pitch_curve": pitch_curve,
         "user_dry_audio": conv.wav_in_tgt,
-        "ref_preview_audio": (_resample_np(select_best_speech_window(ref_wav, int(ref_sr), max_sec=5.0), int(ref_sr), tgt_sr) if use_ref else None),
+        "ref_preview_audio": (ref_at_tgt[: int(round(5.0 * tgt_sr))] if use_ref else None),
         "sr": tgt_sr,
         "summary_lines": summary,
     }
 
 
+_OFFLINE_GTCRN_LOCK = threading.Lock()
+_OFFLINE_GTCRN_CACHE = {}
+
+
 def _apply_offline_gtcrn(wav_16k, rvc_dir=""):
-    """可选离线 GTCRN 16kHz AI 降噪（复用实时引擎同款 ONNX 模型，缺失时静默跳过）。"""
+    """可选离线 GTCRN 16kHz AI 降噪（缓存 ONNX 会话跨文件复用，缺失时静默跳过）。"""
     try:
         from tools.gtcrn_denoiser import GTCRNDenoiser
-        onnx_p = os.path.join(rvc_dir or os.getcwd(), "tools", "denoise", "gtcrn_simple.onnx")
+        onnx_p = os.path.abspath(os.path.join(rvc_dir or os.getcwd(), "tools", "denoise", "gtcrn_simple.onnx"))
         if not os.path.isfile(onnx_p):
             return wav_16k
-        dn = GTCRNDenoiser(onnx_p)
-        arr = np.asarray(wav_16k, dtype=np.float32).reshape(-1)
-        out = np.empty_like(arr)
-        step = 1600
-        for pos in range(0, arr.size, step):
-            seg = arr[pos : pos + step]
-            if seg.size < step:
-                pad = np.pad(seg, (0, step - seg.size))
-                out[pos:] = dn.process(pad)[: seg.size]
+        with _OFFLINE_GTCRN_LOCK:
+            dn = _OFFLINE_GTCRN_CACHE.get(onnx_p)
+            if dn is None:
+                dn = GTCRNDenoiser(onnx_p)
+                _OFFLINE_GTCRN_CACHE[onnx_p] = dn
             else:
-                out[pos : pos + step] = dn.process(seg)
-        return out
+                dn.reset()
+            arr = np.asarray(wav_16k, dtype=np.float32).reshape(-1)
+            out = np.empty_like(arr)
+            step = 1600
+            for pos in range(0, arr.size, step):
+                seg = arr[pos : pos + step]
+                if seg.size < step:
+                    pad = np.pad(seg, (0, step - seg.size))
+                    out[pos:] = dn.process(pad)[: seg.size]
+                else:
+                    out[pos : pos + step] = dn.process(seg)
+            return out
     except Exception:
         return wav_16k
 
@@ -1243,9 +1320,13 @@ def convert_audio_offline(
     use_idx = index_rate > 1e-4
 
     dur_sec = wav_16k.size / float(TARGET_SR)
+    shared_resamplers = {}
     if dur_sec <= (chunk_sec + 2.0):
         _prog(25, "全链路 FP32 高音质合成中（%.1f 秒）…" % dur_sec)
-        conv = FastBatchConverter(rvc, wav_16k, pad_sec=0.30, use_index=use_idx)
+        conv = FastBatchConverter(
+            rvc, wav_16k, pad_sec=0.30, use_index=use_idx,
+            need_wav_in_tgt=False, resamplers_cache=shared_resamplers, rvc_dir=rvc_dir,
+        )
         _check_cancel()
         raw_out = conv.synthesize(
             pitch, formant, index_rate, protect=protect,
@@ -1276,7 +1357,10 @@ def convert_audio_offline(
                 continue
             pct = 15 + int(72 * idx_i / max(1, len(starts)))
             _prog(pct, "分块高音质合成 %d / %d（%.1fs–%.1fs）…" % (idx_i + 1, len(starts), st / 16000.0, ed / 16000.0))
-            conv = FastBatchConverter(rvc, seg, pad_sec=0.25, use_index=use_idx)
+            conv = FastBatchConverter(
+                rvc, seg, pad_sec=0.25, use_index=use_idx,
+                need_wav_in_tgt=False, resamplers_cache=shared_resamplers, rvc_dir=rvc_dir,
+            )
             _check_cancel()
             out_seg = conv.synthesize(
                 pitch, formant, index_rate, protect=protect,
@@ -1301,7 +1385,7 @@ def convert_audio_offline(
         raw_out = acc[:total_out] / np.maximum(wsum[:total_out], 1e-6)
 
     _prog(90, "施加响度融合、效果机架与后处理…")
-    in_tgt = _resample_np(wav_16k, TARGET_SR, tgt_sr)
+    in_tgt = _resample_np(wav_16k, TARGET_SR, tgt_sr) if rms_mix < 0.999 else None
     final_wav = apply_post_dsp(
         raw_out, tgt_sr, in_tgt,
         rms_mix_rate=rms_mix, deess=deess, eq_high_db=eq_db,

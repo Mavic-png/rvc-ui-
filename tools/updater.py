@@ -9,10 +9,10 @@
 """
 import ast
 import datetime
+import html
 import json
 import os
 import posixpath
-import py_compile
 import re
 import shutil
 import tempfile
@@ -23,7 +23,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 
-APP_VERSION = "v3.1.12"
+APP_VERSION = "v3.1.13"
 GITHUB_OWNER = "Mavic-png"
 GITHUB_REPO = "rvc-ui-"
 RELEASES_API = "https://api.github.com/repos/%s/%s/releases?per_page=30" % (GITHUB_OWNER, GITHUB_REPO)
@@ -34,6 +34,7 @@ RELEASES_WEB_URL = "https://github.com/%s/%s/releases" % (GITHUB_OWNER, GITHUB_R
 MANAGED_FILES = frozenset({
     "rvc_studio_qt.py",
     "rvc_engine.py",
+    "audio_diagnostics.py",
     "rvc_studio.ico",
     "run.bat",
     "go-rvc-studio-qt-safe.bat",
@@ -60,6 +61,11 @@ _FORBIDDEN_EXACT = frozenset({
 })
 REQUIRED_CORE_FILES = ("rvc_studio_qt.py", "rvc_engine.py")
 MAX_BACKUPS = 5
+MAX_HTTP_BYTES = 8 * 1024 * 1024
+MAX_ZIP_BYTES = 128 * 1024 * 1024
+MAX_UNZIP_BYTES = 256 * 1024 * 1024
+MAX_SINGLE_FILE_BYTES = 64 * 1024 * 1024
+_ALLOWED_REMOTE_EXTS = frozenset({".py", ".bat", ".txt", ".md", ".ico", ".png", ".onnx", ".json"})
 
 _PRE_ORDER = {"a": 1, "alpha": 1, "b": 2, "beta": 2, "rc": 3}
 
@@ -101,6 +107,11 @@ def _is_safe_relpath(rel_posix):
     norm = posixpath.normpath(raw)
     if norm in ("", ".", "..") or norm.startswith("../") or norm.startswith("/") or ":" in norm:
         return None
+    # 防御 Windows 路径段末尾点号/空格绕过禁止名单
+    segs = norm.split("/")
+    for seg in segs:
+        if not seg or seg != seg.rstrip(" ."):
+            return None
     low = norm.lower()
     if low in _FORBIDDEN_EXACT:
         return None
@@ -111,15 +122,16 @@ def _is_safe_relpath(rel_posix):
 
 
 def _safe_join(root_dir, norm_rel):
-    """在校验相对路径后做绝对路径边界验证，杜绝任何盘符/符号链接逃逸。"""
-    root_abs = os.path.abspath(root_dir)
-    dst = os.path.abspath(os.path.join(root_abs, *norm_rel.split("/")))
+    """在校验相对路径后用 realpath 做绝对路径边界验证，杜绝盘符与符号链接/联接点逃逸。"""
+    root_real = os.path.realpath(os.path.abspath(root_dir))
+    dst_raw = os.path.abspath(os.path.join(root_real, *norm_rel.split("/")))
+    dst_real = os.path.realpath(dst_raw)
     try:
-        if os.path.commonpath([root_abs, dst]) != root_abs or dst == root_abs:
+        if os.path.commonpath([root_real, dst_real]) != root_real or dst_real == root_real:
             raise ValueError("路径越界: %s" % norm_rel)
     except ValueError:
         raise ValueError("路径越界: %s" % norm_rel)
-    return dst
+    return dst_real
 
 
 def _detect_zip_root_prefix(zf):
@@ -163,7 +175,7 @@ def _parse_managed_from_source(src):
                 if isinstance(items, (set, frozenset, list, tuple)):
                     for item in items:
                         norm = _is_safe_relpath(str(item))
-                        if norm is not None:
+                        if norm is not None and os.path.splitext(norm)[1].lower() in _ALLOWED_REMOTE_EXTS:
                             extra_files.add(norm)
             elif "MANAGED_DIR_PREFIXES" in target_names:
                 items = ast.literal_eval(val)
@@ -187,8 +199,11 @@ def _parse_remote_managed_spec(zf, root_prefix=""):
         if rel != "tools/updater.py":
             continue
         try:
-            src = zf.read(info).decode("utf-8", errors="ignore")
-            return _parse_managed_from_source(src)
+            with zf.open(info, "r") as sf:
+                raw_src = sf.read(2 * 1024 * 1024 + 1)
+            if len(raw_src) > 2 * 1024 * 1024:
+                break
+            return _parse_managed_from_source(raw_src.decode("utf-8", errors="ignore"))
         except Exception:
             break
     return frozenset(), ()
@@ -219,20 +234,27 @@ def _build_url(raw_url, mirror_prefix=""):
     pref = (mirror_prefix or "").strip()
     if not pref:
         return raw_url
-    if not re.match(r"^https?://", pref, flags=re.IGNORECASE):
+    if re.match(r"^http://", pref, flags=re.IGNORECASE):
+        host = urllib.parse.urlparse(pref).hostname or ""
+        if host.lower() not in ("localhost", "127.0.0.1", "::1"):
+            raise ValueError("镜像地址必须使用 HTTPS（禁止明文 HTTP 镜像）")
+    elif not re.match(r"^https://", pref, flags=re.IGNORECASE):
         pref = "https://" + pref
     if not pref.endswith("/"):
         pref += "/"
     return pref + raw_url
 
 
-def _http_get_bytes(url, timeout=10.0, accept=None):
+def _http_get_bytes(url, timeout=10.0, accept=None, max_bytes=MAX_HTTP_BYTES):
     headers = {"User-Agent": "RVC-Studio/%s" % APP_VERSION}
     if accept:
         headers["Accept"] = accept
     req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+        data = resp.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise RuntimeError("响应体积超过安全上限（%d MB）" % (max_bytes // (1024 * 1024)))
+        return data
 
 
 def archive_url_for_tag(tag):
@@ -261,7 +283,7 @@ def _fetch_releases_atom(mirror_prefix="", timeout=10.0):
         content_el = entry.find("a:content", ns)
         body = ""
         if content_el is not None and content_el.text:
-            body = re.sub(r"<[^>]+>", "", content_el.text).strip()
+            body = html.unescape(re.sub(r"<[^>]+>", "", content_el.text)).strip()
         is_pre = bool(re.search(r"-(alpha|beta|rc|pre)\b", tag, flags=re.IGNORECASE))
         items.append({
             "tag": tag,
@@ -341,8 +363,10 @@ def _download_file(url, dest_path, timeout=25.0, on_progress=None, cancel_event=
                 chunk = resp.read(65536)
                 if not chunk:
                     break
-                f.write(chunk)
                 done += len(chunk)
+                if done > MAX_ZIP_BYTES:
+                    raise RuntimeError("下载归档超过安全上限（%d MB）" % (MAX_ZIP_BYTES // (1024 * 1024)))
+                f.write(chunk)
                 if on_progress is not None:
                     on_progress(done, total)
         if total > 0 and done < total:
@@ -350,14 +374,25 @@ def _download_file(url, dest_path, timeout=25.0, on_progress=None, cancel_event=
     return done
 
 
+def _check_py_syntax(fp):
+    """内存中编译校验 .py 语法，绝不向 backups/ 或临时目录写入 __pycache__/*.pyc。"""
+    with open(fp, "rb") as f:
+        src = f.read()
+    compile(src, fp, "exec")
+
+
 def _extract_and_validate_zip(zip_path, stage_dir):
-    """提取本地+远端新版白名单内文件至 stage_dir，校验核心文件并对所有 .py 做语法预编译检查。"""
-    extracted = []
+    """提取本地+远端新版白名单内文件至 stage_dir，校验体积上限、核心文件与全部 .py 语法。"""
+    extracted = set()
+    total_unzip = 0
     with zipfile.ZipFile(zip_path, "r") as zf:
         root_prefix = _detect_zip_root_prefix(zf)
         extra_files, extra_prefixes = _parse_remote_managed_spec(zf, root_prefix=root_prefix)
         for info in zf.infolist():
             if info.is_dir():
+                continue
+            # 跳过 ZIP 内的符号链接条目，防止以链接目标文本覆写真实源码
+            if ((info.external_attr >> 16) & 0o170000) == 0o120000:
                 continue
             name = info.filename.replace("\\", "/")
             rel = name[len(root_prefix):] if (root_prefix and name.startswith(root_prefix)) else name
@@ -368,36 +403,56 @@ def _extract_and_validate_zip(zip_path, stage_dir):
                 continue
             out_path = _safe_join(stage_dir, norm)
             os.makedirs(os.path.dirname(out_path), exist_ok=True)
+            file_written = 0
             with zf.open(info, "r") as src, open(out_path, "wb") as dst:
-                shutil.copyfileobj(src, dst)
-            extracted.append(norm)
+                while True:
+                    buf = src.read(65536)
+                    if not buf:
+                        break
+                    file_written += len(buf)
+                    total_unzip += len(buf)
+                    if file_written > MAX_SINGLE_FILE_BYTES or total_unzip > MAX_UNZIP_BYTES:
+                        raise RuntimeError("更新包解压体积超过安全上限，已中止提取")
+                    dst.write(buf)
+            extracted.add(norm)
     for req in REQUIRED_CORE_FILES:
         if req not in extracted:
             raise RuntimeError("更新包缺少核心文件：%s" % req)
     for norm in extracted:
         if norm.endswith(".py"):
-            fp = _safe_join(stage_dir, norm)
-            py_compile.compile(fp, doraise=True)
+            _check_py_syntax(_safe_join(stage_dir, norm))
     return sorted(extracted), extra_files, extra_prefixes
 
 
-def _iter_existing_managed(install_dir):
-    """列举安装目录中当前已存在的受控白名单文件（相对 POSIX 路径）。"""
+def _iter_existing_managed(install_dir, extra_files=None, extra_prefixes=None):
+    """列举安装目录中当前已存在的受控白名单文件（相对 POSIX 路径，兼容符号链接/subst 盘符）。"""
+    root_real = os.path.realpath(os.path.abspath(install_dir))
     found = []
-    for rel in sorted(MANAGED_FILES):
-        fp = os.path.join(install_dir, *rel.split("/"))
+    all_files = set(MANAGED_FILES) | set(extra_files or ())
+    for rel in sorted(all_files):
+        norm = _is_safe_relpath(rel)
+        if norm is None:
+            continue
+        fp = _safe_join(root_real, norm)
         if os.path.isfile(fp):
-            found.append(rel)
-    for pref in MANAGED_DIR_PREFIXES:
-        dpath = os.path.join(install_dir, *pref.rstrip("/").split("/"))
+            found.append(norm)
+    all_prefs = tuple(MANAGED_DIR_PREFIXES) + tuple(extra_prefixes or ())
+    for pref in all_prefs:
+        norm_p = _is_safe_relpath(pref.rstrip("/"))
+        if norm_p is None:
+            continue
+        dpath = _safe_join(root_real, norm_p)
         if os.path.isdir(dpath):
             for root, _dirs, files in os.walk(dpath):
                 for fn in files:
                     if not fn.endswith(".py"):
                         continue
-                    full = os.path.join(root, fn)
-                    rel = os.path.relpath(full, install_dir).replace("\\", "/")
-                    if is_managed_relpath(rel):
+                    full = os.path.realpath(os.path.join(root, fn))
+                    try:
+                        rel = os.path.relpath(full, root_real).replace("\\", "/")
+                    except ValueError:
+                        continue
+                    if is_managed_relpath(rel, extra_files=extra_files, extra_prefixes=extra_prefixes):
                         found.append(rel)
     return sorted(set(found))
 
@@ -418,16 +473,22 @@ def _prune_backups(backups_root, keep=MAX_BACKUPS, protect_name=None):
         shutil.rmtree(os.path.join(backups_root, old), ignore_errors=True)
 
 
-def create_backup(install_dir, current_version=APP_VERSION, target_version=""):
+def create_backup(install_dir, current_version=APP_VERSION, target_version="", extra_files=None, extra_prefixes=None):
     """把当前受控文件备份到 <install_dir>/backups/<ts>_<ver>/ 并自动保留最近 5 份。"""
     backups_root = os.path.join(install_dir, "backups")
     os.makedirs(backups_root, exist_ok=True)
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     safe_ver = re.sub(r"[^0-9A-Za-z._-]", "_", str(current_version or "unknown"))
-    name = "%s_%s" % (ts, safe_ver)
+    base_name = "%s_%s" % (ts, safe_ver)
+    name = base_name
     bdir = os.path.join(backups_root, name)
+    suffix = 1
+    while os.path.exists(bdir):
+        name = "%s_%d" % (base_name, suffix)
+        bdir = os.path.join(backups_root, name)
+        suffix += 1
     os.makedirs(bdir, exist_ok=True)
-    files = _iter_existing_managed(install_dir)
+    files = _iter_existing_managed(install_dir, extra_files=extra_files, extra_prefixes=extra_prefixes)
     for rel in files:
         src = os.path.join(install_dir, *rel.split("/"))
         dst = os.path.join(bdir, *rel.split("/"))
@@ -440,8 +501,24 @@ def create_backup(install_dir, current_version=APP_VERSION, target_version=""):
         "created_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "files": files,
     }
-    with open(os.path.join(bdir, "meta.json"), "w", encoding="utf-8") as f:
-        json.dump(meta, f, ensure_ascii=False, indent=2)
+    meta_path = os.path.join(bdir, "meta.json")
+    meta_tmp = meta_path + ".tmp"
+    try:
+        with open(meta_tmp, "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        _replace_with_retry(meta_tmp, meta_path)
+    except Exception:
+        try:
+            if os.path.exists(meta_tmp):
+                os.remove(meta_tmp)
+        except OSError:
+            pass
+        raise
     _prune_backups(backups_root, protect_name=name)
     return bdir, meta
 
@@ -473,7 +550,7 @@ def list_backups(install_dir):
 
 def _replace_with_retry(tmp, dst):
     last_err = None
-    for delay in (0.0, 0.1, 0.3):
+    for delay in (0.0, 0.1, 0.25, 0.5, 0.8):
         if delay > 0:
             time.sleep(delay)
         try:
@@ -485,7 +562,7 @@ def _replace_with_retry(tmp, dst):
 
 
 def _apply_tree_atomically(src_root, rel_files, install_dir, extra_files=None, extra_prefixes=None):
-    """按白名单逐文件原子替换（写 .upd_tmp 后带重试 os.replace），出错清理残留临时文件。"""
+    """按白名单逐文件原子替换（写 .upd_tmp + fsync 后带重试 os.replace），出错清理残留临时文件。"""
     applied = []
     for rel in rel_files:
         if not is_managed_relpath(rel, extra_files=extra_files, extra_prefixes=extra_prefixes):
@@ -501,6 +578,11 @@ def _apply_tree_atomically(src_root, rel_files, install_dir, extra_files=None, e
         tmp = dst + ".upd_tmp"
         try:
             shutil.copy2(src, tmp)
+            try:
+                with open(tmp, "rb+") as tf:
+                    os.fsync(tf.fileno())
+            except OSError:
+                pass
             _replace_with_retry(tmp, dst)
         except Exception:
             try:
@@ -543,6 +625,7 @@ def install_release(
         if on_stage:
             on_stage("正在下载 %s …" % tag)
         last_err = None
+        rel_files, extra_files, extra_prefixes = [], frozenset(), ()
         for u in urls:
             if cancel_event is not None and cancel_event.is_set():
                 raise RuntimeError("已取消更新")
@@ -550,6 +633,11 @@ def install_release(
                 _download_file(u, zip_path, timeout=timeout, on_progress=on_progress, cancel_event=cancel_event)
                 if not zipfile.is_zipfile(zip_path):
                     raise RuntimeError("下载内容不是有效的 ZIP 归档（可能镜像返回了错误页）")
+                if on_stage:
+                    on_stage("正在校验更新包完整性与语法…")
+                shutil.rmtree(stage_dir, ignore_errors=True)
+                os.makedirs(stage_dir, exist_ok=True)
+                rel_files, extra_files, extra_prefixes = _extract_and_validate_zip(zip_path, stage_dir)
                 last_err = None
                 break
             except Exception as exc:
@@ -557,10 +645,7 @@ def install_release(
                 if cancel_event is not None and cancel_event.is_set():
                     raise RuntimeError("已取消更新")
         if last_err is not None:
-            raise RuntimeError("下载更新包失败：%s" % last_err)
-        if on_stage:
-            on_stage("正在校验更新包完整性与语法…")
-        rel_files, extra_files, extra_prefixes = _extract_and_validate_zip(zip_path, stage_dir)
+            raise RuntimeError("下载或校验更新包失败：%s" % last_err)
         if cancel_event is not None and cancel_event.is_set():
             raise RuntimeError("已取消更新")
         if on_stage:
@@ -569,7 +654,10 @@ def install_release(
             rel for rel in rel_files
             if _is_safe_relpath(rel) and os.path.isfile(_safe_join(install_dir, _is_safe_relpath(rel)))
         }
-        bdir, bmeta = create_backup(install_dir, current_version=current_version, target_version=tag)
+        bdir, bmeta = create_backup(
+            install_dir, current_version=current_version, target_version=tag,
+            extra_files=extra_files, extra_prefixes=extra_prefixes,
+        )
         try:
             applied = _apply_tree_atomically(
                 stage_dir, rel_files, install_dir,
@@ -623,13 +711,13 @@ def restore_backup(install_dir, backup_name, current_version=APP_VERSION):
             raise RuntimeError("备份缺少核心文件：%s" % req)
     for rel in files:
         if rel.endswith(".py"):
-            py_compile.compile(_safe_join(bdir, rel), doraise=True)
+            _check_py_syntax(_safe_join(bdir, rel))
     existed_before = {
         rel for rel in files
         if _is_safe_relpath(rel) and os.path.isfile(_safe_join(install_dir, _is_safe_relpath(rel)))
     }
     with tempfile.TemporaryDirectory(prefix="rvc_rb_") as td:
-        cur_files = _iter_existing_managed(install_dir)
+        cur_files = _iter_existing_managed(install_dir, extra_files=extra_files, extra_prefixes=extra_prefixes)
         for rel in cur_files:
             src = _safe_join(install_dir, rel)
             dst = _safe_join(td, rel)

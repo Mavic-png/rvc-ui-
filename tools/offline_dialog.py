@@ -9,14 +9,13 @@ import time
 import numpy as np
 import soundfile as sf
 from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QPainter, QPainterPath
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
-    QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
     QListWidget,
@@ -231,13 +230,9 @@ class OfflineDialog(QDialog):
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(12, 12, 12, 12)
+        self._dark_shadow = bool(dark)
         shell = QFrame()
         shell.setObjectName("trayShell")
-        shadow = QGraphicsDropShadowEffect(shell)
-        shadow.setBlurRadius(26)
-        shadow.setOffset(0, 6)
-        shadow.setColor(QColor(0, 0, 0, 140) if dark else QColor(24, 24, 27, 48))
-        shell.setGraphicsEffect(shadow)
         lay = QVBoxLayout(shell)
         lay.setContentsMargins(20, 16, 20, 16)
         lay.setSpacing(11)
@@ -556,9 +551,17 @@ class OfflineDialog(QDialog):
         mon = self.studio._get_monitor_device() if hasattr(self.studio, "_get_monitor_device") else ""
         host = self.studio.host_combo.currentText() if hasattr(self.studio, "host_combo") else ""
         excl = self.studio.out_combo.currentText() if hasattr(self.studio, "out_combo") else ""
+        def _done(err=""):
+            if getattr(self, "_closing", False):
+                return
+            try:
+                self._play_done.emit(key, err or "")
+            except RuntimeError:
+                pass
+
         ok = eng.play_audition(
             arr, sr, preferred_name=mon, preferred_hostapi=host, exclude_name=excl,
-            on_done=lambda err="": self._play_done.emit(key, err or ""),
+            on_done=_done,
         )
         if not ok:
             self._playing_key = ""
@@ -603,14 +606,22 @@ class OfflineDialog(QDialog):
         return any(w.isRunning() for w in list(_ORPHAN_OFFLINE_WORKERS) + list(self._live_workers))
 
     def _cleanup(self):
+        self._closing = True
         self._stop_playback()
         for w in list(self._live_workers):
             try:
                 if hasattr(w, "request_cancel"):
                     w.request_cancel()
                 if w.isRunning():
-                    w.wait(10000)
+                    w.wait(4000)
                 if w.isRunning():
+                    for sig_name in ("progress", "file_done", "all_done", "failed", "finished"):
+                        sig = getattr(w, sig_name, None)
+                        if sig is not None:
+                            try:
+                                sig.disconnect()
+                            except Exception:
+                                pass
                     w.setParent(None)
                     _ORPHAN_OFFLINE_WORKERS.append(w)
                     w.finished.connect(
@@ -624,6 +635,19 @@ class OfflineDialog(QDialog):
         self._live_workers.clear()
         self._worker = None
         self._busy = False
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = self.rect().adjusted(12, 12, -12, -12)
+        dark = getattr(self, "_dark_shadow", False)
+        alphas = (28, 18, 11, 6, 3) if dark else (14, 9, 6, 3, 2)
+        for i, a in enumerate(alphas):
+            d = i * 2 + 1
+            path = QPainterPath()
+            path.addRoundedRect(r.adjusted(-d, -d + 2, d, d + 4), 14 + d * 0.5, 14 + d * 0.5)
+            p.fillPath(path, QColor(0, 0, 0, a))
+        p.end()
 
     def reject(self):
         self._cleanup()

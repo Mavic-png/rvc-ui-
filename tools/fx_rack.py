@@ -355,12 +355,32 @@ def _ring_write(buf, pos, vals):
         buf[:step - k] = vals[k:]
 
 
+_DB_TO_LN = math.log(10.0) / 20.0
+_WARMTH_DC_B = np.array([1.0, -1.0], dtype=np.float64)
+_WARMTH_DC_A = np.array([1.0, -0.995], dtype=np.float64)
+_REV_DAMP_B = np.array([1.0 - 0.42], dtype=np.float64)
+_REV_DAMP_A = np.array([1.0, -0.42], dtype=np.float64)
+
+
+def _peak_abs(buf):
+    if buf.size == 0:
+        return 0.0
+    mn = float(buf.min())
+    mx = float(buf.max())
+    return -mn if (-mn > mx) else mx
+
+
 class _GateNode:
     """滞回平滑智能噪声门（向量化包络 + Hold 计数器，0 延迟）。"""
 
     def __init__(self, sr):
         self.sr = max(8000, int(sr))
         self.last_gr_db = 0.0
+        self._coeff_sig = None
+        self._env_b = None
+        self._env_a = None
+        self._pow_atk = None
+        self._pow_rel = None
         self.reset()
 
     def reset(self):
@@ -370,6 +390,20 @@ class _GateNode:
         self._is_open = True
         self.last_gr_db = 0.0
 
+    def _ensure_coeffs(self, sr, rel_s):
+        step = max(16, sr // 500)
+        sig = (sr, round(rel_s, 4), step)
+        if sig == self._coeff_sig:
+            return step
+        self._coeff_sig = sig
+        a_env = 1.0 - math.exp(-1.0 / (0.006 * sr))
+        self._env_b = np.array([a_env], dtype=np.float64)
+        self._env_a = np.array([1.0, -(1.0 - a_env)], dtype=np.float64)
+        idx = np.arange(1, step + 1, dtype=np.float64)
+        self._pow_atk = np.power(math.exp(-1.0 / (0.004 * sr)), idx)
+        self._pow_rel = np.power(math.exp(-1.0 / (rel_s * sr)), idx)
+        return step
+
     def process(self, x, params, sr):
         if x.size == 0:
             return x
@@ -378,24 +412,24 @@ class _GateNode:
         thr_db = float(params.get("threshold_db", -42.0))
         hold_n = max(1, int(round(float(params.get("hold_ms", 140.0)) * 0.001 * sr)))
         rel_s = max(0.015, float(params.get("release_ms", 90.0)) / 1000.0)
-        atk_s = 0.004
-        floor_lin = 10.0 ** (float(params.get("floor_db", -36.0)) / 20.0)
+        floor_lin = math.exp(float(params.get("floor_db", -36.0)) * _DB_TO_LN)
 
-        x64 = np.asarray(x, dtype=np.float64)
-        a_env = 1.0 - math.exp(-1.0 / (0.006 * sr))
-        env, self.env_zi = lfilter([a_env], [1.0, -(1.0 - a_env)], x64 * x64, zi=self.env_zi)
+        x64 = x if x.dtype == np.float64 else np.asarray(x, dtype=np.float64)
+        step = self._ensure_coeffs(sr, rel_s)
+        env, self.env_zi = lfilter(self._env_b, self._env_a, x64 * x64, zi=self.env_zi)
         env_db = 10.0 * np.log10(np.maximum(env, 1e-10))
 
-        # 滞回检测 + 逐采样连续指数包络（快速 4ms 软开启 + 平滑释放，消除块边界增益跳变爆音）
-        step = max(16, sr // 500)
         n = x64.shape[0]
         gain = np.empty(n, dtype=np.float64)
-        r_atk = math.exp(-1.0 / (atk_s * sr))
-        r_rel = math.exp(-1.0 / (rel_s * sr))
+        n_full = n // step
+        full_peaks = env_db[: n_full * step].reshape(n_full, step).max(axis=1) if n_full > 0 else ()
         g_cur = float(self._cur_gain)
-        for i in range(0, n, step):
+        pow_atk = self._pow_atk
+        pow_rel = self._pow_rel
+        for bi in range(n_full + (1 if (n_full * step) < n else 0)):
+            i = bi * step
             j = min(n, i + step)
-            peak_db = float(np.max(env_db[i:j]))
+            peak_db = float(full_peaks[bi]) if bi < n_full else float(env_db[i:j].max())
             if peak_db >= thr_db:
                 self._is_open = True
                 self._hold_rem = hold_n
@@ -413,15 +447,14 @@ class _GateNode:
                 gain[i:j] = tgt
                 g_cur = tgt
             else:
-                r = r_atk if tgt > g_cur else r_rel
-                pows = np.power(r, np.arange(1, m + 1, dtype=np.float64))
+                pows = (pow_atk if tgt > g_cur else pow_rel)[:m]
                 seg = tgt + (g_cur - tgt) * pows
                 gain[i:j] = seg
                 g_cur = float(seg[-1])
         self._cur_gain = g_cur
-        min_g = max(1e-4, float(np.min(gain)))
+        min_g = max(1e-4, float(gain.min()))
         self.last_gr_db = 20.0 * math.log10(min_g)
-        return (x64 * gain).astype(np.float32)
+        return x64 * gain
 
 
 class _CompressorNode:
@@ -430,13 +463,30 @@ class _CompressorNode:
     def __init__(self, sr):
         self.sr = max(8000, int(sr))
         self.last_gr_db = 0.0
+        self._coeff_sig = None
         self.reset()
 
     def reset(self):
         self.env_fast_zi = np.zeros(1, dtype=np.float64)
         self.env_slow_zi = np.zeros(1, dtype=np.float64)
         self.gr_zi = np.zeros(1, dtype=np.float64)
+        self._mk_zi = None
         self.last_gr_db = 0.0
+
+    def _ensure_coeffs(self, sr, atk_s, rel_s):
+        sig = (sr, round(atk_s, 5), round(rel_s, 5))
+        if sig == self._coeff_sig:
+            return
+        self._coeff_sig = sig
+        a_atk = 1.0 - math.exp(-1.0 / (atk_s * sr))
+        a_rel = 1.0 - math.exp(-1.0 / (rel_s * sr))
+        a_sm = 1.0 - math.exp(-1.0 / (0.003 * sr))
+        self._b_atk = np.array([a_atk], dtype=np.float64)
+        self._a_atk = np.array([1.0, -(1.0 - a_atk)], dtype=np.float64)
+        self._b_rel = np.array([a_rel], dtype=np.float64)
+        self._a_rel = np.array([1.0, -(1.0 - a_rel)], dtype=np.float64)
+        self._b_sm = np.array([a_sm], dtype=np.float64)
+        self._a_sm = np.array([1.0, -(1.0 - a_sm)], dtype=np.float64)
 
     def process(self, x, params, sr):
         if x.size == 0:
@@ -449,31 +499,33 @@ class _CompressorNode:
         rel_s = max(0.010, float(params.get("release_ms", 120.0)) / 1000.0)
         makeup_db = float(params.get("makeup_db", 0.0))
 
-        x64 = np.asarray(x, dtype=np.float64)
+        self._ensure_coeffs(sr, atk_s, rel_s)
+        x64 = x if x.dtype == np.float64 else np.asarray(x, dtype=np.float64)
         pwr = x64 * x64
-        a_atk = 1.0 - math.exp(-1.0 / (atk_s * sr))
-        a_rel = 1.0 - math.exp(-1.0 / (rel_s * sr))
-        env_f, self.env_fast_zi = lfilter([a_atk], [1.0, -(1.0 - a_atk)], pwr, zi=self.env_fast_zi)
-        env_s, self.env_slow_zi = lfilter([a_rel], [1.0, -(1.0 - a_rel)], pwr, zi=self.env_slow_zi)
+        env_f, self.env_fast_zi = lfilter(self._b_atk, self._a_atk, pwr, zi=self.env_fast_zi)
+        env_s, self.env_slow_zi = lfilter(self._b_rel, self._a_rel, pwr, zi=self.env_slow_zi)
         env_db = 10.0 * np.log10(np.maximum(np.maximum(env_f, env_s), 1e-10))
 
         knee = 6.0
-        half_k = knee * 0.5
+        half_k = 3.0
         slope = (1.0 / ratio) - 1.0
         diff = env_db - thr
-        gr_db = np.zeros_like(env_db)
-        in_knee = (diff > -half_k) & (diff < half_k)
-        above = diff >= half_k
-        if np.any(in_knee):
-            d_k = diff[in_knee] + half_k
-            gr_db[in_knee] = slope * (d_k * d_k) / (2.0 * knee)
-        if np.any(above):
-            gr_db[above] = slope * diff[above]
+        # 无分支向量化 6 dB 软拐点：等价于 (-half_k, half_k) 二次过渡 + >=half_k 线性斜率
+        x_k = np.clip(diff + half_k, 0.0, knee)
+        x_a = np.maximum(diff - half_k, 0.0)
+        gr_db = slope * ((x_k * x_k) * (1.0 / (2.0 * knee)) + x_a)
 
-        a_sm = 1.0 - math.exp(-1.0 / (0.003 * sr))
-        gr_db, self.gr_zi = lfilter([a_sm], [1.0, -(1.0 - a_sm)], gr_db, zi=self.gr_zi)
-        self.last_gr_db = float(np.min(gr_db))
-        return (x64 * np.power(10.0, (gr_db + makeup_db) / 20.0)).astype(np.float32)
+        gr_db, self.gr_zi = lfilter(self._b_sm, self._a_sm, gr_db, zi=self.gr_zi)
+        self.last_gr_db = float(gr_db.min())
+        if self._mk_zi is None:
+            self._mk_zi = np.array([makeup_db * (1.0 - float(self._b_sm[0]))], dtype=np.float64)
+        if abs(makeup_db) < 1e-6 and abs(float(self._mk_zi[0])) < 1e-6:
+            total_db = gr_db
+        else:
+            mk_arr = np.full(gr_db.shape[0], makeup_db, dtype=np.float64)
+            mk_sm, self._mk_zi = lfilter(self._b_sm, self._a_sm, mk_arr, zi=self._mk_zi)
+            total_db = gr_db + mk_sm
+        return x64 * np.exp(total_db * _DB_TO_LN)
 
 
 class _DeEsserNode:
@@ -491,6 +543,12 @@ class _DeEsserNode:
         self.alpha_fast = 1.0 - math.exp(-1.0 / (0.003 * sr))
         self.alpha_broad = 1.0 - math.exp(-1.0 / (0.025 * sr))
         self.alpha_g = 1.0 - math.exp(-1.0 / (0.045 * sr))
+        self._b_fast = np.array([self.alpha_fast], dtype=np.float64)
+        self._a_fast = np.array([1.0, -(1.0 - self.alpha_fast)], dtype=np.float64)
+        self._b_broad = np.array([self.alpha_broad], dtype=np.float64)
+        self._a_broad = np.array([1.0, -(1.0 - self.alpha_broad)], dtype=np.float64)
+        self._b_g = np.array([self.alpha_g], dtype=np.float64)
+        self._a_g = np.array([1.0, -(1.0 - self.alpha_g)], dtype=np.float64)
         self.reset()
 
     def reset(self):
@@ -504,15 +562,15 @@ class _DeEsserNode:
         if amt <= 0.001 or x.size == 0:
             return x
         self._init_sr(sr)
-        x64 = np.asarray(x, dtype=np.float64)
+        x64 = x if x.dtype == np.float64 else np.asarray(x, dtype=np.float64)
         sib, self.zi_bp = sosfilt(self.bp, x64, zi=self.zi_bp)
-        sib_env, self.sib_zi = lfilter([self.alpha_fast], [1.0, -(1.0 - self.alpha_fast)], np.abs(sib), zi=self.sib_zi)
-        full_env, self.full_zi = lfilter([self.alpha_broad], [1.0, -(1.0 - self.alpha_broad)], np.abs(x64), zi=self.full_zi)
+        sib_env, self.sib_zi = lfilter(self._b_fast, self._a_fast, np.abs(sib), zi=self.sib_zi)
+        full_env, self.full_zi = lfilter(self._b_broad, self._a_broad, np.abs(x64), zi=self.full_zi)
         thr = np.maximum(0.006, 0.20 * full_env)
         excess = np.maximum(sib_env - thr, 0.0) / (sib_env + 1e-6)
-        gain = np.power(10.0, -(12.0 * amt * excess) / 20.0)
-        gain, self.gain_zi = lfilter([self.alpha_g], [1.0, -(1.0 - self.alpha_g)], gain, zi=self.gain_zi)
-        return (x64 - sib * (1.0 - gain)).astype(np.float32)
+        gain = np.exp((-12.0 * _DB_TO_LN * amt) * excess)
+        gain, self.gain_zi = lfilter(self._b_g, self._a_g, gain, zi=self.gain_zi)
+        return x64 - sib * (1.0 - gain)
 
 
 class _SoftLimiterNode:
@@ -527,13 +585,13 @@ class _SoftLimiterNode:
         if x.size == 0:
             return x
         ceil_db = max(-6.0, min(-0.1, float(params.get("ceiling_db", -0.5))))
-        ceil = 10.0 ** (ceil_db / 20.0)
+        ceil = math.exp(ceil_db * _DB_TO_LN)
         knee = ceil * 0.84
-        ax = np.abs(x)
-        if float(np.max(ax)) <= knee:
+        if _peak_abs(x) <= knee:
             self.last_gr_db = 0.0
             return x
-        y = x.astype(np.float32, copy=True)
+        ax = np.abs(x)
+        y = x.copy()
         mask = ax > knee
         span = max(1e-4, ceil - knee)
         mag = knee + span * np.tanh((ax[mask] - knee) / span)
@@ -547,6 +605,7 @@ class _VocalEQNode:
     def __init__(self, sr):
         self.sr = max(8000, int(sr))
         self._sig = None
+        self._band_mask = 0
         self._sos = None
         self._zi = None
 
@@ -555,25 +614,33 @@ class _VocalEQNode:
             self._zi = np.zeros((self._sos.shape[0], 2), dtype=np.float64)
 
     def _rebuild(self, low_cut, pres_db, shelf_db, sr):
-        sig = (int(sr), round(low_cut, 1), round(pres_db, 2), round(shelf_db, 2))
+        sr_i = max(8000, int(sr))
+        sig = (sr_i, round(low_cut, 1), round(pres_db, 2), round(shelf_db, 2))
         if sig == self._sig:
             return
+        sr_changed = (sr_i != self.sr)
         self._sig = sig
-        self.sr = int(sr)
+        self.sr = sr_i
         blocks = []
+        mask = 0
         if low_cut > 25.0:
-            blocks.append(butter(2, min(low_cut, sr * 0.4), btype="highpass", fs=sr, output="sos"))
+            blocks.append(butter(2, min(low_cut, sr_i * 0.4), btype="highpass", fs=sr_i, output="sos"))
+            mask |= 1
         if abs(pres_db) >= 0.05:
-            blocks.append(_biquad_peaking(3200.0, pres_db, 1.1, sr))
+            blocks.append(_biquad_peaking(3200.0, pres_db, 1.1, sr_i))
+            mask |= 2
         if abs(shelf_db) >= 0.05:
-            blocks.append(_biquad_high_shelf(6500.0, shelf_db, 0.707, sr))
+            blocks.append(_biquad_high_shelf(6500.0, shelf_db, 0.707, sr_i))
+            mask |= 4
         if not blocks:
             self._sos = None
             self._zi = None
+            self._band_mask = 0
             return
         new_sos = np.vstack(blocks)
-        if self._zi is None or self._zi.shape[0] != new_sos.shape[0]:
+        if sr_changed or mask != self._band_mask or self._zi is None or self._zi.shape[0] != new_sos.shape[0]:
             self._zi = np.zeros((new_sos.shape[0], 2), dtype=np.float64)
+        self._band_mask = mask
         self._sos = new_sos
 
     def process(self, x, params, sr):
@@ -587,8 +654,9 @@ class _VocalEQNode:
         )
         if self._sos is None:
             return x
-        y, self._zi = sosfilt(self._sos, np.asarray(x, dtype=np.float64), zi=self._zi)
-        return y.astype(np.float32)
+        x64 = x if x.dtype == np.float64 else np.asarray(x, dtype=np.float64)
+        y, self._zi = sosfilt(self._sos, x64, zi=self._zi)
+        return y
 
 
 class _ExciterNode:
@@ -636,13 +704,13 @@ class _ExciterNode:
             return x
         self._rebuild(float(params.get("freq_hz", 4500.0)), sr)
         drive = max(1.0, float(params.get("drive", 2.0)))
-        x64 = np.asarray(x, dtype=np.float64)
+        x64 = x if x.dtype == np.float64 else np.asarray(x, dtype=np.float64)
         src, self._src_zi = sosfilt(self._src_sos, x64, zi=self._src_zi)
         # C1 平滑纯偶次谐波发生器（无线性基频泄漏，不与干声产生分频点相位抵消）
         u = src * (0.65 * drive)
         even = (u * u) / (np.abs(u) + 0.12)
         harm, self._post_zi = sosfilt(self._post_sos, even, zi=self._post_zi)
-        return (x64 + (0.38 * amt) * harm).astype(np.float32)
+        return x64 + (0.38 * amt) * harm
 
 
 class _WarmthNode:
@@ -683,15 +751,15 @@ class _WarmthNode:
         body_db = float(params.get("body_db", 1.5))
         drv = 1.0 + 2.4 * (float(params.get("drive", 30.0)) / 100.0)
         self._rebuild(body_db, sr)
-        x64 = np.asarray(x, dtype=np.float64)
+        x64 = x if x.dtype == np.float64 else np.asarray(x, dtype=np.float64)
         # 非对称电子管曲线产生温暖偶次谐波
         bias = 0.08 * (drv - 1.0)
         wet = (np.tanh((x64 + bias) * drv) - math.tanh(bias * drv)) / max(1e-4, math.tanh(drv))
         # 一阶去直流
-        wet, self._dc_zi = lfilter([1.0, -1.0], [1.0, -0.995], wet, zi=self._dc_zi)
+        wet, self._dc_zi = lfilter(_WARMTH_DC_B, _WARMTH_DC_A, wet, zi=self._dc_zi)
         if self._body_sos is not None:
             wet, self._body_zi = sosfilt(self._body_sos, wet, zi=self._body_zi)
-        return ((1.0 - mix) * x64 + mix * wet).astype(np.float32)
+        return (1.0 - mix) * x64 + mix * wet
 
 
 class _SchroederReverbNode:
@@ -747,13 +815,13 @@ class _SchroederReverbNode:
         return not self._tail_quiet
 
     def _buffers_quiet(self, thr=3e-5):
-        if float(np.max(np.abs(self.pre_buf))) >= thr:
+        if _peak_abs(self.pre_buf) >= thr:
             return False
         for b in self.comb_bufs:
-            if float(np.max(np.abs(b))) >= thr:
+            if _peak_abs(b) >= thr:
                 return False
         for b in self.ap_bufs:
-            if float(np.max(np.abs(b))) >= thr:
+            if _peak_abs(b) >= thr:
                 return False
         return True
 
@@ -764,8 +832,8 @@ class _SchroederReverbNode:
                 self.reset()
             return x
         self._init_sr(sr)
-        x64 = np.asarray(x, dtype=np.float64)
-        in_peak = float(np.max(np.abs(x64)))
+        x64 = x if x.dtype == np.float64 else np.asarray(x, dtype=np.float64)
+        in_peak = _peak_abs(x64)
         if in_peak < 1e-6 and self._tail_quiet:
             return x
         self._ensure_highcut(float(params.get("high_cut_hz", 6000.0)))
@@ -775,19 +843,25 @@ class _SchroederReverbNode:
         pre_d = min(self.max_pre - 1, max(0, int(round(float(params.get("predelay_ms", 4.0)) * 0.001 * self.sr))))
         n = wet_in.shape[0]
         if pre_d > 0:
+            # 无反馈预延迟 O(1) 切片直出，避免小 predelay_ms 在长音频下循环数千次
             delayed = np.empty(n, dtype=np.float64)
-            i = 0
-            while i < n:
-                step = min(n - i, pre_d)
-                rpos = (self.pre_pos - pre_d) % self.max_pre
-                delayed[i:i + step] = _ring_read(self.pre_buf, rpos, step)
-                _ring_write(self.pre_buf, self.pre_pos, wet_in[i:i + step])
-                self.pre_pos = (self.pre_pos + step) % self.max_pre
-                i += step
+            rpos = (self.pre_pos - pre_d) % self.max_pre
+            if n <= pre_d:
+                delayed[:] = _ring_read(self.pre_buf, rpos, n)
+                _ring_write(self.pre_buf, self.pre_pos, wet_in)
+                self.pre_pos = (self.pre_pos + n) % self.max_pre
+            else:
+                delayed[:pre_d] = _ring_read(self.pre_buf, rpos, pre_d)
+                delayed[pre_d:] = wet_in[: n - pre_d]
+                if n >= self.max_pre:
+                    self.pre_buf[:] = wet_in[-self.max_pre :]
+                    self.pre_pos = 0
+                else:
+                    _ring_write(self.pre_buf, self.pre_pos, wet_in)
+                    self.pre_pos = (self.pre_pos + n) % self.max_pre
             wet_in = delayed
 
         decay_s = max(0.08, float(params.get("decay_s", 0.22)))
-        damp = 0.42
         wet_sum = np.zeros(n, dtype=np.float64)
         for ci, d in enumerate(self.comb_delays):
             g = min(0.95, 10.0 ** (-3.0 * float(d) / (float(self.sr) * decay_s)))
@@ -797,18 +871,20 @@ class _SchroederReverbNode:
             while i < n:
                 step = min(n - i, d)
                 del_s = _ring_read(buf, pos, step)
-                flt, zi = lfilter([1.0 - damp], [1.0, -damp], del_s, zi=zi)
-                _ring_write(buf, pos, wet_in[i:i + step] + g * flt)
+                flt, zi = lfilter(_REV_DAMP_B, _REV_DAMP_A, del_s, zi=zi)
                 # 仅累加延迟后的反射信号（绝不直通 wet_in），并正负交替抵消梳状共模峰
+                # 注意：未回绕时 del_s 是 buf 视图，必须先累加再原地覆写环形缓冲
                 wet_sum[i:i + step] += sign * del_s
+                _ring_write(buf, pos, wet_in[i:i + step] + g * flt)
                 pos = (pos + step) % d
                 i += step
             self.comb_pos[ci], self.comb_lp_zi[ci] = pos, zi
 
         diff = wet_sum * (1.25 / math.sqrt(float(len(self.comb_delays))))
+        ap_scratch = np.empty(n, dtype=np.float64) if self.ap_delays else None
         for ai, d in enumerate(self.ap_delays):
             buf, pos = self.ap_bufs[ai], self.ap_pos[ai]
-            out_ap = np.empty(n, dtype=np.float64)
+            out_ap = ap_scratch
             i = 0
             while i < n:
                 step = min(n - i, d)
@@ -819,13 +895,13 @@ class _SchroederReverbNode:
                 pos = (pos + step) % d
                 i += step
             self.ap_pos[ai] = pos
-            diff = out_ap
+            diff, ap_scratch = out_ap, diff
 
-        if in_peak < 1e-6 and float(np.max(np.abs(diff))) < 3e-5 and self._buffers_quiet(3e-5):
+        if in_peak < 1e-6 and _peak_abs(diff) < 3e-5 and self._buffers_quiet(3e-5):
             self.reset()
         else:
             self._tail_quiet = False
-        return (x64 + (wet_pct / 100.0) * diff).astype(np.float32)
+        return x64 + (wet_pct / 100.0) * diff
 
 
 class _DelayNode:
@@ -874,8 +950,8 @@ class _DelayNode:
                 self.reset()
             return x
         self._init_sr(sr)
-        x64 = np.asarray(x, dtype=np.float64)
-        in_peak = float(np.max(np.abs(x64)))
+        x64 = x if x.dtype == np.float64 else np.asarray(x, dtype=np.float64)
+        in_peak = _peak_abs(x64)
         if in_peak < 1e-6 and self._tail_quiet:
             return x
         self._ensure_lp(float(params.get("tone_hz", 3500.0)))
@@ -893,11 +969,11 @@ class _DelayNode:
             _ring_write(self.buf, self.pos, x64[i:i + step] + fb * flt)
             self.pos = (self.pos + step) % self.max_len
             i += step
-        if in_peak < 1e-6 and float(np.max(np.abs(wet))) < 3e-5 and float(np.max(np.abs(self.buf))) < 3e-5:
+        if in_peak < 1e-6 and _peak_abs(wet) < 3e-5 and _peak_abs(self.buf) < 3e-5:
             self.reset()
         else:
             self._tail_quiet = False
-        return (x64 + (wet_pct / 100.0) * wet).astype(np.float32)
+        return x64 + (wet_pct / 100.0) * wet
 
 
 class _ChorusNode:
@@ -922,6 +998,8 @@ class _ChorusNode:
         self.hist = np.zeros(self.hist_len, dtype=np.float64)
         self.wet_bp_zi = np.zeros((self.wet_bp.shape[0], 2), dtype=np.float64)
         self.phase = 0.0
+        self._ext_buf = None
+        self._idx_buf = None
 
     def process(self, x, params, sr):
         mix = float(params.get("mix_pct", 0.0)) / 100.0
@@ -932,28 +1010,42 @@ class _ChorusNode:
         # 限制单声道调制深度防止颤音/电子感，落在 19–28 ms 哈斯自然加厚区
         depth_s = max(0.3, min(4.5, float(params.get("depth_ms", 3.0)) * 0.55)) * 0.001 * self.sr
         base_d = max(depth_s + 4.0, 0.019 * self.sr)
-        x64 = np.asarray(x, dtype=np.float64)
+        x64 = x if x.dtype == np.float64 else np.asarray(x, dtype=np.float64)
         n = x64.shape[0]
-        ext = np.concatenate((self.hist, x64))
-        idx = np.arange(n, dtype=np.float64)
-        ph = self.phase + 2.0 * math.pi * rate * idx / float(self.sr)
+        need_ext = self.hist_len + n
+        if self._ext_buf is None or self._ext_buf.shape[0] != need_ext:
+            self._ext_buf = np.empty(need_ext, dtype=np.float64)
+            self._idx_buf = np.arange(n, dtype=np.float64)
+        ext = self._ext_buf
+        idx = self._idx_buf
+        ext[:self.hist_len] = self.hist
+        ext[self.hist_len:] = x64
+        ph = self.phase + (2.0 * math.pi * rate / float(self.sr)) * idx
         self.phase = float((self.phase + 2.0 * math.pi * rate * n / float(self.sr)) % (2.0 * math.pi))
-        # 三相位非对称延迟抽头分散梳状峰谷
-        d1 = base_d + depth_s * np.sin(ph)
-        d2 = (base_d * 1.27) + (depth_s * 0.85) * np.sin(ph + 2.0944)
-        d3 = (base_d * 1.51) + (depth_s * 0.72) * np.sin(ph + 4.1888)
+        # 三相位非对称延迟抽头（利用 120° 和差化积只需 1 次 sin + 1 次 cos，比 3 次 sin 快 ~33%）
+        s1 = np.sin(ph)
+        c1 = np.cos(ph)
+        _h_sqrt3 = 0.8660254037844386
+        s2 = -0.5 * s1 + _h_sqrt3 * c1
+        s3 = -0.5 * s1 - _h_sqrt3 * c1
         base_pos = float(self.hist_len) + idx
+        max_rp = float(ext.shape[0] - 2)
 
         def _tap(delay_arr):
-            rp = np.clip(base_pos - delay_arr, 0.0, float(ext.shape[0] - 2))
+            rp = np.clip(base_pos - delay_arr, 0.0, max_rp)
             i0 = rp.astype(np.int64)
             fr = rp - i0
-            return ext[i0] * (1.0 - fr) + ext[i0 + 1] * fr
+            e0 = ext[i0]
+            return e0 + fr * (ext[i0 + 1] - e0)
 
-        wet_raw = (_tap(d1) - 0.85 * _tap(d2) + 0.75 * _tap(d3)) * 0.42
+        wet_raw = (
+            _tap(base_d + depth_s * s1)
+            - 0.85 * _tap((base_d * 1.27) + (depth_s * 0.85) * s2)
+            + 0.75 * _tap((base_d * 1.51) + (depth_s * 0.72) * s3)
+        ) * 0.42
         wet, self.wet_bp_zi = sosfilt(self.wet_bp, wet_raw, zi=self.wet_bp_zi)
-        self.hist = ext[-self.hist_len:].copy()
-        return (x64 + (0.58 * mix) * wet).astype(np.float32)
+        self.hist[:] = ext[-self.hist_len:]
+        return x64 + (0.58 * mix) * wet
 
 
 class _VoiceSimNode:
@@ -992,11 +1084,10 @@ class _VoiceSimNode:
         if mix <= 0.001 or x.size == 0:
             return x
         self._rebuild(mix, sr)
-        x64 = np.asarray(x, dtype=np.float64)
+        x64 = x if x.dtype == np.float64 else np.asarray(x, dtype=np.float64)
         y, self._zi = sosfilt(self._sos, x64, zi=self._zi)
         drv = 1.0 + 0.35 * mix
-        y = np.tanh(y * drv) / math.tanh(drv)
-        return y.astype(np.float32)
+        return np.tanh(y * drv) / math.tanh(drv)
 
 
 class FxRack:
@@ -1006,6 +1097,10 @@ class FxRack:
         self.sr = max(8000, int(samplerate))
         self._lock = threading.Lock()
         self._state = default_rack_state()
+        self._pre_ids = ()
+        self._post_ids = ()
+        self._mounted_set = frozenset()
+        self._rebuild_order_cache(self._state)
         self._nodes = {
             "gate": _GateNode(self.sr),
             "compressor": _CompressorNode(self.sr),
@@ -1037,26 +1132,36 @@ class FxRack:
         with self._lock:
             return copy.deepcopy(self._state)
 
-    def _set_state_locked(self, raw_state):
-        new_st = normalize_state(raw_state)
-        old_order = self._state["order"]
-        old_core = old_order.index(FX_CORE_ID)
-        new_core = new_st["order"].index(FX_CORE_ID)
-        old_pre = set(old_order[:old_core])
-        new_pre = set(new_st["order"][:new_core])
-        old_mounted = set(old_order)
-        new_mounted = set(new_st["order"])
+    def _rebuild_order_cache(self, st):
+        order = st["order"]
+        core = order.index(FX_CORE_ID)
+        self._pre_ids = tuple(order[:core])
+        self._post_ids = tuple(order[core + 1:])
+        self._mounted_set = frozenset(order)
+
+    def _set_state_locked(self, new_st):
+        old_st = self._state
+        old_master = bool(old_st.get("master_enabled", True))
+        new_master = bool(new_st.get("master_enabled", True))
+        old_pre = set(self._pre_ids)
+        old_mounted = self._mounted_set
+        new_order = new_st["order"]
+        new_core = new_order.index(FX_CORE_ID)
+        new_pre = set(new_order[:new_core])
+        new_mounted = frozenset(new_order)
         for mid, node in self._nodes.items():
-            was_en = (mid in old_mounted) and bool(self._state["modules"][mid].get("enabled", False))
-            now_en = (mid in new_mounted) and bool(new_st["modules"][mid].get("enabled", False))
-            if (mid in old_pre) != (mid in new_pre) or (not was_en and now_en) or (was_en and not now_en):
+            was_en = old_master and (mid in old_mounted) and bool(old_st["modules"][mid].get("enabled", False))
+            now_en = new_master and (mid in new_mounted) and bool(new_st["modules"][mid].get("enabled", False))
+            if (mid in old_pre) != (mid in new_pre) or (was_en != now_en):
                 node.reset()
         self._state = new_st
+        self._rebuild_order_cache(new_st)
         return copy.deepcopy(self._state)
 
     def set_state(self, raw_state):
+        new_st = normalize_state(raw_state)
         with self._lock:
-            return self._set_state_locked(raw_state)
+            return self._set_state_locked(new_st)
 
     def update_module(self, mid, auto_mount=False, **kwargs):
         with self._lock:
@@ -1068,17 +1173,15 @@ class FxRack:
                 # 自动挂在 rvc_core 后方（限幅器前）
                 lim_i = st["order"].index("limiter") if "limiter" in st["order"] else len(st["order"])
                 st["order"].insert(lim_i, mid)
-            return self._set_state_locked(st)
+            return self._set_state_locked(normalize_state(st))
 
     def has_active_post_tail(self):
         """后级混响/回声是否仍有未衰减完的尾音，供引擎静音快通路决定是否继续排空后级。"""
         with self._lock:
             if not self._state["master_enabled"]:
                 return False
-            order = self._state["order"]
-            post_ids = order[order.index(FX_CORE_ID) + 1:]
             mods = self._state["modules"]
-            for mid in post_ids:
+            for mid in self._post_ids:
                 if not mods.get(mid, {}).get("enabled", False):
                     continue
                 node = self._nodes.get(mid)
@@ -1087,52 +1190,46 @@ class FxRack:
             return False
 
     def get_meters(self):
-        with self._lock:
-            on = self._state["master_enabled"]
-            ord_set = set(self._state["order"])
-            mods = self._state["modules"]
-            def _m(mid):
-                if on and (mid in ord_set) and mods[mid].get("enabled", False):
-                    return float(getattr(self._nodes[mid], "last_gr_db", 0.0))
-                return 0.0
-            return {
-                "gate_gr_db": _m("gate"),
-                "compressor_gr_db": _m("compressor"),
-                "limiter_gr_db": _m("limiter"),
-            }
+        # 仅读取不可变引用与原子 float 标量，不阻塞正在执行 DSP 的音频线程
+        st = self._state
+        on = st["master_enabled"]
+        ord_set = self._mounted_set
+        mods = st["modules"]
+        nodes = self._nodes
+        def _m(mid):
+            if on and (mid in ord_set) and mods[mid].get("enabled", False):
+                return float(getattr(nodes[mid], "last_gr_db", 0.0))
+            return 0.0
+        return {
+            "gate_gr_db": _m("gate"),
+            "compressor_gr_db": _m("compressor"),
+            "limiter_gr_db": _m("limiter"),
+        }
 
     def _run_chain(self, x, ids, sr):
-        y = x
         mods = self._state["modules"]
-        for mid in ids:
-            m = mods.get(mid)
-            if not m or not m.get("enabled", False):
-                continue
-            y = self._nodes[mid].process(y, m, sr)
-        return y
+        active = [mid for mid in ids if mods.get(mid, {}).get("enabled", False)]
+        if not active:
+            return x
+        y = np.asarray(x, dtype=np.float64)
+        for mid in active:
+            y = self._nodes[mid].process(y, mods[mid], sr)
+        return y.astype(np.float32, copy=False)
 
     def process_pre(self, x, sr=None):
         if x is None or x.size == 0:
             return x
         x1 = np.asarray(x, dtype=np.float32).reshape(-1)
         with self._lock:
-            if not self._state["master_enabled"]:
+            if not self._state["master_enabled"] or not self._pre_ids:
                 return x
-            order = self._state["order"]
-            pre_ids = order[:order.index(FX_CORE_ID)]
-            if not pre_ids:
-                return x
-            return self._run_chain(x1, pre_ids, int(sr or self.sr))
+            return self._run_chain(x1, self._pre_ids, int(sr or self.sr))
 
     def process_post(self, x, sr=None):
         if x is None or x.size == 0:
             return x
         x1 = np.asarray(x, dtype=np.float32).reshape(-1)
         with self._lock:
-            if not self._state["master_enabled"]:
+            if not self._state["master_enabled"] or not self._post_ids:
                 return x
-            order = self._state["order"]
-            post_ids = order[order.index(FX_CORE_ID) + 1:]
-            if not post_ids:
-                return x
-            return self._run_chain(x1, post_ids, int(sr or self.sr))
+            return self._run_chain(x1, self._post_ids, int(sr or self.sr))

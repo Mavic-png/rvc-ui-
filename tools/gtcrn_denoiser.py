@@ -8,6 +8,11 @@
 """
 import os
 import numpy as np
+try:
+    from scipy.fft import rfft as _rfft, irfft as _irfft
+except Exception:
+    _rfft = np.fft.rfft
+    _irfft = np.fft.irfft
 
 
 DEFAULT_MODEL_PATH = os.path.join(
@@ -37,10 +42,14 @@ class GTCRNDenoiser:
         self.sess = ort.InferenceSession(
             path, sess_options=opts, providers=["CPUExecutionProvider"]
         )
+        self._out_names = [o.name for o in self.sess.get_outputs()]
         # 周期 Hann 平方根窗：50% 重叠满足精确 COLA（w[:256]^2 + w[256:]^2 == 1）
         self._win = np.sqrt(np.hanning(self.N_FFT + 1)[:-1]).astype(np.float32)
         self._frame_buf = np.empty(self.N_FFT, dtype=np.float32)
+        self._win_buf = np.empty(self.N_FFT, dtype=np.float32)
         self._mix_buf = np.empty((1, self.N_FFT // 2 + 1, 1, 2), dtype=np.float32)
+        self._enh_c = np.empty(self.N_FFT // 2 + 1, dtype=np.complex64)
+        self._feeds = {"mix": self._mix_buf}
         self.reset()
 
     def reset(self):
@@ -52,28 +61,32 @@ class GTCRNDenoiser:
         self._in_fifo = np.empty(0, dtype=np.float32)
         self._out_fifo = np.zeros(self.HOP, dtype=np.float32)
 
-    def _run_hop(self, cur):
+    def _run_hop_into(self, cur, dst):
         hop = self.HOP
-        self._frame_buf[:hop] = self._in_prev
-        self._frame_buf[hop:] = cur
-        self._in_prev = cur.copy()
-        spec = np.fft.rfft(self._frame_buf * self._win, n=self.N_FFT)
+        fb = self._frame_buf
+        fb[:hop] = self._in_prev
+        fb[hop:] = cur
+        self._in_prev[:] = cur
+        np.multiply(fb, self._win, out=self._win_buf)
+        spec = _rfft(self._win_buf, n=self.N_FFT)
         self._mix_buf[0, :, 0, 0] = spec.real
         self._mix_buf[0, :, 0, 1] = spec.imag
+        feeds = self._feeds
+        feeds["conv_cache"] = self._conv_cache
+        feeds["tra_cache"] = self._tra_cache
+        feeds["inter_cache"] = self._inter_cache
         enh, self._conv_cache, self._tra_cache, self._inter_cache = self.sess.run(
-            None,
-            {
-                "mix": self._mix_buf,
-                "conv_cache": self._conv_cache,
-                "tra_cache": self._tra_cache,
-                "inter_cache": self._inter_cache,
-            },
+            self._out_names, feeds
         )
-        enh_c = enh[0, :, 0, 0] + 1j * enh[0, :, 0, 1]
-        y = np.fft.irfft(enh_c, n=self.N_FFT).astype(np.float32) * self._win
-        out_hop = y[:hop] + self._ola
-        self._ola = y[hop:].copy()
-        return out_hop
+        ec = self._enh_c
+        ec.real = enh[0, :, 0, 0]
+        ec.imag = enh[0, :, 0, 1]
+        y = _irfft(ec, n=self.N_FFT)
+        if y.dtype != np.float32:
+            y = y.astype(np.float32, copy=False)
+        np.multiply(y, self._win, out=y)
+        np.add(y[:hop], self._ola, out=dst)
+        self._ola[:] = y[hop:]
 
     def process(self, x_16k):
         """流式降噪任意长度 16 kHz float32 一维数组，返回严格等长数组。"""
@@ -81,23 +94,32 @@ class GTCRNDenoiser:
         n = arr.shape[0]
         if n == 0:
             return arr
-        buf = np.concatenate([self._in_fifo, arr]) if self._in_fifo.size else arr
+        buf = np.concatenate((self._in_fifo, arr)) if self._in_fifo.size else arr
         hop = self.HOP
         n_hops = buf.shape[0] // hop
         if n_hops > 0:
             produced = np.empty(n_hops * hop, dtype=np.float32)
             for i in range(n_hops):
-                produced[i * hop : (i + 1) * hop] = self._run_hop(
-                    buf[i * hop : (i + 1) * hop]
-                )
-            self._in_fifo = buf[n_hops * hop :].copy()
-            self._out_fifo = (
-                np.concatenate([self._out_fifo, produced])
-                if self._out_fifo.size
-                else produced
-            )
-        else:
-            self._in_fifo = buf.copy()
+                s = i * hop
+                self._run_hop_into(buf[s : s + hop], produced[s : s + hop])
+            rem = buf.shape[0] - n_hops * hop
+            self._in_fifo = buf[n_hops * hop :].copy() if rem > 0 else np.empty(0, dtype=np.float32)
+            out_avail = self._out_fifo.size
+            if out_avail == 0:
+                out = produced[:n].copy() if n < produced.size else produced
+                self._out_fifo = produced[n:].copy() if n < produced.size else np.empty(0, dtype=np.float32)
+                return out
+            if out_avail >= n:
+                out = self._out_fifo[:n].copy()
+                self._out_fifo = np.concatenate((self._out_fifo[n:], produced))
+                return out
+            out = np.empty(n, dtype=np.float32)
+            out[:out_avail] = self._out_fifo
+            need = n - out_avail
+            out[out_avail:] = produced[:need]
+            self._out_fifo = produced[need:].copy() if need < produced.size else np.empty(0, dtype=np.float32)
+            return out
+        self._in_fifo = buf.copy()
         out = self._out_fifo[:n].copy()
         self._out_fifo = self._out_fifo[n:].copy()
         return out
