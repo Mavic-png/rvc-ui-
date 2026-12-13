@@ -112,6 +112,32 @@ except Exception as _boot_exc:
     _show_fatal_dialog("RVC Studio 启动失败", _hint)
     sys.exit(1)
 
+
+def _install_early_excepthook():
+    """在模块顶层就挂载未捕获异常日志，防止 main() 之前出错无声闪退。"""
+    def _hook(exc_type, exc, tb):
+        try:
+            with open(ERROR_LOG, "a", encoding="utf-8") as f:
+                f.write("\n=== %s ===\n" % time.strftime("%Y-%m-%d %H:%M:%S"))
+                traceback.print_exception(exc_type, exc, tb, file=f)
+        except Exception:
+            pass
+        is_windowless = (sys.stderr is None) or (
+            os.path.basename(sys.executable or "").lower() == "pythonw.exe"
+        )
+        if is_windowless and not issubclass(exc_type, KeyboardInterrupt):
+            _show_fatal_dialog(
+                "RVC Studio 启动或运行异常",
+                "%s: %s\n\n完整报错日志已写入：\n%s\n\n可双击 go-rvc-studio-qt-safe.bat 排查。"
+                % (exc_type.__name__, exc, ERROR_LOG),
+            )
+        sys.__excepthook__(exc_type, exc, tb)
+
+    sys.excepthook = _hook
+
+
+_install_early_excepthook()
+
 def _detect_rvc_dir():
     """优先 RVC_DIR 环境变量，其次脚本所在目录/上一级（需含 assets 与 configs）。"""
     env = os.environ.get("RVC_DIR", "").strip()
@@ -901,7 +927,8 @@ class DesignSlider(QSlider):
         try:
             self._paint_body(p)
         finally:
-            p.end()
+            if p.isActive():
+                p.end()
 
     def _paint_body(self, p):
         p.setRenderHint(QPainter.Antialiasing)
@@ -1567,7 +1594,8 @@ class WaveformWidget(QWidget):
         try:
             self._paint_body(p)
         finally:
-            p.end()
+            if p.isActive():
+                p.end()
 
     def _paint_body(self, p):
         p.setRenderHint(QPainter.Antialiasing)
@@ -2634,10 +2662,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.1.14")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.1.15")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.1.14"
+    APP_VERSION = "v3.1.15"
 
 
 _ORPHAN_STUDIO_WORKERS = []
@@ -7190,26 +7218,7 @@ def _install_crash_log():
         faulthandler.enable(fh)
     except Exception:
         pass
-
-    def hook(exc_type, exc, tb):
-        try:
-            with open(ERROR_LOG, "a", encoding="utf-8") as f:
-                f.write("\n=== %s ===\n" % time.strftime("%Y-%m-%d %H:%M:%S"))
-                traceback.print_exception(exc_type, exc, tb, file=f)
-        except Exception:
-            pass
-        is_windowless = (sys.stderr is None) or (
-            os.path.basename(sys.executable or "").lower() == "pythonw.exe"
-        )
-        if is_windowless and not issubclass(exc_type, KeyboardInterrupt):
-            _show_fatal_dialog(
-                "RVC Studio 启动或运行异常",
-                "%s: %s\n\n完整报错日志已写入：\n%s\n\n可双击 go-rvc-studio-qt-safe.bat 排查。"
-                % (exc_type.__name__, exc, ERROR_LOG),
-            )
-        sys.__excepthook__(exc_type, exc, tb)
-
-    sys.excepthook = hook
+    _install_early_excepthook()
 
 
 _INSTANCE_LOCK = None
@@ -7245,7 +7254,7 @@ def main():
     from PySide6.QtCore import QLockFile
     lock = QLockFile(os.path.join(tempfile.gettempdir(), "rvc_studio_qt.lock"))
     lock.setStaleLockTime(0)
-    if not lock.tryLock(600):
+    if not lock.tryLock(1500):
         QMessageBox.warning(None, "RVC Studio", "已经有一个 RVC Studio 在运行，请勿重复打开。")
         return
     global _INSTANCE_LOCK

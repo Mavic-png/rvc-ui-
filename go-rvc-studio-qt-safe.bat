@@ -9,24 +9,28 @@ if "%PY%"=="" for /f "delims=" %%I in ('where python 2^>nul') do call :TRY_SYS_P
 if "%PY%"=="" goto NO_PY
 
 if exist "%~dp0tools\launcher.py" goto USE_LAUNCHER
-(
-    "%PY%" -X utf8 "%~dp0rvc_studio_qt.py" %*
-    if errorlevel 1 (
-        pause
-        exit /b 1
-    )
-    exit /b 0
+echo [RVC Studio Safe Mode] Python: %PY%
+"%PY%" -X utf8 "%~dp0rvc_studio_qt.py" %*
+set "RC=%ERRORLEVEL%"
+if not "%RC%"=="0" (
+    echo.
+    echo [RVC Studio Safe Mode] Exited with code %RC%. See rvc_studio_qt_error.log for details.
+    pause
+    exit /b 1
 )
+exit /b 0
 
 :USE_LAUNCHER
-(
-    "%PY%" -X utf8 "%~dp0tools\launcher.py" --safe %*
-    if errorlevel 1 (
-        pause
-        exit /b 1
-    )
-    exit /b 0
+echo [RVC Studio Safe Mode] Python: %PY%
+"%PY%" -X utf8 "%~dp0tools\launcher.py" --safe %*
+set "RC=%ERRORLEVEL%"
+if not "%RC%"=="0" (
+    echo.
+    echo [RVC Studio Safe Mode] Exited with code %RC%. See rvc_studio_qt_error.log for details.
+    pause
+    exit /b 1
 )
+exit /b 0
 
 :TRY_SYS_PY
 if not "%PY%"=="" exit /b 0

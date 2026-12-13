@@ -23,7 +23,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 
-APP_VERSION = "v3.1.14"
+APP_VERSION = "v3.1.15"
 GITHUB_OWNER = "Mavic-png"
 GITHUB_REPO = "rvc-ui-"
 RELEASES_API = "https://api.github.com/repos/%s/%s/releases?per_page=30" % (GITHUB_OWNER, GITHUB_REPO)
@@ -616,7 +616,10 @@ def install_release(
     raw_url = zip_url or archive_url_for_tag(tag)
     urls = []
     if (mirror_prefix or "").strip():
-        urls.append(_build_url(raw_url, mirror_prefix))
+        try:
+            urls.append(_build_url(raw_url, mirror_prefix))
+        except ValueError:
+            pass
     urls.append(raw_url)
     with tempfile.TemporaryDirectory(prefix="rvc_upd_") as td:
         zip_path = os.path.join(td, "release.zip")

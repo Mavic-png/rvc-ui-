@@ -22,24 +22,26 @@ if not "%PYW%"=="" (
     start "" "%PYW%" -X utf8 "%~dp0rvc_studio_qt.py" %*
     exit /b 0
 )
-(
-    "%PY%" -X utf8 "%~dp0rvc_studio_qt.py" %*
-    if errorlevel 1 (
-        pause
-        exit /b 1
-    )
-    exit /b 0
+"%PY%" -X utf8 "%~dp0rvc_studio_qt.py" %*
+set "RC=%ERRORLEVEL%"
+if not "%RC%"=="0" (
+    echo.
+    echo [RVC Studio] Exited with code %RC%. See rvc_studio_qt_error.log for details.
+    pause
+    exit /b 1
 )
+exit /b 0
 
 :USE_LAUNCHER
-(
-    "%PY%" -X utf8 "%~dp0tools\launcher.py" %*
-    if errorlevel 1 (
-        pause
-        exit /b 1
-    )
-    exit /b 0
+"%PY%" -X utf8 "%~dp0tools\launcher.py" %*
+set "RC=%ERRORLEVEL%"
+if not "%RC%"=="0" (
+    echo.
+    echo [RVC Studio] Exited with code %RC%. See rvc_studio_qt_error.log for details.
+    pause
+    exit /b 1
 )
+exit /b 0
 
 :TRY_SYS_PY
 if not "%PY%"=="" exit /b 0
