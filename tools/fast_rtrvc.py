@@ -499,8 +499,30 @@ def _load_rmvpe_class():
     )
 
 
+class _TorchFCPEAdapter:
+    """直接适配上游 torchfcpe 包（兼容 RVC20240604 等未内置 infer/fcpe.py 的原版整合包）。"""
+
+    def __init__(self, device):
+        from torchfcpe import spawn_bundled_infer_model
+
+        dev_str = str(device)
+        fcpe_dev = "cpu" if "privateuseone" in dev_str.lower() else dev_str
+        self.device = fcpe_dev
+        with _torch_load_compat():
+            self.infer_model = spawn_bundled_infer_model(fcpe_dev)
+
+    @torch.no_grad()
+    def infer(self, wav, sr=16000, decoder_mode="local_argmax", threshold=0.006):
+        return self.infer_model.infer(
+            wav.to(self.device),
+            sr=sr,
+            decoder_mode=decoder_mode,
+            threshold=threshold,
+        )
+
+
 def create_fcpe_model(device):
-    """加载 FCPE 音高模型：优先新版 infer.fcpe，自动兼容 infer.lib.fcpe，缺失时给出中文提示。"""
+    """加载 FCPE 音高模型：优先新版 infer.fcpe / infer.lib.fcpe，自动兼容老版整合包内置 torchfcpe。"""
     errors = []
     for mod_name in ("infer.fcpe", "infer.lib.fcpe"):
         try:
@@ -512,9 +534,14 @@ def create_fcpe_model(device):
             errors.append("%s（缺少 FCPEInfer 类）" % mod_name)
         except Exception as exc:
             errors.append("%s: %s" % (mod_name, exc))
+    try:
+        return _TorchFCPEAdapter(device)
+    except Exception as exc:
+        errors.append("torchfcpe: %s" % exc)
     raise RuntimeError(
-        "当前 RVC 整合包未内置 FCPE 音高模块（infer/fcpe.py）。\n"
-        "请将主控台「音高算法」切换为 RMVPE 或 PM，或升级至最新版原版 RVC 整合包。\n（%s）" % " | ".join(errors)
+        "当前 RVC 整合包未安装 FCPE 音高模块（infer/fcpe.py 或 torchfcpe）。\n"
+        "请将主控台「音高算法」切换为 RMVPE 或 PM，或升级至包含 torchfcpe 的原版 RVC 整合包。\n（%s）"
+        % " | ".join(errors)
     )
 
 
@@ -843,9 +870,9 @@ class FastRVC(rvc_for_realtime.RVC):
         semi = np.where(voiced, 12.0 * np.log2(np.maximum(out, 1.0)), 0.0)
         diff = semi - ref_semi
         bad = lo_mask & (
-            (diff < -4.0)
+            (diff < -5.8)
             | (np.abs(diff) > 8.5)
-            | ((max_prob < 0.055) & (np.abs(diff) > 3.5))
+            | ((max_prob < 0.050) & (np.abs(diff) > 5.0))
         )
         gated = int(np.count_nonzero(bad))
         if gated > 0:
@@ -1011,7 +1038,7 @@ class FastRVC(rvc_for_realtime.RVC):
         else:
             ema = max(p90, 0.94 * ema)
         self._active_rms_ema = float(ema)
-        thr = max(1e-4, 0.08 * ema)
+        thr = max(1e-4, 0.055 * ema)
         quiet = frm < thr
         if np.any(quiet & (out[:n_f] > 0.0)):
             out = out.copy()
@@ -1127,8 +1154,11 @@ class FastRVC(rvc_for_realtime.RVC):
         if f0method == "fcpe":
             return self.get_f0_fcpe(x, f0_up_key)
         if getattr(self, "_get_f0_needs_ncpu", False):
-            x_arg = x.detach().cpu().numpy() if torch.is_tensor(x) else x
-            coarse, pitchf = self.get_f0(x_arg, f0_up_key, 1, f0method)
+            try:
+                coarse, pitchf = self.get_f0(x, f0_up_key, 1, f0method)
+            except (TypeError, AttributeError):
+                x_arg = x.detach().cpu().numpy() if torch.is_tensor(x) else x
+                coarse, pitchf = self.get_f0(x_arg, f0_up_key, 1, f0method)
         else:
             coarse, pitchf = self.get_f0(x, f0_up_key, f0method)
         if not torch.is_tensor(coarse):
@@ -1162,6 +1192,9 @@ class FastRVC(rvc_for_realtime.RVC):
             if f0method == "rmvpe":
                 # 短块低延迟档位也保底给足 >=630ms (10080 点) 历史上下文，杜绝 BiGRU 短窗整八度掉帧
                 f0_extractor_frame = max(10080, 5120 * ((f0_extractor_frame - 1) // 5120 + 1) - 160)
+            elif f0method == "fcpe":
+                # 短块下为 FCPE Conformer 保底提供 >=400ms (6400 点) 历史上下文，稳住叠词与连续音节音准
+                f0_extractor_frame = max(6400, f0_extractor_frame)
             f0_extractor_frame = min(int(input_wav.shape[0]), f0_extractor_frame)
             pitch, pitchf = self._dispatch_get_f0(
                 input_wav[-f0_extractor_frame:], f0_up_key - formant_shift, f0method,

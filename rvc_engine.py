@@ -374,6 +374,8 @@ class VoiceEngine:
         self.sola_buffer_frame = None
         self.sola_den_kernel = None
         self.sola_search_frame = None
+        self._sola_idx = None
+        self._sola_prev_offset = 0
         self._sola_has_energy = False
         self._zero_block = None
         # 首次初始化不强行 sd._terminate()，避免与主线程 PortAudio 设备查询发生跨线程竞态
@@ -2007,6 +2009,7 @@ class VoiceEngine:
                 self.resampler2 = new_resampler2
                 if self.sola_buffer is not None:
                     self.sola_buffer.zero_()
+                self._sola_prev_offset = int(self.sola_search_frame or 0) // 2
                 self._sola_has_energy = False
                 self._agc_gain = 1.0
                 if getattr(self, "fx_rack", None) is not None:
@@ -2198,6 +2201,12 @@ class VoiceEngine:
             device=self.rvc_config.device,
             dtype=torch.float32,
         )
+        self._sola_idx = torch.arange(
+            self.sola_search_frame + 1,
+            device=self.rvc_config.device,
+            dtype=torch.float32,
+        )
+        self._sola_prev_offset = self.sola_search_frame // 2
         self.nr_buffer = self.sola_buffer.clone()
         self.output_buffer = self.input_wav.clone()
         self.skip_head = self.extra_frame // self.zc
@@ -2300,6 +2309,7 @@ class VoiceEngine:
             self.input_wav_res.zero_()
             self.output_buffer.zero_()
             self.sola_buffer.zero_()
+            self._sola_prev_offset = int(self.sola_search_frame or 0) // 2
             self._sola_has_energy = False
             self.nr_buffer.zero_()
             self.rvc.cache_pitch.zero_()
@@ -2576,6 +2586,79 @@ class VoiceEngine:
             if out_ring.available > max_out_backlog:
                 out_ring.trim_to(self.block_frame + self._out_cushion)
 
+    def _compute_sola_offset(self, infer_wav):
+        """全 GPU 锚定式能量一致 + 基频自适应 SOLA（单次 .item() 同步，根治叠词跨周期误对齐口胡与吞字）。"""
+        dev = infer_wav.device
+        sf = int(self.sola_search_frame)
+        bf = int(self.sola_buffer_frame)
+        if sf <= 0:
+            self._sola_prev_offset = 0
+            return 0
+        sr = float(max(8000, int(getattr(self.cfg, "samplerate", 48000) or 48000)))
+        idx = self._sola_idx
+        if idx is None or idx.shape[0] != sf + 1 or idx.device != dev:
+            idx = torch.arange(sf + 1, device=dev, dtype=torch.float32)
+            self._sola_idx = idx
+
+        buf_e = torch.dot(self.sola_buffer, self.sola_buffer)
+        sil_thr = (0.003 * 0.003) * float(bf)
+        conv_input = infer_wav[None, None, : bf + sf]
+        cor_nom = F.conv1d(conv_input, self.sola_buffer[None, None, :])[0, 0]
+        cand_e = F.conv1d(conv_input * conv_input, self.sola_den_kernel)[0, 0]
+        # 能量一致相似度 2<a,b>/(||a||^2+||b||^2)：拒绝把前字衰减尾音误对齐到后字响亮起音
+        sim = (2.0 * cor_nom) / (buf_e + cand_e + 1e-8)
+
+        rvc = getattr(self, "rvc", None)
+        p_len = int(self.input_wav_res.shape[0] // 160) if self.input_wav_res is not None else 0
+        if (
+            rvc is not None
+            and getattr(rvc, "if_f0", 0) == 1
+            and hasattr(rvc, "cache_pitchf")
+            and p_len > 0
+            and int(self.zc) > 0
+        ):
+            cp = rvc.cache_pitchf[-p_len:]
+            sh = int(self.skip_head)
+            sp_end = min(p_len, sh + max(2, bf // int(self.zc) + 2))
+            sp_f0 = cp[sh:sp_end]
+            voiced = sp_f0 > 40.0
+            has_v = torch.any(voiced)
+            v_sum = torch.where(voiced, sp_f0, torch.zeros_like(sp_f0)).sum()
+            v_cnt = voiced.float().sum().clamp(min=1.0)
+            mean_f0 = (v_sum / v_cnt).clamp(min=65.0, max=600.0)
+            t0_s = (1.0 / mean_f0).clamp(min=0.0032, max=0.0145)
+            voiced_half = torch.round(0.68 * t0_s * sr)
+            voiced_min_span = torch.round(torch.clamp(1.08 * t0_s, max=0.016) * sr)
+            unvoiced_half = torch.tensor(round(0.0020 * sr), device=dev, dtype=torch.float32)
+            half_win = torch.where(has_v, voiced_half, unvoiced_half)
+            min_span = torch.where(has_v, voiced_min_span, unvoiced_half)
+        else:
+            half_win = torch.tensor(round(0.0050 * sr), device=dev, dtype=torch.float32)
+            min_span = torch.tensor(round(0.0080 * sr), device=dev, dtype=torch.float32)
+
+        prev_f = float(max(0, min(int(getattr(self, "_sola_prev_offset", sf // 2)), sf)))
+        lo = torch.clamp(prev_f - half_win, min=0.0)
+        hi = torch.clamp(prev_f + half_win, max=float(sf))
+        short_span = (hi - lo) < min_span
+        hi = torch.where(short_span & (lo <= 0.5), torch.clamp(lo + min_span, max=float(sf)), hi)
+        lo = torch.where(short_span & (lo > 0.5), torch.clamp(hi - min_span, min=0.0), lo)
+
+        in_win = (idx >= lo - 0.5) & (idx <= hi + 0.5)
+        dist_prev = (idx - prev_f) / torch.clamp(half_win, min=1.0)
+        mid = 0.5 * float(sf)
+        dist_mid = (idx - mid) / float(max(1, sf))
+        score = sim - 0.04 * (dist_prev * dist_prev) - 0.015 * (dist_mid * dist_mid)
+        score = torch.where(in_win, score, torch.full_like(score, -1e9))
+        if sys.platform == "darwin":
+            _, best = torch.max(score, dim=0)
+        else:
+            best = torch.argmax(score)
+        mid_idx = torch.tensor(sf // 2, device=dev, dtype=best.dtype)
+        chosen = torch.where(buf_e < sil_thr, mid_idx, best)
+        sola_offset = max(0, min(sf, int(chosen.item())))
+        self._sola_prev_offset = sola_offset
+        return sola_offset
+
     def _process_block(self, indata):
         start_time = time.perf_counter()
         indata = np.asarray(indata, dtype=np.float32).reshape(-1)
@@ -2621,6 +2704,7 @@ class VoiceEngine:
                     self.nr_buffer.zero_()
                 if self.input_wav_denoise is not None and self.input_wav is not None:
                     self.input_wav_denoise.copy_(self.input_wav)
+                self._sola_prev_offset = int(self.sola_search_frame or 0) // 2
             self._last_fn = cur_fn
         # input noise reduction and resampling
         use_ai_nr = self._use_ai_input_nr(cur_fn)
@@ -2790,26 +2874,14 @@ class VoiceEngine:
             and hasattr(self.rvc, "cache_pitchf")
         ):
             infer_wav = self._apply_breath_tamer(infer_wav)
-        # SOLA algorithm from https://github.com/yxlllc/DDSP-SVC（静音缓冲与原声直通免搜相位偏移，零前置 GPU 同步）
-        if silence_bypass or cur_fn != "vc" or not getattr(self, "_sola_has_energy", True):
+        # 锚定式能量一致 + 基频自适应 SOLA（零额外 GPU 同步，杜绝跨周期 10–20ms 跳变引发的叠词口胡/吞字）
+        if cur_fn != "vc":
             sola_offset = 0
+        elif silence_bypass or not getattr(self, "_sola_has_energy", True):
+            sola_offset = int(self.sola_search_frame or 0) // 2
+            self._sola_prev_offset = sola_offset
         else:
-            conv_input = infer_wav[
-                None, None, : self.sola_buffer_frame + self.sola_search_frame
-            ]
-            cor_nom = F.conv1d(conv_input, self.sola_buffer[None, None, :])
-            cor_den = torch.sqrt(
-                F.conv1d(
-                    conv_input**2,
-                    self.sola_den_kernel,
-                )
-                + 1e-8
-            )
-            if sys.platform == "darwin":
-                _, sola_offset = torch.max(cor_nom[0, 0] / cor_den[0, 0], dim=0)
-                sola_offset = int(sola_offset.item())
-            else:
-                sola_offset = int(torch.argmax(cor_nom[0, 0] / cor_den[0, 0]).item())
+            sola_offset = self._compute_sola_offset(infer_wav)
         infer_wav = infer_wav[sola_offset:]
         infer_wav[: self.sola_buffer_frame] *= self.fade_in_window
         infer_wav[: self.sola_buffer_frame] += (
