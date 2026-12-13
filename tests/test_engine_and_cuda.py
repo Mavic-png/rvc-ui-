@@ -82,6 +82,50 @@ class TestEngineAndCuda(unittest.TestCase):
         max_diff = float(np.max(np.abs(np.diff(out[10:]))))
         self.assertLess(max_diff, 0.08)
 
+    def test_start_stream_callback_scope_and_stop(self):
+        if VoiceEngine is None:
+            self.skipTest(_ENGINE_IMPORT_ERR or "rvc_engine unavailable")
+        class _DummyStream:
+            def __init__(self):
+                self.started = False
+                self.closed = False
+            def start(self): self.started = True
+            def abort(self): pass
+            def close(self): self.closed = True
+        old_argv = sys.argv[:]
+        old_cwd = os.getcwd()
+        try:
+            sys.argv = [old_argv[0]]
+            os.chdir(_RVC_BASE)
+            eng = VoiceEngine()
+        finally:
+            sys.argv = old_argv
+            os.chdir(old_cwd)
+        eng.cfg.samplerate = 48000
+        eng.cfg.sg_hostapi = "MME"
+        eng.cfg.sg_wasapi_exclusive = False
+        eng.block_frame = 4800
+        eng.show_scope = True
+        st = _DummyStream()
+        eng._open_audio_stream = lambda sr, io_f, ex: (st, 1)
+        eng._process_block = lambda chunk: chunk * 0.5
+        eng.start_stream()
+        try:
+            self.assertTrue(eng._running)
+            self.assertTrue(st.started)
+            indata = np.ones((480, 1), dtype=np.float32) * 0.25
+            outdata = np.zeros((480, 1), dtype=np.float32)
+            eng.audio_callback(indata, outdata, 480, None, None)
+            out_sc, in_sc = eng.pop_scope_chunks()
+            self.assertIsNotNone(in_sc)
+            self.assertEqual(in_sc.size, 480)
+            self.assertIsNotNone(out_sc)
+            self.assertEqual(out_sc.size, 480)
+        finally:
+            eng.stop_stream()
+            self.assertFalse(eng._running)
+            self.assertTrue(st.closed)
+
     def test_cuda_graph_shared_pool_and_cleanup(self):
         if not torch.cuda.is_available():
             self.skipTest("CUDA unavailable")

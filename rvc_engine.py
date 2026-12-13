@@ -2436,9 +2436,8 @@ class VoiceEngine:
         self._cb_out_buf = np.zeros(io_frame, dtype=np.float32)
         self._mute_gain = 0.0 if self.muted else 1.0
         self._in_event.clear()
-        with self._scope_lock:
-            self._scope_in_q.clear()
-            self._scope_out_q.clear()
+        self._scope_in_ring.clear()
+        self._scope_out_ring.clear()
 
         if "WASAPI" in self.cfg.sg_hostapi and self.cfg.sg_wasapi_exclusive:
             extra_settings = sd.WasapiSettings(exclusive=True)

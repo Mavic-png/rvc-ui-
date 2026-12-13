@@ -81,6 +81,9 @@
 
 ## 更新日志
 
+### v3.1.14（紧急修复 v3.1.13 启动变声报 `_scope_in_q` 缺失异常）
+- **修复点击「开始变声」报错 `AttributeError: 'VoiceEngine' object has no attribute '_scope_in_q'`**：清理 `start_stream()` 中遗留的旧波形队列清空语句，统一改用零堆分配环形缓冲 `_scope_in_ring` / `_scope_out_ring`，并补齐端到端启动/回调/推理/停流回归测试
+
 ### v3.1.13（全链路性能、实时延迟、音质与更新安全深度优化）
 - **实时音频回调与耳返监听重构**：修复 `audio_callback` 每秒 100 次无效锁争抢并改为零堆分配环形波形缓冲；耳返监听升级为相位连续小数重采样 + 向量化余弦交叉淡化追帧，彻底消除 40k↔48k 跨采样率 100 Hz 咔哒与漂移爆音
 - **GPU 推理降延迟与显存加固**：补全 `_process_block`/`FastRVC.infer` 全链路 `@torch.no_grad()`，长静音快通路前移实现静默期零 GPU/AI 降噪开销；GTCRN 降噪在常见采样率下直走 CPU 多相重采样 + `scipy.fft` 单精度流式运算，消除每块 GPU↔CPU 阻塞往返；CUDA Graph 升级为同缓存共享 `graph_pool_handle()`、复用池级 Event 并加固共享池销毁锁序，支持声线滑杆稳定后冷却补抓
