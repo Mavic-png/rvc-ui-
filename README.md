@@ -32,10 +32,15 @@
 ├─ rvc_studio_qt.py          ← 本仓库主程序
 ├─ rvc_engine.py             ← 本仓库实时引擎
 ├─ run.bat                   ← 双击启动（缺 PySide6 会自动装进内置 runtime）
+├─ RVC Studio.exe            ← 可选：带图标的无黑框启动器（运行 build_exe.bat 生成）
+├─ build_exe.bat             ← 可选：一键打包 RVC Studio.exe（PyInstaller）
 └─ go-rvc-studio-qt-safe.bat ← 安全/诊断模式（关闭 CUDA Graph 并保留报错黑框）
 ```
 
 3. 双击 **`run.bat`** 启动即可！后续更新可在软件内 **「音频设备 → 版本与自动更新」** 一键完成。
+
+> **可选：带图标的无黑框 EXE 启动器**
+> 如果希望像普通桌面软件一样双击带图标的 `RVC Studio.exe` 启动（不弹黑框，可固定到任务栏/开始菜单），在 RVC 根目录双击 **`build_exe.bat`**（需系统 Python 3.8+；脚本会自动创建 `.venv-exe-build` 并安装 PyInstaller），产物位于 `dist\RVC Studio.exe`，图标取自 `rvc_studio.ico`。把 exe 放到 RVC 根目录双击即可，启动行为与 `run.bat` 完全一致；它只是**轻量启动器**，仍使用根目录 `runtime\`、`tools\launcher.py` 与现有底座，不打包 RVC 本体。需要查看终端报错时，可在命令行运行 `RVC Studio.exe --safe`（等价 `go-rvc-studio-qt-safe.bat`）。
 
 > **常见问题排查**：
 > - **双击 `run.bat` 没反应 / 报错**：改双击 **`go-rvc-studio-qt-safe.bat`** 查看终端完整报错（同时会生成 `rvc_studio_qt_error.log`）。
@@ -73,7 +78,7 @@
 
 | | |
 |---|---|
-| ✅ 包含 | PySide6 界面（`rvc_studio_qt.py`）、实时变声引擎（`rvc_engine.py`）、Hi-Fi 推理加速与 AI 降噪模块（`tools/fast_rtrvc.py`、`tools/gtcrn_denoiser.py`、`tools/denoise/gtcrn_simple.onnx`、`tools/cuda_graph.py`、`tools/calibrator.py`、`tools/offline_dialog.py`、`tools/launcher.py`、`tools/updater.py`、`tools/torchgate/`）、启动脚本（`run.bat`、`go-rvc-studio-qt-safe.bat`） |
+| ✅ 包含 | PySide6 界面（`rvc_studio_qt.py`）、实时变声引擎（`rvc_engine.py`）、Hi-Fi 推理加速与 AI 降噪模块（`tools/fast_rtrvc.py`、`tools/gtcrn_denoiser.py`、`tools/denoise/gtcrn_simple.onnx`、`tools/cuda_graph.py`、`tools/calibrator.py`、`tools/offline_dialog.py`、`tools/launcher.py`、`tools/updater.py`、`tools/torchgate/`）、启动脚本（`run.bat`、`go-rvc-studio-qt-safe.bat`）、带图标 EXE 启动器（`tools/exe_launcher.py`、`build_exe.bat`） |
 | ❌ 不包含 | RVC 上游 `infer/`、`configs/`、`runtime/`、HuBERT/RMVPE 预训练底座、`.pth` 声音模型、`.index` 索引 |
 | 运行方式 | 平铺放进原版 RVC 根目录运行，不是独立大包 exe |
 

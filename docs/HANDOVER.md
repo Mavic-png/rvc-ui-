@@ -77,6 +77,7 @@ Release  v3.0.12
 | `tools/file_io.py` | 文本读取编码兼容辅助 |
 | `tools/torchgate/` | 实时降噪门限模块 |
 | `run.bat` / `go-rvc-studio-qt-safe.bat` | 常规启动 / 安全模式启动（设置 `RVC_CUDA_GRAPH=0`） |
+| `tools/exe_launcher.py` / `build_exe.bat` | 带图标的无黑框 `RVC Studio.exe` 启动器入口与 PyInstaller 一键打包脚本（轻量启动器，仍依赖 RVC 根目录 `runtime\`，不是独立大包 exe） |
 | `rvc_studio_qt_settings.json` / `.bak` | 脚本同目录下的用户配置与热备份（运行时生成） |
 | `logs/rvc_studio_app.log` | 统一滚动应用日志（2 MB × 3，运行时生成） |
 | `logs/realtime_crash.log` | 音频回调崩溃日志（失败时回落 `%TEMP%\rvc_realtime_crash.log`） |

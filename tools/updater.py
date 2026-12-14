@@ -38,6 +38,8 @@ MANAGED_FILES = frozenset({
     "rvc_studio.ico",
     "run.bat",
     "go-rvc-studio-qt-safe.bat",
+    "build_exe.bat",
+    "tools/exe_launcher.py",
     "tools/fast_rtrvc.py",
     "tools/fx_rack.py",
     "tools/fx_rack_widget.py",

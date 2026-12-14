@@ -89,7 +89,7 @@ class TestUpdaterAndIo(unittest.TestCase):
         self.assertEqual(launcher._format_exit_code(0), "0")
         self.assertEqual(launcher._format_exit_code(-1073740791), "-1073740791 (0xC0000409)")
         self.assertEqual(launcher._format_exit_code(-1073741819), "-1073741819 (0xC0000005)")
-        for bat_name in ("run.bat", "go-rvc-studio-qt-safe.bat"):
+        for bat_name in ("run.bat", "go-rvc-studio-qt-safe.bat", "build_exe.bat"):
             with open(os.path.join(ROOT, bat_name), "rb") as bf:
                 raw = bf.read()
             self.assertEqual(raw.count(b"\r\n"), raw.count(b"\n"), "%s 必须保持纯 CRLF 换行" % bat_name)
