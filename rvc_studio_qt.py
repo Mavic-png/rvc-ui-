@@ -2161,7 +2161,7 @@ class CloseConfirmDialog(QDialog):
         self._radios = {}
         grp = QButtonGroup(self)
         for key, label, desc in (
-            ("tray", "最小化到系统托盘", "隐藏主窗口到右下角托盘，保持后台变声不中断"),
+            ("tray", "最小化到系统托盘", "隐藏到右下角托盘（可能在任务栏「^」内，再次启动可直接唤出）"),
             ("quit", "直接退出程序", "停止音频引擎并彻底退出 RVC Studio"),
         ):
             box = QFrame()
@@ -2185,8 +2185,8 @@ class CloseConfirmDialog(QDialog):
             self._radios[key] = rb
             lay.addWidget(box)
 
-        self.chk_remember = QCheckBox("记住我的选择（可在「音频设备」中修改）")
-        self.chk_remember.setChecked(True)
+        self.chk_remember = QCheckBox("记住我的选择（后续可在设置 / 音频设备中修改）")
+        self.chk_remember.setChecked(False)
         lay.addWidget(self.chk_remember)
 
         btns = QHBoxLayout()
@@ -2662,10 +2662,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.1.15")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.1.16")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.1.15"
+    APP_VERSION = "v3.1.16"
 
 
 _ORPHAN_STUDIO_WORKERS = []
@@ -7090,6 +7090,7 @@ class Studio(QMainWindow):
         self._save_settings()
         self._stop_load_spinner()
         self._unregister_hotkeys()
+        self._stop_wakeup_server()
         global _INSTANCE_LOCK
         old_lock = _INSTANCE_LOCK
         if old_lock is not None:
@@ -7121,6 +7122,7 @@ class Studio(QMainWindow):
                 self._register_hotkeys()
             except Exception:
                 pass
+            self._start_wakeup_server()
             QMessageBox.warning(self, "重启失败", "自动拉起新进程失败：%s\n请手动重新打开客户端。" % exc)
             return
         self._skip_close_save = True
@@ -7142,8 +7144,88 @@ class Studio(QMainWindow):
         if save:
             self._save_settings()
 
+    def _bring_to_front(self):
+        """从托盘、迷你条或最小化状态强制恢复主窗口到前台。"""
+        if self.tray is not None:
+            try:
+                if not self.tray.isVisible():
+                    self.tray.show()
+            except Exception:
+                pass
+        self._exit_mini_mode()
+        if _WIN_USER32 is not None:
+            try:
+                _WIN_USER32.SetForegroundWindow(int(self.winId()))
+            except Exception:
+                pass
+
+    def _start_wakeup_server(self):
+        """监听本地单实例唤起管道：用户再次启动客户端时直接把隐藏窗口唤回前台。"""
+        self._stop_wakeup_server()
+        try:
+            from PySide6.QtNetwork import QLocalServer
+
+            name = _wakeup_server_name()
+            QLocalServer.removeServer(name)
+            srv = QLocalServer(self)
+            if not srv.listen(name):
+                return
+            srv.newConnection.connect(self._on_wakeup_connection)
+            self._wakeup_server = srv
+        except Exception:
+            self._wakeup_server = None
+
+    def _stop_wakeup_server(self):
+        srv = getattr(self, "_wakeup_server", None)
+        self._wakeup_server = None
+        if srv is not None:
+            try:
+                srv.close()
+                srv.deleteLater()
+            except Exception:
+                pass
+
+    def _on_wakeup_connection(self):
+        srv = getattr(self, "_wakeup_server", None)
+        if srv is None:
+            return
+        while srv.hasPendingConnections():
+            sock = srv.nextPendingConnection()
+            if sock is None:
+                continue
+            try:
+                sock.waitForReadyRead(200)
+                cmd = bytes(sock.readAll()).strip().upper()
+                if cmd in (b"", b"SHOW"):
+                    self._bring_to_front()
+                    sock.write(b"OK\n")
+                    sock.flush()
+                    sock.waitForBytesWritten(200)
+            except Exception:
+                pass
+            finally:
+                try:
+                    sock.disconnectFromServer()
+                    sock.deleteLater()
+                except Exception:
+                    pass
+
     def _hide_to_tray(self):
         self._save_settings()
+        if self.tray is not None:
+            try:
+                if not self.tray.isVisible():
+                    self.tray.show()
+            except Exception:
+                pass
+        if (
+            self.tray is None
+            or not QSystemTrayIcon.isSystemTrayAvailable()
+            or not self.tray.isVisible()
+        ):
+            # 托盘不可见时绝不隐藏窗口，改为普通最小化留在任务栏防止程序“失踪”
+            self.showMinimized()
+            return
         self.hide()
         if self.engine is not None and not (hasattr(self, "mini_bar") and self.mini_bar.isVisible()):
             self.engine.set_scope(False)
@@ -7152,9 +7234,9 @@ class Studio(QMainWindow):
             try:
                 self.tray.showMessage(
                     "RVC Studio",
-                    "已最小化到系统托盘（右键托盘图标可静音、切模型或彻底退出）",
+                    "已最小化到右下角系统托盘（若未看到请点任务栏「^」箭头，再次双击启动也可直接唤回窗口）",
                     QSystemTrayIcon.Information,
-                    2500,
+                    3500,
                 )
             except Exception:
                 pass
@@ -7178,6 +7260,7 @@ class Studio(QMainWindow):
                 return
         self._stop_load_spinner()
         self._unregister_hotkeys()
+        self._stop_wakeup_server()
         if not getattr(self, "_skip_close_save", False):
             self._save_settings()
         if getattr(self, "_tray_popover", None) is not None:
@@ -7224,6 +7307,31 @@ def _install_crash_log():
 _INSTANCE_LOCK = None
 
 
+def _wakeup_server_name():
+    user = re.sub(r"[^0-9A-Za-z_.-]", "_", os.environ.get("USERNAME") or os.environ.get("USER") or "default")
+    return "Mavic_RVCStudio_Qt_Wakeup_%s" % user
+
+
+def _try_wakeup_existing_instance(timeout_ms=800):
+    """向已在后台运行的主实例发送唤起指令，成功把隐藏窗口拉回前台时返回 True。"""
+    try:
+        from PySide6.QtNetwork import QLocalSocket
+
+        sock = QLocalSocket()
+        sock.connectToServer(_wakeup_server_name())
+        if not sock.waitForConnected(timeout_ms):
+            return False
+        sock.write(b"SHOW\n")
+        sock.flush()
+        sock.waitForBytesWritten(300)
+        ok = sock.waitForReadyRead(timeout_ms)
+        reply = bytes(sock.readAll()).strip().upper() if ok else b""
+        sock.disconnectFromServer()
+        return reply == b"OK"
+    except Exception:
+        return False
+
+
 def main():
     _install_crash_log()
     if sys.platform == "win32":
@@ -7255,7 +7363,15 @@ def main():
     lock = QLockFile(os.path.join(tempfile.gettempdir(), "rvc_studio_qt.lock"))
     lock.setStaleLockTime(0)
     if not lock.tryLock(1500):
-        QMessageBox.warning(None, "RVC Studio", "已经有一个 RVC Studio 在运行，请勿重复打开。")
+        if _try_wakeup_existing_instance():
+            return
+        QMessageBox.warning(
+            None,
+            "RVC Studio",
+            "已经有一个 RVC Studio 正在后台运行。\n\n"
+            "请点击任务栏右下角「^」折叠图标找到 RVC Studio 恢复窗口；\n"
+            "若仍未看到，可在任务管理器结束 pythonw.exe 后重新打开。",
+        )
         return
     global _INSTANCE_LOCK
     _INSTANCE_LOCK = lock
@@ -7266,6 +7382,7 @@ def main():
     font.setStyleStrategy(QFont.PreferAntialias)
     app.setFont(font)
     win = Studio()
+    win._start_wakeup_server()
     win.show()
     sys.exit(app.exec())
 
