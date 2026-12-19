@@ -751,6 +751,11 @@ QCheckBox::indicator:checked {{
     border-color: {t["INK"]};
     image: url({tick});
 }}
+QCheckBox#singingC:disabled {{ color: {t["HELPER"]}; }}
+QCheckBox#singingC::indicator:disabled:checked {{
+    background: {t["HELPER"]};
+    border-color: {t["HELPER"]};
+}}
 QRadioButton::indicator {{
     width: 14px; height: 14px;
     border: 1px solid {t["BORDER_HI"]};
@@ -2660,10 +2665,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.2.0")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.2.1")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.2.0"
+    APP_VERSION = "v3.2.1"
 
 
 _ORPHAN_STUDIO_WORKERS = []
@@ -2803,6 +2808,7 @@ class Studio(QMainWindow):
         self.value_edits = {}
         self.model_presets = {}
         self.named_presets = {}
+        self._selected_named_preset = ""
         self._preset_undo = None
         self.pinned_models = []
         self.model_aliases = {}
@@ -2978,6 +2984,7 @@ class Studio(QMainWindow):
 
     def _on_engine_ready(self, engine):
         self.engine = engine
+        engine.singing_c_enabled = self.chk_singing_c.isChecked()
         engine.on_log(self.engine_log.emit)
         engine.on_error(self._on_engine_error)
         engine.set_muted(self.muted)
@@ -4096,7 +4103,6 @@ class Studio(QMainWindow):
         self._live_workers.append(w)
         self._hot_worker = w
         self._hot_busy = True
-        self._update_named_controls()
         w.start()
 
     def _on_hot_task_done(self, ok, label):
@@ -4111,7 +4117,6 @@ class Studio(QMainWindow):
             fn, nxt_label, nxt_hint = q.pop(0)
             self._enqueue_hot_task(fn, nxt_label, nxt_hint)
             return
-        self._update_named_controls()
         if self.running and hasattr(self, "chip_status"):
             self.chip_status.setText("● 运行中")
             set_widget_prop(self.chip_status, "state", "active")
@@ -4270,7 +4275,6 @@ class Studio(QMainWindow):
             self._formant_timer.stop()
             self._pending_formant = None
             self._hot_model_timer.start(240)
-        self._update_named_controls()
 
     def _page_device(self):
         scroll = QScrollArea()
@@ -5203,19 +5207,33 @@ class Studio(QMainWindow):
         set_widget_prop(self.lbl_hero_ptt, "state", "standby")
         title_row.addWidget(self.lbl_hero_model)
         title_row.addWidget(self.chip_status)
-        title_row.addWidget(self.lbl_hero_ptt)
         title_row.addStretch(1)
-        self.lbl_preset = ElidedLabel("参数预设：自动保存")
+        self.lbl_preset = ElidedLabel("按模型自动保存")
         self.lbl_preset.setObjectName("sectionHint")
         info.addLayout(title_row)
-        info.addWidget(self.lbl_preset)
-        h_top.addLayout(info, 1)
+        detail_row = QHBoxLayout()
+        detail_row.setSpacing(8)
+        detail_row.addWidget(self.lbl_preset)
+        detail_row.addWidget(self.lbl_hero_ptt)
+        detail_row.addStretch(1)
+        info.addLayout(detail_row)
+        h_top.addLayout(info, 2)
+
+        self.btn_presets = QPushButton("预设 ▾")
+        self.btn_presets.setObjectName("auditionBtn")
+        self.btn_presets.setAccessibleName("声线预设")
+        self.btn_presets.setCursor(Qt.PointingHandCursor)
+        self.btn_presets.setToolTip("选择名称直接应用，或将当前声线另存为跨模型预设")
+        self.btn_presets.clicked.connect(self._show_named_preset_menu)
+        h_top.addWidget(self.btn_presets)
 
         self.hero_wave_pill = SmoothWavePill(height=38)
-        self.hero_wave_pill.setFixedWidth(185)
+        # 小窗口优先给模型名和运行状态留空间。
+        self.hero_wave_pill.setMinimumWidth(96)
+        self.hero_wave_pill.setMaximumWidth(185)
         if self._modern:
             self.hero_wave_pill.placeholder = "未开始变声"
-        h_top.addWidget(self.hero_wave_pill)
+        h_top.addWidget(self.hero_wave_pill, 1)
 
         self.rb_vc = QPushButton("变声")
         self.rb_monitor = QPushButton("原声")
@@ -5321,7 +5339,6 @@ class Studio(QMainWindow):
             h_idx.addSpacing(4)
             h_idx.addWidget(self.chk_scope)
         hl.addLayout(h_idx)
-        hl.addLayout(self._named_preset_row())
 
         self.wave_panel = QWidget()
         self.wave_panel.setVisible(False)
@@ -5368,10 +5385,27 @@ class Studio(QMainWindow):
             "会补入少量麦克风高频辅音，可能带入环境声。其他设置下仅调整均衡。"
         )
         self.chk_clarity.toggled.connect(self._on_clarity_toggled)
+        self.chk_singing_c = QCheckBox("清唱 C")
+        self.chk_singing_c.setObjectName("singingC")
+        self.chk_singing_c.setToolTip(
+            "仅用于实时变声，请先停止变声再切换。\n"
+            "CUDA 显存至少 6 GB 且采样长度至少 80 ms 时，使用至少 4 秒历史。\n"
+            "只利用已收到的声音，不增加前瞻，显卡负担略增。\n"
+            "响度融合临时设为 100%，跳过清晰咬字 B、自动增益和原效果机架。\n"
+            "轻度去齿音、柔化高频，不加混响。沿用当前模型、音调和降噪设置。\n"
+            "仅本次会话有效，不写入预设或模型配置。重启客户端后默认关闭。"
+        )
         c1._head_layout.addWidget(self.chk_clarity)
+        c1._head_layout.addWidget(self.chk_singing_c)
         c1._head_layout.addWidget(dialogue)
         c1._head_layout.addWidget(QLabel("音高算法"))
         c1._head_layout.addWidget(f0_bar)
+        self.lbl_singing_c = QLabel("清唱 C 使用 100% 响度融合，暂不使用咬字 B、自动增益和原机架。")
+        self.lbl_singing_c.setObjectName("fieldLabel")
+        self.lbl_singing_c.setWordWrap(True)
+        self.lbl_singing_c.hide()
+        l1.addWidget(self.lbl_singing_c)
+        self.chk_singing_c.toggled.connect(self._on_singing_c_toggled)
 
         g1 = QGridLayout()
         g1.setHorizontalSpacing(22)
@@ -5381,7 +5415,8 @@ class Studio(QMainWindow):
         g1.addWidget(self.slider_tile("formant", "声线粗细" if md else "声线粗细 (Formant)", -600, 600, 10, lambda v: "%+.2f" % (v / 100), "", True), 0, 2, 1, 2)
         t_nat = self.slider_tile("naturalness", "真人自然度", 0, 100, 35, lambda v: "%d%%" % v)
         t_nat.setToolTip(
-            "调整低频、语调和呼吸动态。大幅升调时，超过 50% 会逐渐增强原有重音起伏，不增加前瞻。"
+            "调整低频、语调和呼吸动态。日常对话中，0–40% 逐步加强弱起音保护和接缝高频补偿，"
+            "保留轻声和咬字动态。大幅升调时，超过 50% 会继续增强原有重音起伏。不增加前瞻。"
         )
         g1.addWidget(t_nat, 0, 4, 1, 2)
         g1.addWidget(self.slider_tile("index_rate", "检索占比" if md else "检索占比 (Index)", 0, 100, 0, lambda v: "%.2f" % (v / 100)), 1, 0, 1, 2)
@@ -5672,38 +5707,6 @@ class Studio(QMainWindow):
         if push_engine and self.engine is not None and hasattr(self.engine, "set_fx_rack_state"):
             self.engine.set_fx_rack_state(st)
 
-    def _named_preset_row(self):
-        row = QHBoxLayout()
-        row.setSpacing(7)
-        label = QLabel("声线预设")
-        label.setObjectName("sectionHint")
-        row.addWidget(label)
-        combo = self.named_preset_combo = QComboBox()
-        combo.setPlaceholderText("调整好声线后，点击「另存为」")
-        combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        combo.setMinimumWidth(0)
-        combo.currentIndexChanged.connect(self._named_selection_changed)
-        row.addWidget(combo, 1)
-
-        def button(text, tip, slot):
-            btn = QPushButton(text)
-            btn.setObjectName("ghost")
-            btn.setToolTip(tip)
-            btn.clicked.connect(slot)
-            row.addWidget(btn)
-            return btn
-
-        self.btn_apply_preset = button(
-            "应用", "套用到当前模型，保留索引文件、设备、缓冲和增益", self._apply_named_preset)
-        self.btn_save_preset = button(
-            "另存为…", "将当前 9 个声线参数和清晰咬字 B 保存为新预设", self._save_named_preset)
-        self.btn_undo_preset = button(
-            "撤销", "恢复上次应用前的声线参数，切换模型后失效", self._undo_named_preset)
-        self.btn_manage_preset = button(
-            "管理…", "更新、重命名或删除所选预设", self._show_named_preset_menu)
-        self._update_named_controls()
-        return row
-
     def _can_apply_named_preset(self):
         timer = getattr(self, "_hot_model_timer", None)
         if (self._starting or self._hot_busy or self._switching_model_ui
@@ -5714,34 +5717,10 @@ class Studio(QMainWindow):
         # 热切换失败时界面仍可能选中了另一个模型，不能向旧引擎写入参数。
         return self.engine is not None and getattr(self.engine.cfg, "pth_path", None) == self._abs_pth()
 
-    def _update_named_controls(self):
-        selected = self.named_preset_combo.currentText() in self.named_presets
-        ready = self._can_apply_named_preset()
-        self.btn_apply_preset.setEnabled(selected and ready)
-        self.btn_undo_preset.setEnabled(ready and self._preset_undo is not None)
-        self.btn_manage_preset.setEnabled(selected)
-        self.named_preset_combo.setEnabled(bool(self.named_presets))
-
-    def _named_selection_changed(self, index=None):
-        name = self.named_preset_combo.currentText()
-        values = self.named_presets.get(name, {})
-        tip = "选择后点「应用」，可在不同模型之间复用。"
-        if all(k in values for k in ("pitch", "formant", "naturalness")):
-            tip = "音调 %+d st    声线粗细 %+.2f    真人自然度 %d%%" % (
-                values["pitch"], values["formant"] / 100.0, values["naturalness"])
-        self.named_preset_combo.setToolTip(tip)
-        self._update_named_controls()
-        if index is not None:
-            self._schedule_save_settings()
-
     def _fill_named_presets(self, selected):
-        combo = self.named_preset_combo
-        blocked = combo.blockSignals(True)
-        combo.clear()
-        combo.addItems(list(self.named_presets))
-        combo.setCurrentIndex(max(0, combo.findText(selected)) if self.named_presets else -1)
-        combo.blockSignals(blocked)
-        self._named_selection_changed()
+        self._selected_named_preset = (
+            selected if selected in self.named_presets else next(iter(self.named_presets), "")
+        )
 
     def _voice_snapshot(self):
         values = {k: self.sliders[k].value() for k in VOICE_PRESET_KEYS}
@@ -5750,7 +5729,7 @@ class Studio(QMainWindow):
 
     def _commit_named_presets(self, updated, selected):
         previous = self.named_presets
-        old_name = self.named_preset_combo.currentText()
+        old_name = self._selected_named_preset
         self.named_presets = updated
         self._fill_named_presets(selected)
         if not self._save_settings():
@@ -5777,8 +5756,7 @@ class Studio(QMainWindow):
         if name:
             self._commit_named_presets({**self.named_presets, name: self._voice_snapshot()}, name)
 
-    def _rename_named_preset(self):
-        old = self.named_preset_combo.currentText()
+    def _rename_named_preset(self, old):
         if old not in self.named_presets:
             return
         name = self._prompt_preset_name(old)
@@ -5786,27 +5764,62 @@ class Studio(QMainWindow):
             updated = {name if k == old else k: v for k, v in self.named_presets.items()}
             self._commit_named_presets(updated, name)
 
-    def _overwrite_named_preset(self):
-        name = self.named_preset_combo.currentText()
+    def _overwrite_named_preset(self, name):
         if name in self.named_presets and QMessageBox.question(
                 self, "更新预设", "用当前主控台参数覆盖「%s」？" % name,
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
             self._commit_named_presets({**self.named_presets, name: self._voice_snapshot()}, name)
 
-    def _delete_named_preset(self):
-        name = self.named_preset_combo.currentText()
+    def _delete_named_preset(self, name):
         if name in self.named_presets and QMessageBox.question(
                 self, "删除预设", "删除「%s」？当前模型的参数会保留。" % name,
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
-            self._commit_named_presets({k: v for k, v in self.named_presets.items() if k != name}, "")
+            updated = {k: v for k, v in self.named_presets.items() if k != name}
+            self._commit_named_presets(updated, self._selected_named_preset)
+
+    def _build_preset_menu(self):
+        # 打开时取最新状态，触发时仍由应用/撤销入口复查模型与热切换。
+        menu = _style_popup_menu(QMenu(self))
+        menu.setToolTipsVisible(True)
+        ready = self._can_apply_named_preset()
+        current = self._voice_snapshot()
+        for name, values in self.named_presets.items():
+            action = menu.addAction(name.replace("&", "&&"))
+            action.setEnabled(ready)
+            if name == self._selected_named_preset and current == values:
+                action.setCheckable(True)
+                action.setChecked(True)
+            if not ready:
+                action.setToolTip("请选择模型并等待加载完成")
+            elif all(k in values for k in ("pitch", "formant", "naturalness")):
+                action.setToolTip("音调 %+d st    声线粗细 %+.2f    真人自然度 %d%%" % (
+                    values["pitch"], values["formant"] / 100.0, values["naturalness"]))
+            action.triggered.connect(lambda checked=False, n=name: self._apply_named_preset(n))
+        if self.named_presets:
+            menu.addSeparator()
+        if self._preset_undo is not None:
+            undo = menu.addAction("撤销上次应用")
+            undo.setEnabled(ready)
+            undo.triggered.connect(self._undo_named_preset)
+        save = menu.addAction("另存为…")
+        save.setToolTip("保存当前 9 个声线参数和清晰咬字 B，可跨模型使用")
+        save.triggered.connect(self._save_named_preset)
+        if self.named_presets:
+            manage = _style_popup_menu(menu.addMenu("管理预设"))
+            for name in self.named_presets:
+                sub = _style_popup_menu(manage.addMenu(name.replace("&", "&&")))
+                sub.addAction("用当前参数更新…").triggered.connect(
+                    lambda checked=False, n=name: self._overwrite_named_preset(n))
+                sub.addAction("重命名…").triggered.connect(
+                    lambda checked=False, n=name: self._rename_named_preset(n))
+                sub.addSeparator()
+                sub.addAction("删除…").triggered.connect(
+                    lambda checked=False, n=name: self._delete_named_preset(n))
+        return menu
 
     def _show_named_preset_menu(self):
-        menu = _style_popup_menu(QMenu(self))
-        menu.addAction("用当前参数更新…").triggered.connect(self._overwrite_named_preset)
-        menu.addAction("重命名…").triggered.connect(self._rename_named_preset)
-        menu.addSeparator()
-        menu.addAction("删除…").triggered.connect(self._delete_named_preset)
-        btn = self.btn_manage_preset
+        menu = self._build_preset_menu()
+        btn = self.btn_presets
         menu.exec(btn.mapToGlobal(QPoint(0, btn.height() + 4)))
         menu.deleteLater()
 
@@ -5831,13 +5844,13 @@ class Studio(QMainWindow):
         self._remember_preset()
         if not self._save_settings():
             QMessageBox.warning(self, "设置未保存", "参数已在本次会话生效，未能写入客户端设置。")
-        self._update_named_controls()
 
-    def _apply_named_preset(self):
-        name = self.named_preset_combo.currentText()
+    def _apply_named_preset(self, name):
         values = self.named_presets.get(name)
         if not values or not self._can_apply_named_preset():
             return
+        previous = self._selected_named_preset
+        self._selected_named_preset = name
         before = self._voice_snapshot()
         if any(before[k] != v for k, v in values.items()):
             rack = getattr(self, "fx_rack_page", None)
@@ -5845,8 +5858,9 @@ class Studio(QMainWindow):
             self._set_voice_snapshot(values)
             fx_after = rack.get_state() if rack is not None else None
             self._preset_undo = (before, fx_before, fx_after)
-            self._update_named_controls()
-        self.lbl_preset.setText("已应用预设「%s」" % name)
+        elif previous != name:
+            self._schedule_save_settings()
+        self.lbl_preset.setText("已应用「%s」" % name)
 
     def _undo_named_preset(self):
         if self._preset_undo is None or not self._can_apply_named_preset():
@@ -5863,6 +5877,12 @@ class Studio(QMainWindow):
         self._remember_preset()
         self._schedule_save_settings()
         self._sync_clarity()
+
+    def _on_singing_c_toggled(self, enabled):
+        # 这是跨模型的会话开关。覆盖由引擎处理，不改动原有参数和预设。
+        self.lbl_singing_c.setVisible(enabled)
+        if self.engine is not None:
+            self.engine.singing_c_enabled = enabled
 
     def _sync_clarity(self):
         eng = self.engine
@@ -5933,13 +5953,13 @@ class Studio(QMainWindow):
             return
         name = model_name if model_name is not None else getattr(self, "_current_model", "")
         if not name:
-            self.lbl_preset.setText("参数预设：自动保存")
+            self.lbl_preset.setText("按模型自动保存")
         elif saved:
-            self.lbl_preset.setText("参数预设：已保存 %d 项（切换模型自动恢复）" % len(self.model_presets.get(name, {})))
+            self.lbl_preset.setText("已记住此模型的参数")
         elif auto_pitch is not None:
-            self.lbl_preset.setText("参数预设：文件名自动音调 %+d st（调整后自动保存）" % int(auto_pitch))
+            self.lbl_preset.setText("按文件名设为 %+d st" % int(auto_pitch))
         else:
-            self.lbl_preset.setText("参数预设：无，调整任意参数后自动保存")
+            self.lbl_preset.setText("调整后自动保存")
 
     def _sync_latency_preset(self):
         if not hasattr(self, "_lat_presets"):
@@ -6634,7 +6654,7 @@ class Studio(QMainWindow):
         )
 
     def _apply_run_ui(self, running, status_text=None):
-        self._update_named_controls()
+        self.chk_singing_c.setEnabled(not running and not self._starting)
         self.btn_start.setEnabled(self.engine is not None)
         self.btn_start.setText("■  停止变声" if running else "▶  开始变声")
         self.btn_start.setObjectName("primaryRunning" if running else "primary")
@@ -6917,7 +6937,7 @@ class Studio(QMainWindow):
             "sliders": {k: s.value() for k, s in self.sliders.items()},
             "model_presets": self.model_presets,
             "named_presets": self.named_presets,
-            "selected_named_preset": self.named_preset_combo.currentText(),
+            "selected_named_preset": self._selected_named_preset,
             "pinned_models": self.pinned_models,
             "model_aliases": self.model_aliases,
             "extra_model_dirs": list(self.extra_model_dirs),
@@ -7012,6 +7032,7 @@ class Studio(QMainWindow):
             return
         eng.deesser_amount = values["deess"]
         eng.clarity_enabled = self.chk_clarity.isChecked()
+        eng.singing_c_enabled = self.chk_singing_c.isChecked()
         eng.set_scope(True)
         eng.set_function("im" if self.rb_monitor.isChecked() else "vc")
         if hasattr(eng, "set_muted"):
@@ -7041,7 +7062,7 @@ class Studio(QMainWindow):
         self.btn_start.setEnabled(False)
         self.btn_start.setText("正在启动…")
         self._starting = True
-        self._update_named_controls()
+        self.chk_singing_c.setEnabled(False)
         # 工作线程会重建 PortAudio 设备表，期间不能从 UI 并发枚举或打开监听。
         self._routing_card.setEnabled(False)
         w = EngineWorker(eng, values, parent=self)

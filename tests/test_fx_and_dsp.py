@@ -87,6 +87,33 @@ class TestCalibrationStore(unittest.TestCase):
 
 
 class TestFxAndDsp(unittest.TestCase):
+    def test_singing_tone_streaming_matches_continuous_and_resets(self):
+        from tools.fx_rack import SingingTone
+        for sr in (16000, 40000, 44100, 48000):
+            x = np.random.default_rng(320).normal(0, .08, sr).astype(np.float32)
+            tone = SingingTone(sr)
+            ref = tone.process(x)
+            tone.reset()
+            y = np.concatenate([tone.process(part) for part in np.array_split(x, 17)])
+            self.assertEqual(y.dtype, np.float32)
+            np.testing.assert_allclose(y, ref, atol=1e-6)
+            tone.reset()
+            np.testing.assert_array_equal(tone.process(np.zeros_like(x)), np.zeros_like(x))
+
+    def test_singing_tone_no_reverb_or_poisoned_state(self):
+        from tools.fx_rack import SingingTone
+        tone = SingingTone(48000)
+        x = np.zeros(24000, dtype=np.float32)
+        x[0] = 2.
+        y = tone.process(x)
+        self.assertGreater(float(abs(y[0])), .5)
+        self.assertLessEqual(float(abs(y).max()), .95)
+        self.assertLess(float(abs(y[4800:]).max()), 1e-6)
+        x[0] = np.nan
+        np.testing.assert_array_equal(tone.process(x), np.zeros_like(x))
+        x[0] = 2.
+        np.testing.assert_allclose(tone.process(x), y, atol=1e-7)
+
     def test_limiter_silences_invalid_block_and_recovers(self):
         from tools.fx_rack import _SoftLimiterNode
         limiter = _SoftLimiterNode(48000)

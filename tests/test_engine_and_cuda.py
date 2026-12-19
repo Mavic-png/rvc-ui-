@@ -323,6 +323,32 @@ class TestEngineAndCuda(unittest.TestCase):
             self.assertTrue(torch.is_grad_enabled())
         self.assertEqual(observed, [False])
 
+    def test_singing_history_only_extends_left_context(self):
+        if VoiceEngine is None:
+            self.skipTest(_ENGINE_IMPORT_ERR)
+        eng = VoiceEngine.__new__(VoiceEngine)
+        eng.cfg = SimpleNamespace(extra_time=2., block_time=.1, lookahead_time=.03)
+        eng.rvc_config = SimpleNamespace(device="cuda:0")
+        eng._singing_tone = None
+        with patch("torch.cuda.get_device_properties") as props:
+            props.return_value.total_memory = 12 * 1024 ** 3
+            self.assertEqual(eng._history_seconds(), 2.)
+            props.assert_not_called()
+            eng._singing_tone = Mock()
+            self.assertEqual(eng._history_seconds(), 4.)
+            self.assertEqual((eng.cfg.extra_time, eng.cfg.block_time, eng.cfg.lookahead_time), (2., .1, .03))
+            eng.cfg.extra_time = 5.
+            self.assertEqual(eng._history_seconds(), 5.)
+            eng.cfg.extra_time, eng.cfg.block_time = 2., .05
+            self.assertEqual(eng._history_seconds(), 2.)
+            eng.cfg.block_time = .1
+            props.return_value.total_memory = 4 * 1024 ** 3
+            self.assertEqual(eng._history_seconds(), 2.)
+            props.side_effect = RuntimeError("device unavailable")
+            self.assertEqual(eng._history_seconds(), 2.)
+            eng.rvc_config.device = "cpu"
+            self.assertEqual(eng._history_seconds(), 2.)
+
     def test_clarity_uses_only_aligned_high_band_and_respects_silence(self):
         from tools.fx_rack import SpeechClarity
         rng = np.random.default_rng(79)
@@ -355,6 +381,82 @@ class TestEngineAndCuda(unittest.TestCase):
                 self.assertEqual(y.dtype, x.dtype)
                 self.assertTrue(np.isfinite(y).all())
 
+    def test_speech_gate_recovers_only_adjacent_onset_in_same_block(self):
+        if VoiceEngine is None:
+            self.skipTest(_ENGINE_IMPORT_ERR)
+        eng = VoiceEngine.__new__(VoiceEngine)
+        eng.cfg = SimpleNamespace(threhold=-40)
+        eng.zc = 480
+
+        def gated(levels, amount):
+            eng._gate_gain = 0.0
+            eng._gate_hold = 0
+            samples = np.repeat(np.asarray(levels, dtype=np.float32), eng.zc)
+            return eng._apply_noise_gate(samples, amount).reshape(-1, eng.zc)
+
+        levels = [.003] * 7 + [.05] * 3
+        old, new = gated(levels, 0.), gated(levels, 1.)
+        self.assertFalse(old[:7].any())
+        self.assertFalse(new[:2].any())
+        np.testing.assert_allclose(new[3:7], .003)
+        self.assertFalse(gated([.003] * 10, 1.).any())
+        self.assertEqual(eng._gate_hold, 0)
+        self.assertFalse(gated([.003, 0., 0., .05], 1.)[0].any())
+        self.assertEqual(gated([.003, .05], 1.)[0, 0], 0.)
+
+    def test_speech_envelope_preserves_silence_and_slider_endpoints(self):
+        if VoiceEngine is None:
+            self.skipTest(_ENGINE_IMPORT_ERR)
+        env = VoiceEngine._speech_envelope
+        a = torch.tensor([0., 0.00001, .05, .1, .5])
+        b = torch.full_like(a, .1)
+        ratio = (a / b).clamp_max(2.5)
+        self.assertTrue(torch.equal(env(a, b, 0., 1.), ratio))
+        self.assertTrue(torch.equal(env(a, b, 1., 1.), torch.ones_like(a)))
+        old, new = env(a, b, .18, 0.), env(a, b, .18, 1.)
+        self.assertTrue(torch.allclose(old, ratio ** .82))
+        self.assertEqual(new[0], 0.)
+        self.assertLess(new[1], .001)
+        self.assertTrue(old[2] < new[2] < 1.)
+        self.assertEqual(new[3], 1.)
+        self.assertTrue(1. < new[4] < old[4])
+
+    def test_speech_overlap_endpoints_coherence_and_cuda_replay(self):
+        if VoiceEngine is None:
+            self.skipTest(_ENGINE_IMPORT_ERR)
+        x = torch.arange(1920) / 48000
+        a = .03 * torch.cos(2 * torch.pi * 6000 * x)
+        b = .03 * torch.cos(2 * torch.pi * 8000 * x)
+        w = torch.linspace(0., 1., x.numel())
+        blend = VoiceEngine._speech_overlap
+        ref = (1-w)*a + w*b
+        y = blend(a, b, 1-w, w, 9, 1.)
+        self.assertEqual((y[0], y[-1]), (a[0], b[-1]))
+        self.assertTrue(y[700:1200].norm() > ref[700:1200].norm())
+        self.assertTrue(torch.allclose(blend(a, a, 1-w, w, 9, 1.), a))
+        self.assertTrue(torch.equal(blend(a, b, 1-w, w, 9, 0.), ref))
+        self.assertTrue(torch.equal(blend(a, b * 0, 1-w, w, 9, 1.), (1-w)*a))
+        if not torch.cuda.is_available():
+            return
+
+        def path(p, q, weight):
+            z = blend(p, q, 1-weight, weight, 9, 1.)
+            return z * VoiceEngine._speech_envelope(p.abs(), q.abs(), .18, 1.)
+
+        class Owner:
+            pass
+        owner = Owner()
+        self.assertTrue(configure_cuda_graph("cuda:0"))
+        try:
+            for p, q in ((a, b), (b, b), (b, a), (a*0, b*0)):
+                z = run_cuda_graph(owner, "speech", path, p.cuda(), q.cuda(), w.cuda())
+                torch.testing.assert_close(z.cpu(), path(p, q, w), atol=1e-6, rtol=1e-5)
+            stats = get_cuda_graph_stats(owner)
+            self.assertEqual((stats["captures"], stats["failures"], stats["fallbacks"]), (1, 0, 0))
+            self.assertGreaterEqual(stats["replays"], 3)
+        finally:
+            clear_cuda_graph_cache(owner)
+
     def test_breath_tamer_keeps_fricatives_and_attenuates_breath(self):
         if VoiceEngine is None:
             self.skipTest(_ENGINE_IMPORT_ERR)
@@ -381,6 +483,10 @@ class TestEngineAndCuda(unittest.TestCase):
         # 轻声短气口应比连续底噪保留更多，且不能放大。
         eng.input_wav_res = speech * 0.10
         air = eng._apply_breath_tamer(wav)
+        gentle = eng._apply_breath_tamer(wav, 1.)
+        self.assertTrue((gentle >= air).all())
+        self.assertTrue((gentle <= 1.).all())
+        self.assertAlmostEqual(float(gentle[0]), .56, places=5)
         self.assertGreater(float(air[7 * 480]), 0.60)
         self.assertLess(float(air[7 * 480]), 1.0)
         eng.input_wav_res = low
@@ -596,6 +702,34 @@ class TestEngineAndCuda(unittest.TestCase):
             self.assertEqual(budget(10*hop, hop, sr, [0.026, 0.037], 0.064), 7*hop)
             self.assertEqual(budget(10*hop, hop, sr, [0.020, 0.024], 0.080), int(0.035*sr))
             self.assertEqual(budget(2*hop, hop, sr, [0.055]), 2*hop)
+
+    def test_long_singing_keeps_output_reserve_across_pauses(self):
+        if VoiceEngine is None:
+            self.skipTest(_ENGINE_IMPORT_ERR)
+        from collections import deque
+        eng = VoiceEngine.__new__(VoiceEngine)
+        eng._io_frame = 480
+        eng.block_frame = 4800
+        eng.skip_head = 400
+        eng.rvc_config = SimpleNamespace(device="cuda:0")
+        eng._singing_tone = None
+        self.assertEqual(eng._singing_reserve(), 0)
+        eng._singing_tone = Mock()
+        reserve = eng._singing_reserve()
+        self.assertEqual(reserve, 2400)
+        quiet = np.zeros(4800, np.float32)
+        room = deque([2400] * 20, maxlen=20)
+        for cushion, delta in ((2880, -480), (2400, 0), (1680, 720)):
+            self.assertEqual(eng._quiet_reserve_delta(
+                quiet, room, cushion, 480, 48000, 4800, reserve=reserve), delta)
+        self.assertEqual(eng._quiet_reserve_delta(
+            quiet + .001, room, 1680, 480, 48000, 4800, reserve=reserve), 0)
+        eng.skip_head = 200
+        self.assertEqual(eng._singing_reserve(), 0)
+        eng.skip_head, eng.block_frame = 400, 2400
+        self.assertEqual(eng._singing_reserve(), 0)
+        eng.block_frame, eng.rvc_config.device = 4800, "cpu"
+        self.assertEqual(eng._singing_reserve(), 0)
 
     def test_reserve_only_changes_in_silence(self):
         if VoiceEngine is None:

@@ -740,6 +740,39 @@ class _VocalEQNode:
         return y
 
 
+class SingingTone:
+    """清唱 C 的流式后级。每个声道实例跨块保留包络与滤波状态。"""
+
+    _FIRST = {"amount": 58.0}
+    _SECOND = {"amount": 55.0}
+    _EQ = {"low_cut_hz": 85.0, "presence_db": 0.0, "high_shelf_db": -2.0}
+    _LIMIT = {"ceiling_db": -0.5}
+
+    def __init__(self, sr):
+        self.sr = int(sr)
+        self.first = _DeEsserNode(sr)
+        self.second = _DeEsserNode(sr)
+        self.eq = _VocalEQNode(sr)
+        self.limiter = _SoftLimiterNode(sr)
+
+    def reset(self):
+        self.first.reset()
+        self.second.reset()
+        self.eq.reset()
+        self.limiter.reset()
+
+    def process(self, x):
+        if not np.isfinite(x).all():
+            self.reset()
+            return np.zeros_like(x, dtype=np.float32)
+        # 离线整段的峰值归一化不适合分块使用，避免随每块峰值抽动。
+        y = self.first.process(x, self._FIRST, self.sr)
+        y = self.second.process(y, self._SECOND, self.sr)
+        y = self.eq.process(y, self._EQ, self.sr)
+        y = self.limiter.process(y, self._LIMIT, self.sr)
+        return y.astype(np.float32, copy=False)
+
+
 class _ExciterNode:
     """高频空气感激励器（防混叠偶次谐波：带限基频 -> 平滑偶次谐波 -> 高通回混，无相移凹陷）。"""
 

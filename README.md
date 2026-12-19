@@ -47,7 +47,7 @@
 
 ### 3. 安装机架 / OBS VST 插件（可选）
 如果你希望在 **OBS、机架（StudioRack / 宿主）或 DAW** 里直接挂载 RVC 变声：
-1. 在 [Releases](https://github.com/Mavic-png/rvc-ui-/releases) 下载 **`RVCStudioVST-Win64.zip`**（同时建议完成上面第 2 步，以解锁插件内的全精度 FP32 声码器与 AI 降噪）。
+1. 在 [v3.1.11 的附件区](https://github.com/Mavic-png/rvc-ui-/releases/tag/v3.1.11) 下载 **`RVCStudioVST-Win64.zip`**。插件单独分发，桌面客户端仍按上面第 2 步安装最新版。
 2. 按宿主类型放入插件目录：
    - **OBS / VST2 宿主**：把 `RVC Realtime.dll` 与 `RVCRealtime.resources` 一起复制到 `C:\Program Files\VSTPlugins\`
    - **VST3 宿主 / DAW**：把 `RVC Realtime.vst3` 复制到 `C:\Program Files\Common Files\VST3\`
@@ -80,6 +80,15 @@
 ---
 
 ## 更新日志
+
+### v3.2.1（日常对话、清唱 C 与精简主控台）
+
+- **日常对话**沿用「真人自然度」滑块。调至 40% 即可完整启用弱起音保护、轻声与换气保留、分块接缝高频补偿。0% 关闭自然度处理。继续调高仍可增强原有的语气变化。响度融合中间档保留更多模型自身的动态，不增加分块长度、历史、前瞻或固定缓冲。
+- 主控台把声线预设收到了模型名旁的「预设 ▾」。点名称即可套用，菜单里也可以另存、撤销和管理。已有预设与模型自动记忆继续保留。
+- 停止变声后可在「核心声线」勾选「清唱 C」。它临时使用 100% 响度融合，跳过原机架、清晰咬字 B 和自动增益，轻度去齿音并柔化高频，不加混响。关掉后恢复原设置，重启客户端后默认关闭。
+- 清唱 C 在显存至少 6 GB 的 CUDA 显卡上，采样长度达到 80 ms 时会使用至少 4 秒历史音频。此时前瞻不变，长历史清唱的输出缓冲下限从 35 ms 调到 50 ms，普通对话不受影响。
+
+老用户可在「版本与自动更新」中选择 v3.2.1，更新后退出托盘并重新启动。新安装请下载 [Source code (zip)](https://github.com/Mavic-png/rvc-ui-/archive/refs/tags/v3.2.1.zip)，按上方教程解压到原版 RVC 根目录。已有模型、声线预设和音频设备设置可继续使用。
 
 ### v3.2.0（跨模型声线预设、校准素材恢复、ASIO 与实时音质）
 
