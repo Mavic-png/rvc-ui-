@@ -8,6 +8,7 @@ import math
 import threading
 
 import numpy as np
+from scipy.fft import irfft, rfft
 from scipy.signal import butter, lfilter, sosfilt
 
 FX_CORE_ID = "rvc_core"
@@ -587,18 +588,98 @@ class _SoftLimiterNode:
         ceil_db = max(-6.0, min(-0.1, float(params.get("ceiling_db", -0.5))))
         ceil = math.exp(ceil_db * _DB_TO_LN)
         knee = ceil * 0.84
-        if _peak_abs(x) <= knee:
+        peak = _peak_abs(x)
+        if not math.isfinite(peak):
+            self.last_gr_db = 0.0
+            return np.zeros_like(x)
+        if peak <= knee:
             self.last_gr_db = 0.0
             return x
         ax = np.abs(x)
         y = x.copy()
         mask = ax > knee
+        if not mask.any():
+            self.last_gr_db = 0.0
+            return x
         span = max(1e-4, ceil - knee)
         mag = knee + span * np.tanh((ax[mask] - knee) / span)
         y[mask] = np.sign(x[mask]) * mag
         gr = float(np.min(mag / np.maximum(ax[mask], 1e-9)))
         self.last_gr_db = 20.0 * math.log10(max(1e-4, gr))
         return y
+
+
+class SpeechClarity:
+    """工作线程后处理。沿用 B 试听的均衡和输入非周期高频，不另排队。"""
+
+    def __init__(self, sr, block, delay, input_nr):
+        self.sos = np.concatenate([
+            _biquad_peaking(540, -2.8, 0.85, sr),
+            _biquad_peaking(2150, 2.6, 0.88, sr),
+            _biquad_peaking(3550, 1.2, 1.2, sr),
+        ])
+        self.zi = np.zeros((3, 2))
+        self.history = None
+        # 只在已验证的采样率下补原始辅音。不能绕开输入降噪，
+        # 也不能为读取后续 30 ms 的能量而额外等待音频。
+        if sr != 48000 or input_nr or delay < 1920 or block < 1440 or block % 480:
+            return
+        self.history = np.zeros(delay + 720 + block, np.float32)
+        self.centers = np.arange(-240, block + 480, 240)
+        self.grid = self.centers[:, None] + 720 + np.arange(-480, 480)
+        self.future = self.grid[:, 480:720] + 1440
+        self.window = np.hanning(961)[:-1].astype(np.float32)
+        self.band = np.interp(
+            np.arange(481) * 50, [0, 1900, 3500, 5000, 8200, 11500, 14500, 16500],
+            [0, 0, .45, 1, 1, .8, .3, 0],
+        ).astype(np.float32)
+        self.samples = np.arange(block)
+        self.frames = np.arange(120, block, 240)
+        self.ola = np.zeros(block + 1440, np.float32)
+
+    def process(self, raw, output, output_gain):
+        y, self.zi = sosfilt(self.sos, output, zi=self.zi)
+        if self.history is None:
+            return y.astype(np.float32)
+        n = raw.size
+        self.history[:-n] = self.history[n:]
+        self.history[-n:] = raw
+        if output_gain <= 0 or not np.any(output):
+            self.zi.fill(0)
+            return output
+
+        spectrum = rfft(self.history[self.grid] * self.window, axis=1)
+        power = (spectrum.real ** 2 + spectrum.imag ** 2) / 172800
+
+        def db(energy):
+            return 10 * np.log10(energy + 1e-13)
+
+        def ramp(x):
+            return np.clip(x, 0., 1.)
+
+        low = db(power[:, 1:24].sum(axis=1))
+        high = db(power[:, 60:265].sum(axis=1))
+        band = power[:, 60:204]
+        tonality = db(band.mean(axis=1)) - db(band).mean(axis=1)
+        following = db(np.mean(self.history[self.future] ** 2, axis=1))
+        onset = ramp((following - low - 5) / 15)
+        gate = (ramp((high - low + 10 + onset * 5) / 11)
+                * ramp((high + 80) / 13) * ramp((16 - tonality) / 8))
+        boost = np.minimum(9 + .56 * (-high - 45) + onset * 18, -32 - high)
+        gain = 10 ** (np.clip(boost, -16, 36) / 20)
+        detail = irfft(spectrum * self.band, axis=1) * self.window * (gain * gate / 1.5)[:, None]
+        self.ola.fill(0)
+        for i in range(4):
+            part = detail[i::4].reshape(-1)
+            self.ola[i * 240:i * 240 + part.size] += part
+
+        # 只有输出语音支持时才补偿，随输出音量衰减。B 的基准增益为 90%。
+        level = 10 * np.log10(1e-12 + np.mean(y.reshape(-1, 240) ** 2, axis=1))
+        wet = ramp((level + 75) / 21)
+        wet[:-6] = np.maximum(wet[:-6], .90 * wet[6:])
+        wet = np.interp(self.samples, self.frames, wet)
+        duck = np.interp(self.samples, self.centers, .17 * gate)
+        return (y * (1 - duck * wet) + self.ola[720:720 + n] * wet * min(output_gain / .9, 1.)).astype(np.float32)
 
 
 class _VocalEQNode:

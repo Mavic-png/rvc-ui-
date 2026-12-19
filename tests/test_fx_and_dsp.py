@@ -1,7 +1,10 @@
 # -*- coding: utf-8 -*-
 import os
+from pathlib import Path
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -10,10 +13,90 @@ if ROOT not in sys.path:
 
 from tools.fx_rack import FxRack, FX_PRESETS, FX_SPECS, default_rack_state, normalize_state
 from tools.gtcrn_denoiser import GTCRNDenoiser, DEFAULT_MODEL_PATH
-from tools.calibrator import apply_post_dsp, extract_timbre_profile
+from tools.calibrator import CalibrationStore, apply_post_dsp, extract_timbre_profile
+
+
+class TestCalibrationStore(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.cache = self.root / "cache"
+        self.wav = np.random.default_rng(77).normal(0, .03, 96000).astype(np.float32)
+
+    def store(self, model="甲/test.pth", install="安装一"):
+        return CalibrationStore(self.root / install, self.root / model, self.cache)
+
+    def test_no_default_writes_and_dry_isolation(self):
+        store = self.store()
+        self.assertIsNone(store.load_dry())
+        self.assertEqual(store.load_reference(), "")
+        self.assertFalse(self.cache.exists())
+        store.save_dry(self.wav, 16000)
+        restored, sr = self.store("乙/test.pth").load_dry()
+        np.testing.assert_array_equal(restored, self.wav)
+        self.assertEqual(sr, 16000)
+        self.assertIsNone(self.store(install="安装二").load_dry())
+        self.assertFalse((self.root / "安装一").exists())
+
+    def test_dry_replace_clear_and_no_backup_restore(self):
+        store = self.store()
+        store.save_dry(self.wav, 16000)
+        store.save_dry(-self.wav, 48000)
+        np.testing.assert_array_equal(store.load_dry()[0], -self.wav)
+        with patch("tools.calibrator.os.replace", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                store.save_dry(self.wav, 48000)
+        self.assertEqual(list(store.directory.iterdir()), [store.dry_path])
+        data = store.dry_path.read_bytes()
+        store.clear_dry()
+        for suffix in (".bak", ".tmp"):
+            store.dry_path.with_name(store.dry_path.name + suffix).write_bytes(data)
+        self.assertIsNone(self.store().load_dry())
+        store.clear_dry()
+        self.assertFalse(list(store.directory.iterdir()))
+
+    def test_dry_limits_and_invalid_content(self):
+        store = self.store()
+        store.save_dry(np.tile(self.wav, 2), 16000)
+        self.assertLessEqual(store.load_dry()[0].size, 7 * 16000)
+        with self.assertRaises(ValueError):
+            store.save_dry(np.array([np.nan], np.float32), 16000)
+        store.dry_path.write_bytes(b"invalid")
+        with self.assertRaises((RuntimeError, ValueError, OSError)):
+            store.load_dry()
+        store.clear_dry()
+        self.assertIsNone(store.load_dry())
+
+    def test_reference_per_model_path_only_and_user_file_preserved(self):
+        source = self.root / "参考音频.wav"
+        source.write_bytes(self.wav.tobytes())
+        a = self.store()
+        b = self.store("乙/test.pth")
+        a.save_reference(source)
+        self.assertEqual(self.store().load_reference(), str(source))
+        self.assertEqual(b.load_reference(), "")
+        self.assertEqual(self.store(install="安装二").load_reference(), "")
+        self.assertEqual(list(a.directory.iterdir()), [a.reference_path])
+        self.assertEqual(a.reference_path.read_bytes(), str(source).encode("utf8"))
+        b.save_reference(source)
+        a.save_reference("")
+        self.assertEqual(self.store().load_reference(), "")
+        self.assertEqual(source.read_bytes(), self.wav.tobytes())
+        self.assertEqual(b.load_reference(), str(source))
 
 
 class TestFxAndDsp(unittest.TestCase):
+    def test_limiter_silences_invalid_block_and_recovers(self):
+        from tools.fx_rack import _SoftLimiterNode
+        limiter = _SoftLimiterNode(48000)
+        clean = np.array([0.0, 0.2, -0.2], dtype=np.float32)
+        for invalid in (np.nan, np.inf, -np.inf):
+            x = clean.copy()
+            x[0] = invalid
+            np.testing.assert_array_equal(limiter.process(x, {}, 48000), np.zeros_like(x))
+            np.testing.assert_array_equal(limiter.process(clean, {}, 48000), clean)
+
     def test_reverb_comb_no_dry_leak_on_impulse(self):
         sr = 48000
         rack = FxRack(sr)

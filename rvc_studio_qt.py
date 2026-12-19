@@ -160,10 +160,6 @@ os.makedirs(WEIGHTS_DIR, exist_ok=True)
 os.makedirs(LOGS_DIR, exist_ok=True)
 SETTINGS_PATH = os.path.join(APP_DIR, "rvc_studio_qt_settings.json")
 BUFFER_KEYS = {"block_time", "crossfade_length", "extra_time", "lookahead_time"}
-VOICE_PRESET_KEYS = {
-    "pitch", "formant", "naturalness", "index_rate", "rms_mix_rate",
-    "protect", "deess", "eq_high", "voice_sim",
-}
 LAYOUT_MODES = ("classic", "modern")
 
 
@@ -197,6 +193,8 @@ if RVC_DIR not in sys.path:
     sys.path.insert(0, RVC_DIR)
 if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
+from tools.voice_presets import VOICE_PRESET_KEYS, preset_name, read_named_presets
+
 try:
     if os.path.isdir(RVC_DIR) and os.path.abspath(os.getcwd()) != os.path.abspath(RVC_DIR):
         os.chdir(RVC_DIR)
@@ -2662,10 +2660,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.1.16")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.2.0")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.1.16"
+    APP_VERSION = "v3.2.0"
 
 
 _ORPHAN_STUDIO_WORKERS = []
@@ -2804,6 +2802,8 @@ class Studio(QMainWindow):
         self.sliders = {}
         self.value_edits = {}
         self.model_presets = {}
+        self.named_presets = {}
+        self._preset_undo = None
         self.pinned_models = []
         self.model_aliases = {}
         self.extra_model_dirs = []
@@ -4096,10 +4096,14 @@ class Studio(QMainWindow):
         self._live_workers.append(w)
         self._hot_worker = w
         self._hot_busy = True
+        self._update_named_controls()
         w.start()
 
     def _on_hot_task_done(self, ok, label):
         self._hot_busy = False
+        if ok and label == "切换模型" and self.running:
+            # 模型加载期间用户仍可切换咬字开关，提交后按界面最新值校正。
+            self._sync_clarity()
         if not ok and label:
             self.append_log("热切换失败：%s" % label)
         q = getattr(self, "_hot_queue", None)
@@ -4107,6 +4111,7 @@ class Studio(QMainWindow):
             fn, nxt_label, nxt_hint = q.pop(0)
             self._enqueue_hot_task(fn, nxt_label, nxt_hint)
             return
+        self._update_named_controls()
         if self.running and hasattr(self, "chip_status"):
             self.chip_status.setText("● 运行中")
             set_widget_prop(self.chip_status, "state", "active")
@@ -4124,6 +4129,7 @@ class Studio(QMainWindow):
         deess = self.sliders["deess"].value() / 100.0
         eq_hi = self.sliders["eq_high"].value()
         vsim = self.sliders["voice_sim"].value() / 100.0
+        clarity = self.chk_clarity.isChecked()
         nat = self.sliders["naturalness"].value() / 100.0 if "naturalness" in self.sliders else 0.0
         fx_state = (
             self.fx_rack_page.get_state()
@@ -4133,7 +4139,7 @@ class Studio(QMainWindow):
         eng = self.engine
 
         def _do_switch():
-            ok = eng.hot_switch_model(pth, idx, pitch, formant, rate)
+            ok = eng.hot_switch_model(pth, idx, pitch, formant, rate, clarity=clarity)
             if ok:
                 eng._apply_slider("rms_mix_rate", rms)
                 eng._apply_slider("protect", prot)
@@ -4231,6 +4237,8 @@ class Studio(QMainWindow):
         switched = bool(old and old != name)
         if switched and not self._preset_guard:
             self._capture_preset(old)
+        if old != name:
+            self._preset_undo = None
         self._current_model = name or ""
         need_idx_init = (not old) and hasattr(self, "index_combo") and self.index_combo.currentText() in ("", "（不使用索引）")
         if (switched or need_idx_init) and not self._preset_guard and hasattr(self, "index_combo"):
@@ -4262,6 +4270,7 @@ class Studio(QMainWindow):
             self._formant_timer.stop()
             self._pending_formant = None
             self._hot_model_timer.start(240)
+        self._update_named_controls()
 
     def _page_device(self):
         scroll = QScrollArea()
@@ -4273,6 +4282,7 @@ class Studio(QMainWindow):
         lay.setSpacing(14)
 
         f, card_lay = card("音频设备与路由", "配好后自动记住，平时无需频繁切换")
+        self._routing_card = f
         self.host_combo = QComboBox()
         self.host_combo.currentIndexChanged.connect(lambda _i: self._fill_devices())
         row0 = QHBoxLayout()
@@ -4281,6 +4291,22 @@ class Studio(QMainWindow):
         self.chk_wasapi = QCheckBox("独占 WASAPI 设备")
         row0.addWidget(self.chk_wasapi)
         card_lay.addLayout(row0)
+
+        from tools import audio_backend
+        asio_row = QHBoxLayout()
+        self.chk_asio = QCheckBox("启用 ASIO")
+        self.chk_asio.setChecked(audio_backend.ASIO_ENABLED)
+        self.chk_asio.setToolTip("Windows 可选音频后端。更改后请从托盘退出并重新启动客户端。")
+        self.lbl_asio = QLabel()
+        self.lbl_asio.setObjectName("hint")
+        self.lbl_asio.setWordWrap(True)
+        self.chk_asio.toggled.connect(self._asio_preference_changed)
+        asio_row.addWidget(self.chk_asio)
+        asio_row.addWidget(self.lbl_asio, 1)
+        if sys.platform != "win32":
+            self.chk_asio.hide()
+            self.lbl_asio.hide()
+        card_lay.addLayout(asio_row)
 
         self.in_combo = QComboBox()
         self.out_combo = QComboBox()
@@ -4327,6 +4353,26 @@ class Studio(QMainWindow):
 
         card_lay.addLayout(field_row("输入设备", self.in_combo))
         card_lay.addLayout(field_row("输出设备", self.out_combo))
+        self._asio_routes = {}
+        self._asio_last_device = ""
+        self._asio_devices = {}
+        self._before_asio = None
+        self.asio_channels = QWidget()
+        self.asio_channels.setObjectName("transparentBox")
+        channels = QHBoxLayout(self.asio_channels)
+        channels.setContentsMargins(0, 0, 0, 0)
+        channels.setSpacing(14)
+        self.asio_in_combo = QComboBox()
+        self.asio_out_combo = QComboBox()
+        self.asio_in_combo.setToolTip("选择麦克风所接的单个 ASIO 输入通道")
+        self.asio_out_combo.setToolTip("选择同一驱动上的单个输出通道或相邻的两个输出通道")
+        channels.addLayout(field_row("麦克风通道", self.asio_in_combo), 1)
+        channels.addLayout(field_row("输出通道", self.asio_out_combo), 1)
+        self.asio_channels.hide()
+        card_lay.addWidget(self.asio_channels)
+        self.in_combo.currentIndexChanged.connect(self._asio_device_changed)
+        self.asio_in_combo.currentIndexChanged.connect(self._asio_channel_changed)
+        self.asio_out_combo.currentIndexChanged.connect(self._asio_channel_changed)
         card_lay.addLayout(mon_row)
         card_lay.addLayout(field_row("监听音量", mon_vol_wrap))
 
@@ -4613,8 +4659,37 @@ class Studio(QMainWindow):
         scroll.setWidget(inner)
         return scroll
 
+    def _asio_preference_changed(self, _checked):
+        self._update_asio_hint()
+        self._save_settings()
+
+    def _update_asio_hint(self):
+        from tools import audio_backend as backend
+        # 旧版 sounddevice 的默认 DLL 已内置 ASIO，开关无法卸载它。
+        built_in = self._asio_available and not backend.ASIO_ENABLED
+        fixed = (backend.ASIO_EXTERNAL or built_in) and not backend.ASIO_SAFE
+        self.chk_asio.setVisible(sys.platform == "win32" and not fixed)
+        if fixed:
+            hint = "当前环境已启用 ASIO" if self._asio_available else "环境已请求 ASIO，当前音频库未提供此接口"
+        elif self.chk_asio.isChecked() != backend.ASIO_ENABLED:
+            hint = "请从托盘退出并重启客户端，更改才会生效"
+        elif backend.ASIO_SAFE:
+            hint = "安全模式已暂停 ASIO，可取消勾选后正常启动"
+        elif backend.ASIO_ERROR:
+            hint = "ASIO 音频库加载失败，仍可使用 WASAPI 或 MME"
+        elif self._asio_available:
+            hint = "已加载，请在设备类型中选择 ASIO 并指定通道"
+        elif backend.ASIO_ENABLED:
+            hint = "未检测到 ASIO 接口，请检查驱动及整合包的 sounddevice"
+        else:
+            hint = "适用于带 ASIO 驱动的声卡，勾选后需退出并重启客户端"
+        self.lbl_asio.setText(hint)
+        self.lbl_asio.setToolTip(backend.ASIO_ERROR or hint)
+
     def refresh_devices(self, scan_models=True):
-        import sounddevice as sd
+        if self._starting:
+            return
+        from tools import audio_backend as backend
 
         if not self.running and (not self._starting) and self.engine is not None:
             try:
@@ -4623,11 +4698,18 @@ class Studio(QMainWindow):
                 self.engine.update_devices(hostapi_name=self.host_combo.currentText() or None)
             except Exception:
                 pass
-        apis = sd.query_hostapis()
+        names = [api["name"] for api in backend.sd.query_hostapis()]
         cur = self.host_combo.currentText()
+        if backend.ASIO_SAFE:
+            names = [name for name in names if name.strip().upper() != "ASIO"]
+        self._asio_available = any(name.strip().upper() == "ASIO" for name in names)
+        if not self._asio_available and (self._is_asio_host() or backend.ASIO_SAVED_HOST):
+            # 保存的 ASIO 驱动丢失时保留空路由，避免自动启动时打开别的麦克风。
+            names.append("ASIO")
+        self._update_asio_hint()
         self.host_combo.blockSignals(True)
         self.host_combo.clear()
-        self.host_combo.addItems([a["name"] for a in apis])
+        self.host_combo.addItems(names)
         wasapi = next((i for i in range(self.host_combo.count())
                        if "WASAPI" in self.host_combo.itemText(i).upper()), -1)
         mme = next((i for i in range(self.host_combo.count())
@@ -4643,15 +4725,83 @@ class Studio(QMainWindow):
         if scan_models:
             self._fill_models()
 
+    def _is_asio_host(self):
+        return self.host_combo.currentText().strip().upper() == "ASIO"
+
+    def _asio_device_changed(self, *_args):
+        if not self._is_asio_host():
+            return
+        name = self.in_combo.currentText()
+        device = self._asio_devices.get(name)
+        if device:
+            self._asio_last_device = name
+        # 输出设备始终跟随同一驱动，切换期间不把中间状态写入任一设备的预设。
+        mic, out = self.asio_in_combo, self.asio_out_combo
+        blocked = [(cb, cb.blockSignals(True)) for cb in (self.out_combo, mic, out)]
+        try:
+            self.out_combo.setCurrentIndex(self.in_combo.currentIndex())
+            mic.clear()
+            out.clear()
+            self.asio_channels.setEnabled(bool(device))
+            if not device:
+                return
+            n_in, n_out = device["max_input_channels"], device["max_output_channels"]
+            saved = self._asio_routes.get(name, {})
+            if not isinstance(saved, dict):
+                saved = {}
+            for i in range(n_in):
+                mic.addItem(str(i + 1), i)
+            for i in range(n_out - 1):
+                out.addItem("%d / %d（立体声）" % (i + 1, i + 2), (i, True))
+            for i in range(n_out):
+                out.addItem("%d（单声道）" % (i + 1), (i, False))
+            # 通道数可能因驱动设置发生变化。旧通道已不存在时等待用户重选。
+            mic.setPlaceholderText("请重选输入通道")
+            out.setPlaceholderText("请重选输出通道")
+            channel = saved.get("input", 0)
+            mic.setCurrentIndex(channel if type(channel) is int and 0 <= channel < n_in else -1)
+            target = (saved.get("output", 0), saved.get("stereo", n_out > 1))
+            selected = -1
+            if type(target[0]) is int and type(target[1]) is bool:
+                selected = next((i for i in range(out.count()) if out.itemData(i) == target), -1)
+            out.setCurrentIndex(selected)
+        finally:
+            for cb, was_blocked in blocked:
+                cb.blockSignals(was_blocked)
+        self._schedule_save_settings()
+
+    def _asio_channel_changed(self, *_args):
+        name = self.in_combo.currentText()
+        output = self.asio_out_combo.currentData()
+        channel = self.asio_in_combo.currentData()
+        if not self._is_asio_host() or name not in self._asio_devices:
+            return
+        if output is not None and channel is not None:
+            self._asio_routes[name] = {"input": channel, "output": output[0], "stereo": output[1]}
+            self._schedule_save_settings()
+        self._on_device_setting_changed()
+
+    def _asio_route_ready(self):
+        return (self.in_combo.currentText() in self._asio_devices
+                and self.in_combo.currentText() == self.out_combo.currentText()
+                and self.asio_in_combo.currentIndex() >= 0 and self.asio_out_combo.currentIndex() >= 0)
+
     def _fill_devices(self):
-        import sounddevice as sd
+        from tools.audio_backend import sd
 
         apis = sd.query_hostapis()
-        idx = self.host_combo.currentIndex()
-        if idx < 0 or idx >= len(apis):
+        host = self.host_combo.currentText()
+        api = next((a for a in apis if a["name"] == host), None)
+        if self._is_asio_host() and not self._asio_available:
+            api = {"name": "ASIO", "devices": []}
+        if api is None:
             return
-        api = apis[idx]
         devs = sd.query_devices()
+        asio = self._is_asio_host()
+        self.asio_channels.setVisible(asio)
+        self.out_combo.setEnabled(not asio)
+        self.out_combo.setToolTip("ASIO 输入和输出共用同一台设备" if asio else "")
+        self.chk_wasapi.setVisible(not asio)
         ins, outs = [], []
         for di in api.get("devices", []):
             d = devs[di]
@@ -4660,10 +4810,9 @@ class Studio(QMainWindow):
             if d["max_output_channels"] > 0:
                 outs.append(d["name"])
 
-        def pick(combo, items, prefers):
+        def pick(combo, items, prefers, cur):
             if isinstance(prefers, str):
                 prefers = (prefers,)
-            cur = combo.currentText()
             combo.blockSignals(True)
             try:
                 combo.clear()
@@ -4680,19 +4829,45 @@ class Studio(QMainWindow):
             finally:
                 combo.blockSignals(False)
 
-        pick(self.in_combo, ins, ("麦克风", "Microphone"))
-        pick(self.out_combo, outs, ("Voicemeeter Input",))
+        if asio:
+            if self._before_asio is None:
+                self._before_asio = (self.in_combo.currentText(), self.out_combo.currentText())
+            # 不能把同名的两个单向设备拼成双工设备，也不能按名称误选重复项。
+            self._asio_devices = {
+                devs[i]["name"]: devs[i] for i in api.get("devices", [])
+                if devs[i]["max_input_channels"] > 0 and devs[i]["max_output_channels"] > 0
+                and ins.count(devs[i]["name"]) == outs.count(devs[i]["name"]) == 1
+            }
+            names = list(self._asio_devices)
+            self.in_combo.setPlaceholderText("请选择 ASIO 设备" if names else "未找到可用的双向 ASIO 设备")
+            selected = self._asio_last_device or (names[0] if len(names) == 1 else "")
+            for combo in (self.in_combo, self.out_combo):
+                was_blocked = combo.blockSignals(True)
+                combo.clear()
+                combo.addItems(names)
+                combo.setCurrentIndex(combo.findText(selected))
+                combo.blockSignals(was_blocked)
+            self._asio_device_changed()
+            # 耳返单独开流，避免再次打开已占用的 ASIO 驱动。
+            outs = [devs[i]["name"] for a in apis if a["name"].strip().upper() != "ASIO"
+                    for i in a.get("devices", []) if devs[i]["max_output_channels"] > 0]
+        else:
+            self.in_combo.setPlaceholderText("")
+            prev = self._before_asio or (self.in_combo.currentText(), self.out_combo.currentText())
+            self._before_asio = None
+            pick(self.in_combo, ins, ("麦克风", "Microphone"), prev[0])
+            pick(self.out_combo, outs, ("Voicemeeter Input",), prev[1])
         if hasattr(self, "monitor_combo"):
             cur_mon = self._get_monitor_device()
             cur_out = self.out_combo.currentText()
             auto_hint = ""
             try:
                 di = api.get("default_output_device", -1)
-                if not isinstance(di, int) or di < 0 or di >= len(devs):
+                if asio or not isinstance(di, int) or di < 0 or di >= len(devs):
                     di = sd.default.device[1]
                 if isinstance(di, int) and 0 <= di < len(devs):
                     dn = devs[di]["name"]
-                    if not any(k in dn.lower() for k in ("voicemeeter", "vb-audio", "cable", "virtual", "vaio", "虚拟")):
+                    if dn in outs and dn != cur_out and not any(k in dn.lower() for k in ("voicemeeter", "vb-audio", "cable", "virtual", "vaio", "虚拟")):
                         auto_hint = dn
             except Exception:
                 pass
@@ -4738,7 +4913,7 @@ class Studio(QMainWindow):
         if not hasattr(self, "lbl_sr_health"):
             return
         try:
-            import sounddevice as sd
+            from tools.audio_backend import sd
             apis = sd.query_hostapis()
             devs = sd.query_devices()
             host = self.host_combo.currentText()
@@ -4753,7 +4928,15 @@ class Studio(QMainWindow):
                         in_sr = int(d.get("default_samplerate", 0) or 0)
                     if d["name"] == out_name and d.get("max_output_channels", 0) > 0 and not out_sr:
                         out_sr = int(d.get("default_samplerate", 0) or 0)
-            if in_sr > 0 and out_sr > 0:
+            if self._is_asio_host():
+                self.lbl_sr.setText("采样率: %s Hz" % (in_sr or "—"))
+                ready = self._asio_route_ready()
+                self.lbl_sr_health.setObjectName("hint" if ready else "amberHint")
+                self.lbl_sr_health.setText(
+                    "输入和输出共用同一 ASIO 驱动，实际采样率由驱动决定。耳返请选择其他音频设备。"
+                    if ready else "请先选择支持双向音频的 ASIO 设备和有效的输入、输出通道。"
+                )
+            elif in_sr > 0 and out_sr > 0:
                 self.lbl_sr.setText("采样率: %d / %d Hz" % (in_sr, out_sr))
                 if in_sr != out_sr:
                     self.lbl_sr_health.setObjectName("amberHint")
@@ -5120,7 +5303,7 @@ class Studio(QMainWindow):
             h_idx.addSpacing(4)
             h_idx.addWidget(self.btn_live_mon)
             h_idx.addWidget(self.btn_audition)
-            self.btn_tools = QPushButton("工具 ▾")
+            self.btn_tools = QPushButton("工具…")
             self.btn_tools.setObjectName("auditionBtn")
             self.btn_tools.setCursor(Qt.PointingHandCursor)
             self.btn_tools.setToolTip("声线智能校准、离线高音质变声")
@@ -5138,6 +5321,7 @@ class Studio(QMainWindow):
             h_idx.addSpacing(4)
             h_idx.addWidget(self.chk_scope)
         hl.addLayout(h_idx)
+        hl.addLayout(self._named_preset_row())
 
         self.wave_panel = QWidget()
         self.wave_panel.setVisible(False)
@@ -5174,6 +5358,18 @@ class Studio(QMainWindow):
         self.rb_pm.toggled.connect(lambda on: self._on_f0_changed("pm") if on else None)
         self.rb_rmvpe.toggled.connect(lambda on: self._on_f0_changed("rmvpe") if on else None)
         self.rb_fcpe.toggled.connect(lambda on: self._on_f0_changed("fcpe") if on else None)
+        dialogue = QPushButton("女声对话")
+        dialogue.setObjectName("ghost")
+        dialogue.setToolTip("应用音调 +13、声线粗细 +0.85、真人自然度 75%。仅调整这三项，随当前模型保存。")
+        dialogue.clicked.connect(self._apply_dialogue_preset)
+        self.chk_clarity = QCheckBox("清晰咬字 B")
+        self.chk_clarity.setToolTip(
+            "减轻低中频闷感，随当前模型保存。48 kHz 下关闭输入降噪且已有缓冲足够时，"
+            "会补入少量麦克风高频辅音，可能带入环境声。其他设置下仅调整均衡。"
+        )
+        self.chk_clarity.toggled.connect(self._on_clarity_toggled)
+        c1._head_layout.addWidget(self.chk_clarity)
+        c1._head_layout.addWidget(dialogue)
         c1._head_layout.addWidget(QLabel("音高算法"))
         c1._head_layout.addWidget(f0_bar)
 
@@ -5185,7 +5381,7 @@ class Studio(QMainWindow):
         g1.addWidget(self.slider_tile("formant", "声线粗细" if md else "声线粗细 (Formant)", -600, 600, 10, lambda v: "%+.2f" % (v / 100), "", True), 0, 2, 1, 2)
         t_nat = self.slider_tile("naturalness", "真人自然度", 0, 100, 35, lambda v: "%d%%" % v)
         t_nat.setToolTip(
-            "0 延迟实时去假人/去男腔：前置去胸腔闷轰 + 句尾低音软托底（防掉入中性恐怖谷）+ 语调起伏微展 + 有机呼吸动态（推荐 35–60%）"
+            "调整低频、语调和呼吸动态。大幅升调时，超过 50% 会逐渐增强原有重音起伏，不增加前瞻。"
         )
         g1.addWidget(t_nat, 0, 4, 1, 2)
         g1.addWidget(self.slider_tile("index_rate", "检索占比" if md else "检索占比 (Index)", 0, 100, 0, lambda v: "%.2f" % (v / 100)), 1, 0, 1, 2)
@@ -5476,6 +5672,213 @@ class Studio(QMainWindow):
         if push_engine and self.engine is not None and hasattr(self.engine, "set_fx_rack_state"):
             self.engine.set_fx_rack_state(st)
 
+    def _named_preset_row(self):
+        row = QHBoxLayout()
+        row.setSpacing(7)
+        label = QLabel("声线预设")
+        label.setObjectName("sectionHint")
+        row.addWidget(label)
+        combo = self.named_preset_combo = QComboBox()
+        combo.setPlaceholderText("调整好声线后，点击「另存为」")
+        combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        combo.setMinimumWidth(0)
+        combo.currentIndexChanged.connect(self._named_selection_changed)
+        row.addWidget(combo, 1)
+
+        def button(text, tip, slot):
+            btn = QPushButton(text)
+            btn.setObjectName("ghost")
+            btn.setToolTip(tip)
+            btn.clicked.connect(slot)
+            row.addWidget(btn)
+            return btn
+
+        self.btn_apply_preset = button(
+            "应用", "套用到当前模型，保留索引文件、设备、缓冲和增益", self._apply_named_preset)
+        self.btn_save_preset = button(
+            "另存为…", "将当前 9 个声线参数和清晰咬字 B 保存为新预设", self._save_named_preset)
+        self.btn_undo_preset = button(
+            "撤销", "恢复上次应用前的声线参数，切换模型后失效", self._undo_named_preset)
+        self.btn_manage_preset = button(
+            "管理…", "更新、重命名或删除所选预设", self._show_named_preset_menu)
+        self._update_named_controls()
+        return row
+
+    def _can_apply_named_preset(self):
+        timer = getattr(self, "_hot_model_timer", None)
+        if (self._starting or self._hot_busy or self._switching_model_ui
+                or (timer is not None and timer.isActive()) or not self._current_model):
+            return False
+        if not self.running:
+            return True
+        # 热切换失败时界面仍可能选中了另一个模型，不能向旧引擎写入参数。
+        return self.engine is not None and getattr(self.engine.cfg, "pth_path", None) == self._abs_pth()
+
+    def _update_named_controls(self):
+        selected = self.named_preset_combo.currentText() in self.named_presets
+        ready = self._can_apply_named_preset()
+        self.btn_apply_preset.setEnabled(selected and ready)
+        self.btn_undo_preset.setEnabled(ready and self._preset_undo is not None)
+        self.btn_manage_preset.setEnabled(selected)
+        self.named_preset_combo.setEnabled(bool(self.named_presets))
+
+    def _named_selection_changed(self, index=None):
+        name = self.named_preset_combo.currentText()
+        values = self.named_presets.get(name, {})
+        tip = "选择后点「应用」，可在不同模型之间复用。"
+        if all(k in values for k in ("pitch", "formant", "naturalness")):
+            tip = "音调 %+d st    声线粗细 %+.2f    真人自然度 %d%%" % (
+                values["pitch"], values["formant"] / 100.0, values["naturalness"])
+        self.named_preset_combo.setToolTip(tip)
+        self._update_named_controls()
+        if index is not None:
+            self._schedule_save_settings()
+
+    def _fill_named_presets(self, selected):
+        combo = self.named_preset_combo
+        blocked = combo.blockSignals(True)
+        combo.clear()
+        combo.addItems(list(self.named_presets))
+        combo.setCurrentIndex(max(0, combo.findText(selected)) if self.named_presets else -1)
+        combo.blockSignals(blocked)
+        self._named_selection_changed()
+
+    def _voice_snapshot(self):
+        values = {k: self.sliders[k].value() for k in VOICE_PRESET_KEYS}
+        values["clarity"] = self.chk_clarity.isChecked()
+        return values
+
+    def _commit_named_presets(self, updated, selected):
+        previous = self.named_presets
+        old_name = self.named_preset_combo.currentText()
+        self.named_presets = updated
+        self._fill_named_presets(selected)
+        if not self._save_settings():
+            self.named_presets = previous
+            self._fill_named_presets(old_name)
+            QMessageBox.warning(self, "预设未保存", "无法写入客户端设置，已保留原来的预设。")
+            return False
+        return True
+
+    def _prompt_preset_name(self, previous=None):
+        text, ok = QInputDialog.getText(
+            self, "重命名预设" if previous else "另存为声线预设",
+            "预设名称" if previous else "给当前声线取个名称，之后可应用到其他模型。",
+            text=previous or "")
+        if ok:
+            try:
+                return preset_name(text, self.named_presets, previous)
+            except ValueError as exc:
+                QMessageBox.warning(self, "请检查预设名称", str(exc))
+        return None
+
+    def _save_named_preset(self):
+        name = self._prompt_preset_name()
+        if name:
+            self._commit_named_presets({**self.named_presets, name: self._voice_snapshot()}, name)
+
+    def _rename_named_preset(self):
+        old = self.named_preset_combo.currentText()
+        if old not in self.named_presets:
+            return
+        name = self._prompt_preset_name(old)
+        if name and name != old:
+            updated = {name if k == old else k: v for k, v in self.named_presets.items()}
+            self._commit_named_presets(updated, name)
+
+    def _overwrite_named_preset(self):
+        name = self.named_preset_combo.currentText()
+        if name in self.named_presets and QMessageBox.question(
+                self, "更新预设", "用当前主控台参数覆盖「%s」？" % name,
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+            self._commit_named_presets({**self.named_presets, name: self._voice_snapshot()}, name)
+
+    def _delete_named_preset(self):
+        name = self.named_preset_combo.currentText()
+        if name in self.named_presets and QMessageBox.question(
+                self, "删除预设", "删除「%s」？当前模型的参数会保留。" % name,
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+            self._commit_named_presets({k: v for k, v in self.named_presets.items() if k != name}, "")
+
+    def _show_named_preset_menu(self):
+        menu = _style_popup_menu(QMenu(self))
+        menu.addAction("用当前参数更新…").triggered.connect(self._overwrite_named_preset)
+        menu.addAction("重命名…").triggered.connect(self._rename_named_preset)
+        menu.addSeparator()
+        menu.addAction("删除…").triggered.connect(self._delete_named_preset)
+        btn = self.btn_manage_preset
+        menu.exec(btn.mapToGlobal(QPoint(0, btn.height() + 4)))
+        menu.deleteLater()
+
+    def _set_voice_snapshot(self, values, restore_fx=None):
+        # 保留 valueChanged 到文本、引擎、共振峰防抖和索引异步加载的正常路径。
+        # 仅抑制逐项自动记忆，在全部应用完成时保存一次当前模型。
+        guard = self._preset_guard
+        self._preset_guard = True
+        try:
+            for k in VOICE_PRESET_KEYS:
+                if k in values:
+                    self.sliders[k].setValue(values[k])
+            if "clarity" in values:
+                self._restore_clarity(values)
+                self._sync_clarity()
+            if restore_fx is not None:
+                self.fx_rack_page.set_state(restore_fx, silent=True)
+                if self.engine is not None and hasattr(self.engine, "set_fx_rack_state"):
+                    self.engine.set_fx_rack_state(restore_fx)
+        finally:
+            self._preset_guard = guard
+        self._remember_preset()
+        if not self._save_settings():
+            QMessageBox.warning(self, "设置未保存", "参数已在本次会话生效，未能写入客户端设置。")
+        self._update_named_controls()
+
+    def _apply_named_preset(self):
+        name = self.named_preset_combo.currentText()
+        values = self.named_presets.get(name)
+        if not values or not self._can_apply_named_preset():
+            return
+        before = self._voice_snapshot()
+        if any(before[k] != v for k, v in values.items()):
+            rack = getattr(self, "fx_rack_page", None)
+            fx_before = rack.get_state() if rack is not None else None
+            self._set_voice_snapshot(values)
+            fx_after = rack.get_state() if rack is not None else None
+            self._preset_undo = (before, fx_before, fx_after)
+            self._update_named_controls()
+        self.lbl_preset.setText("已应用预设「%s」" % name)
+
+    def _undo_named_preset(self):
+        if self._preset_undo is None or not self._can_apply_named_preset():
+            return
+        before, fx_before, fx_after = self._preset_undo
+        self._preset_undo = None
+        rack = getattr(self, "fx_rack_page", None)
+        # 齿音、EQ 和语音听感会联动挂载模块。撤销时不覆盖后续手动编辑的机架。
+        restore = fx_before if rack is not None and rack.get_state() == fx_after else None
+        self._set_voice_snapshot(before, restore_fx=restore)
+        self.lbl_preset.setText("已恢复应用预设前的参数")
+
+    def _on_clarity_toggled(self, enabled):
+        self._remember_preset()
+        self._schedule_save_settings()
+        self._sync_clarity()
+
+    def _sync_clarity(self):
+        eng = self.engine
+        if eng is None or getattr(self, "_switching_model_ui", False):
+            return
+        if self.running and eng.cfg.pth_path != self._abs_pth():
+            return
+        eng.clarity_enabled = self.chk_clarity.isChecked()
+
+    def _restore_clarity(self, preset):
+        old = self.chk_clarity.blockSignals(True)
+        try:
+            self.chk_clarity.setChecked(bool((preset or {}).get("clarity", False)))
+        finally:
+            self.chk_clarity.blockSignals(old)
+
     def _capture_preset(self, name):
         if not name:
             return
@@ -5484,10 +5887,13 @@ class Studio(QMainWindow):
         }
         if hasattr(self, "index_combo"):
             entry["index"] = self.index_combo.currentText().strip() or "（不使用索引）"
+        if self.chk_clarity.isChecked():
+            entry["clarity"] = True
         self.model_presets[name] = entry
 
     def _apply_preset(self, name):
         preset = self.model_presets.get(name)
+        self._restore_clarity(preset)
         if not preset:
             auto_pitch = _parse_filename_pitch(name)
             if auto_pitch is not None and "pitch" in self.sliders:
@@ -5551,6 +5957,11 @@ class Studio(QMainWindow):
         tag = getattr(self, "lbl_lat_custom", None)
         if tag is not None:
             tag.setVisible(all(cur != vals for _pb, vals in self._lat_presets))
+
+    def _apply_dialogue_preset(self):
+        # 复用滑块的模型预设保存及共振峰防抖，不覆盖设备、缓冲、增益或效果链。
+        for key, value in (("pitch", 13), ("naturalness", 75), ("formant", 85)):
+            self.sliders[key].setValue(value)
 
     def _apply_latency_preset(self, block_cs, xfade_cs, extra_cs, lookahead_cs=4):
         for key, val in (
@@ -5999,9 +6410,7 @@ class Studio(QMainWindow):
         try:
             accepted = dlg.exec() == QDialog.Accepted
             still_busy = bool(getattr(dlg, "has_running_workers", lambda: False)())
-            cache_out = dlg.user_audio_cache()
-            if cache_out is not None:
-                self._calib_cached_audio = cache_out
+            self._calib_cached_audio = dlg.user_audio_cache()
             if accepted:
                 pr, apply_mic = dlg.chosen_preset()
                 if pr is not None:
@@ -6225,6 +6634,7 @@ class Studio(QMainWindow):
         )
 
     def _apply_run_ui(self, running, status_text=None):
+        self._update_named_controls()
         self.btn_start.setEnabled(self.engine is not None)
         self.btn_start.setText("■  停止变声" if running else "▶  开始变声")
         self.btn_start.setObjectName("primaryRunning" if running else "primary")
@@ -6304,6 +6714,9 @@ class Studio(QMainWindow):
             return
 
         self.model_presets = data.get("model_presets") or {}
+        bounds = {k: (s.minimum(), s.maximum()) for k, s in self.sliders.items()}
+        self.named_presets = read_named_presets(data.get("named_presets"), bounds)
+        self._fill_named_presets(str(data.get("selected_named_preset") or ""))
         self.pinned_models = list(data.get("pinned_models") or [])
         self.model_aliases = dict(data.get("model_aliases") or {})
         raw_dirs = data.get("extra_model_dirs") or []
@@ -6338,6 +6751,7 @@ class Studio(QMainWindow):
             self._fill_models()
             set_combo(self.pth_combo, data.get("pth"), True)
             self._current_model = self.pth_combo.currentText().strip()
+            self._restore_clarity(self.model_presets.get(self._current_model))
             saved_idx = data.get("index")
             if saved_idx:
                 self._set_index_combo_text(saved_idx)
@@ -6346,12 +6760,23 @@ class Studio(QMainWindow):
             self._on_index_changed(self.index_combo.currentText(), from_model_switch=True)
         finally:
             self._preset_guard = False
+        routes = data.get("asio_routes")
+        self._asio_routes = routes if isinstance(routes, dict) else {}
+        host = str(data.get("host") or "").strip()
+        if host.upper() == "ASIO":
+            host = next((self.host_combo.itemText(i) for i in range(self.host_combo.count())
+                         if self.host_combo.itemText(i).strip().upper() == "ASIO"), "ASIO")
+            if self.host_combo.findText(host) < 0:
+                self.host_combo.addItem(host)
+        saved_asio = data.get("input") if host.upper() == "ASIO" else ""
+        self._asio_last_device = str(saved_asio or data.get("asio_last_device") or "")
         prev_host = self.host_combo.currentText()
-        set_combo(self.host_combo, data.get("host"), False)
-        if self.host_combo.currentText() != prev_host:
+        set_combo(self.host_combo, host, False)
+        if self.host_combo.currentText() == prev_host and self._is_asio_host():
             self._fill_devices()
-        set_combo(self.in_combo, data.get("input"), True)
-        set_combo(self.out_combo, data.get("output"), True)
+        if not self._is_asio_host():
+            set_combo(self.in_combo, data.get("input"), True)
+            set_combo(self.out_combo, data.get("output"), True)
         if hasattr(self, "monitor_combo"):
             self.monitor_combo.blockSignals(True)
             self._set_monitor_device(data.get("monitor_device"))
@@ -6463,8 +6888,11 @@ class Studio(QMainWindow):
             "pth": self.pth_combo.currentText(),
             "index": self.index_combo.currentText(),
             "host": self.host_combo.currentText(),
+            "enable_asio": self.chk_asio.isChecked(),
             "input": self.in_combo.currentText(),
             "output": self.out_combo.currentText(),
+            "asio_last_device": self._asio_last_device,
+            "asio_routes": self._asio_routes,
             "monitor_device": self._get_monitor_device(),
             "live_monitor": self.chk_live_monitor.isChecked() if hasattr(self, "chk_live_monitor") else False,
             "monitor_volume": self.sl_mon_vol.value() if hasattr(self, "sl_mon_vol") else 100,
@@ -6488,6 +6916,8 @@ class Studio(QMainWindow):
             "cuda_graph_enabled": bool(getattr(self, "_cuda_graph_pref", True)),
             "sliders": {k: s.value() for k, s in self.sliders.items()},
             "model_presets": self.model_presets,
+            "named_presets": self.named_presets,
+            "selected_named_preset": self.named_preset_combo.currentText(),
             "pinned_models": self.pinned_models,
             "model_aliases": self.model_aliases,
             "extra_model_dirs": list(self.extra_model_dirs),
@@ -6513,6 +6943,7 @@ class Studio(QMainWindow):
                 except OSError:
                     LOGGER.exception("failed to create settings backup")
             os.replace(tmp, SETTINGS_PATH)
+            return True
         except Exception as exc:  # noqa: BLE001
             self.append_log("保存设置失败：%s" % exc)
             try:
@@ -6523,17 +6954,24 @@ class Studio(QMainWindow):
                 os.remove(tmp)
             except OSError:
                 pass
+            return False
 
     def _collect_values(self):
         eng = self._ensure_engine()
         v = dict(vars(eng.cfg))
+        asio = self._is_asio_host()
+        mic = self.asio_in_combo.currentData() if asio else 0
+        out = self.asio_out_combo.currentData() if asio else (0, True)
         v.update({
             "pth_path": self._abs_pth(),
             "index_path": self._abs_index(),
             "sg_hostapi": self.host_combo.currentText(),
-            "sg_wasapi_exclusive": self.chk_wasapi.isChecked(),
+            "sg_wasapi_exclusive": self.chk_wasapi.isChecked() and not asio,
             "sg_input_device": self.in_combo.currentText(),
             "sg_output_device": self.out_combo.currentText(),
+            "asio_input_channel": mic if mic is not None else -1,
+            "asio_output_channel": out[0] if out else -1,
+            "asio_output_stereo": out[1] if out else False,
             "sr_model": self.rb_sr_model.isChecked(),
             "sr_device": self.rb_sr_dev.isChecked(),
             "threhold": self.sliders["threhold"].value(),
@@ -6567,7 +7005,13 @@ class Studio(QMainWindow):
             return
         eng = self._ensure_engine()
         values = self._collect_values()
+        if self._is_asio_host() and not self._asio_route_ready():
+            self._switch_page(2)
+            self._update_sr_health()
+            self.append_log(self.lbl_sr_health.text())
+            return
         eng.deesser_amount = values["deess"]
+        eng.clarity_enabled = self.chk_clarity.isChecked()
         eng.set_scope(True)
         eng.set_function("im" if self.rb_monitor.isChecked() else "vc")
         if hasattr(eng, "set_muted"):
@@ -6597,6 +7041,9 @@ class Studio(QMainWindow):
         self.btn_start.setEnabled(False)
         self.btn_start.setText("正在启动…")
         self._starting = True
+        self._update_named_controls()
+        # 工作线程会重建 PortAudio 设备表，期间不能从 UI 并发枚举或打开监听。
+        self._routing_card.setEnabled(False)
         w = EngineWorker(eng, values, parent=self)
         w.log.connect(self.append_log)
         w.ready.connect(self._on_ready)
@@ -6608,7 +7055,10 @@ class Studio(QMainWindow):
 
     def _on_ready(self):
         self._starting = False
+        self._routing_card.setEnabled(True)
         self.running = True
+        if self._active_route and self._active_route[0].strip().upper() == "ASIO":
+            self.lbl_sr.setText("实际采样率: %d Hz" % self.engine.cfg.samplerate)
         self._last_scope_seq = -1
         self._in_rms_q = []
         self._out_rms_q = []
@@ -6620,6 +7070,7 @@ class Studio(QMainWindow):
 
     def _on_failed(self, message):
         self._starting = False
+        self._routing_card.setEnabled(True)
         self.running = False
         self._active_route = None
         self._apply_run_ui(False, "● 启动失败")
@@ -6648,6 +7099,7 @@ class Studio(QMainWindow):
         self.wave_in.clear()
         self.running = False
         self._active_route = None
+        self._update_sr_health()
         if hasattr(self, "lbl_dev_restart"):
             self.lbl_dev_restart.setVisible(False)
         self._last_delay_ms = 0
@@ -6686,7 +7138,7 @@ class Studio(QMainWindow):
                 self._apply_run_ui(False, "● 设备已断开")
                 self.refresh_devices()
                 return
-            import sounddevice as sd
+            from tools.audio_backend import sd
             apis = sd.query_hostapis()
             api = next((a for a in apis if a.get("name") == host_name), None)
             if api is None:

@@ -36,11 +36,12 @@ class CalibRecordWorker(QThread):
     finished_ok = Signal(object, int)
     failed = Signal(str)
 
-    def __init__(self, duration_sec, hostapi, device_name, parent=None):
+    def __init__(self, duration_sec, hostapi, device_name, parent=None, asio_input_channel=None):
         super().__init__(parent)
         self.duration_sec = float(duration_sec)
         self.hostapi = hostapi
         self.device_name = device_name
+        self.asio_input_channel = asio_input_channel
         self._stop_ev = threading.Event()
 
     def request_stop(self):
@@ -52,6 +53,7 @@ class CalibRecordWorker(QThread):
                 duration_sec=self.duration_sec,
                 hostapi_name=self.hostapi,
                 device_name=self.device_name,
+                asio_input_channel=self.asio_input_channel,
                 on_level=lambda r, t: self.level.emit(float(r), float(t)),
                 stop_event=self._stop_ev,
             )
@@ -204,7 +206,8 @@ class CalibrationDialog(QDialog):
 
     _play_done = Signal(str, str)
 
-    def __init__(self, studio, pth_path, index_path, model_display, category="", dark=False, cached_user=None):
+    def __init__(self, studio, pth_path, index_path, model_display, category="", dark=False,
+                 cached_user=None, cache_root=None):
         super().__init__(studio)
         self._play_done.connect(self._on_play_finished)
         self.studio = studio
@@ -222,6 +225,9 @@ class CalibrationDialog(QDialog):
         self._user_sr = 48000
         self._user_label = ""
         self._ref_path = ""
+        self._ref_invalid = False
+        install_dir = getattr(studio, "_app_install_dir", lambda: "")() or os.path.dirname(os.path.dirname(__file__))
+        self._store = cal.CalibrationStore(install_dir, pth_path, cache_root)
         self._result = None
         self._selected_id = "rec"
         self._playing_key = ""
@@ -289,6 +295,20 @@ class CalibrationDialog(QDialog):
         self._build_action_bar()
         self._build_step3_results()
         self._build_footer(slay)
+        self._restore_inputs(cached_user)
+        self.chk_keep_dry.toggled.connect(self._keep_dry_changed)
+        self._sync_controls()
+        self.resize(self.width(), 550)
+
+    def _restore_inputs(self, cached_user):
+        try:
+            saved = self._store.load_dry()
+            if saved is not None:
+                self.chk_keep_dry.setChecked(True)
+                if not cached_user:
+                    cached_user = (*saved, "✓ 已恢复本地干声（%.1f 秒）" % (saved[0].size / saved[1]))
+        except (OSError, RuntimeError, ValueError):
+            self.lbl_rec_stat.setText("本地干声无法读取，请清除后重新录制")
         if cached_user and cached_user[0] is not None and np.asarray(cached_user[0]).size > 0:
             self._user_wav = cached_user[0]
             self._user_sr = int(cached_user[1])
@@ -299,8 +319,12 @@ class CalibrationDialog(QDialog):
             )
             self.btn_rec.setText("●  重新录制 6 秒")
             self.lbl_prog.setText("已沿用上次录制的干声，一键点击「开始声线校准」即可对比当前模型")
-        self._sync_controls()
-        self.resize(self.width(), 490)
+        try:
+            path = self._store.load_reference()
+        except (OSError, ValueError):
+            self._show_reference("", invalid=True)
+        else:
+            self._show_reference(path)
 
     def user_audio_cache(self):
         if self._user_wav is None or np.asarray(self._user_wav).size == 0:
@@ -339,6 +363,8 @@ class CalibrationDialog(QDialog):
         t.setStyleSheet("font-size: 12.5px; font-weight: 700;")
         self.lbl_rec_stat = QLabel("先保持 1 秒安静测底噪，再自然朗读下方句子")
         self.lbl_rec_stat.setObjectName("sectionHint")
+        self.lbl_rec_stat.setTextFormat(Qt.PlainText)
+        self.lbl_rec_stat.setWordWrap(True)
         top.addWidget(t)
         top.addWidget(self.lbl_rec_stat, 1)
         lay.addLayout(top)
@@ -391,6 +417,21 @@ class CalibrationDialog(QDialog):
         row.addWidget(self.btn_imp_user)
         row.addStretch(1)
         lay.addLayout(row)
+        keep = QHBoxLayout()
+        self.chk_keep_dry = QCheckBox("重启后保留干声")
+        self.chk_keep_dry.setToolTip("只在本机保存最近一次干声。取消勾选后删除本地副本，当前会话仍可复用。")
+        keep.addWidget(self.chk_keep_dry)
+        note = QLabel("勾选后仅存本机，最多 7 秒，可跨模型复用")
+        note.setObjectName("sectionHint")
+        keep.addWidget(note)
+        keep.addStretch(1)
+        self.btn_clear_dry = QPushButton("清除干声")
+        self.btn_clear_dry.setObjectName("ghost")
+        self.btn_clear_dry.setCursor(Qt.PointingHandCursor)
+        self.btn_clear_dry.setToolTip("清除本次会话和本机保存的干声，不删除导入的原文件")
+        self.btn_clear_dry.clicked.connect(self._clear_dry)
+        keep.addWidget(self.btn_clear_dry)
+        lay.addLayout(keep)
         self._body.addWidget(box)
 
     def _build_step2_ref(self):
@@ -404,7 +445,7 @@ class CalibrationDialog(QDialog):
         top.setSpacing(8)
         t = QLabel("② 模型原声参考")
         t.setStyleSheet("font-size: 12.5px; font-weight: 700;")
-        badge = QLabel("可选 · 拖入更精准")
+        badge = QLabel("可选 · 按模型记住路径")
         badge.setObjectName("calibBadge")
         top.addWidget(t)
         top.addWidget(badge)
@@ -431,8 +472,9 @@ class CalibrationDialog(QDialog):
         top.addWidget(self.btn_clr_ref)
         lay.addLayout(top)
 
-        self.lbl_ref_info = QLabel("拖入 3–10 秒该角色/原主人的清晰干声（WAV/MP3/FLAC/MP4）可精确对齐音调与声线粗细；留空则使用下方目标声线自探测")
+        self.lbl_ref_info = QLabel()
         self.lbl_ref_info.setObjectName("sectionHint")
+        self.lbl_ref_info.setTextFormat(Qt.PlainText)
         self.lbl_ref_info.setWordWrap(True)
         lay.addWidget(self.lbl_ref_info)
 
@@ -594,10 +636,12 @@ class CalibrationDialog(QDialog):
         has_user = self._user_wav is not None and np.asarray(self._user_wav).size > 0
         self.btn_rec.setEnabled(not run_busy)
         self.btn_imp_user.setEnabled((not rec_busy) and (not run_busy))
+        self.chk_keep_dry.setEnabled(not rec_busy and not run_busy)
+        self.btn_clear_dry.setEnabled(not rec_busy and not run_busy)
         self.btn_pick_ref.setEnabled(not run_busy)
         self.btn_clr_ref.setEnabled(not run_busy)
         self.btn_play_dry.setEnabled(has_user and (not rec_busy))
-        self.btn_run.setEnabled(has_user and (not rec_busy) and (not run_busy))
+        self.btn_run.setEnabled(has_user and not rec_busy and not run_busy and not self._ref_invalid)
         self.btn_apply.setEnabled(self._result is not None and (not run_busy))
 
     def _toggle_record(self):
@@ -607,7 +651,18 @@ class CalibrationDialog(QDialog):
         self._stop_playback()
         host = self.studio.host_combo.currentText() if hasattr(self.studio, "host_combo") else ""
         inp = self.studio.in_combo.currentText() if hasattr(self.studio, "in_combo") else ""
-        w = CalibRecordWorker(6.0, host, inp, parent=self)
+        channel = None
+        if host.strip().upper() == "ASIO":
+            # 只在 UI 线程读取当前选择，避免录音线程接触 Qt 控件。
+            try:
+                values = self.studio._collect_values()
+                channel = values["asio_input_channel"]
+                if not inp or values["sg_output_device"] != inp or values["sg_input_device"] != inp:
+                    raise ValueError("请选择同一 ASIO 驱动的输入和输出")
+            except Exception as exc:
+                self.lbl_rec_stat.setText("ASIO 录音设置不可用（%s）" % exc)
+                return
+        w = CalibRecordWorker(6.0, host, inp, parent=self, asio_input_channel=channel)
         w.level.connect(self._on_rec_level)
         w.finished_ok.connect(self._on_rec_done)
         w.failed.connect(self._on_rec_failed)
@@ -637,21 +692,74 @@ class CalibrationDialog(QDialog):
         if hasattr(self.wave_pill, "clear"):
             self.wave_pill.clear()
 
-    def _invalidate_preview_cache(self, clear_dry=False, clear_ref=False):
-        if self._result is None:
-            return
-        if clear_dry:
-            self._result["user_dry_audio"] = None
-        if clear_ref:
-            self._result["ref_preview_audio"] = None
+    def _discard_results(self):
+        self._result = None
+        self.res_box.hide()
+        self._clear_preset_cards()
+        self.prog_bar.setValue(0)
+        self.btn_apply.setEnabled(False)
+        if self._user_wav is not None:
+            self.lbl_prog.setText("干声已就绪，可开始校准")
+
+    def _remove_dry_copy(self):
+        try:
+            self._store.clear_dry()
+        except OSError:
+            self.lbl_rec_stat.setText("本地干声未能删除，请检查文件权限后再点「清除干声」")
+            return False
+        return True
+
+    def _set_keep_checked(self, checked):
+        # 仅反映本机保存状态。只有用户主动取消勾选时才删除已有副本。
+        old = self.chk_keep_dry.blockSignals(True)
+        self.chk_keep_dry.setChecked(checked)
+        self.chk_keep_dry.blockSignals(old)
+
+    def _save_dry_if_enabled(self):
+        if not self.chk_keep_dry.isChecked() or self._user_wav is None:
+            return False
+        try:
+            self._store.save_dry(self._user_wav, self._user_sr)
+        except (OSError, RuntimeError, ValueError):
+            saved = os.path.isfile(self._store.dry_path)
+            self._set_keep_checked(saved)
+            self.lbl_rec_stat.setText(
+                "本次干声未保存，本机仍保留上次副本，可点「清除干声」删除" if saved
+                else "本次干声未保存，仅在当前会话可用，请检查文件权限后重试"
+            )
+            return False
+        return True
+
+    def _keep_dry_changed(self, enabled):
+        if enabled:
+            if self._save_dry_if_enabled():
+                self.lbl_rec_stat.setText("已保存本地干声，重启后可直接复用")
+        elif not self._remove_dry_copy():
+            self._set_keep_checked(True)
+        elif self._user_wav is not None:
+            self.lbl_rec_stat.setText("已删除本地干声，当前会话仍可复用")
+
+    def _clear_dry(self):
+        self._stop_playback()
+        self._user_wav = None
+        self._user_label = ""
+        self._discard_results()
+        self.lbl_prog.setText("请录制或导入干声")
+        self.btn_rec.setText("●  录制 6 秒干声")
+        if self._remove_dry_copy():
+            self._set_keep_checked(False)
+            self.lbl_rec_stat.setText("已清除干声，可重新录制或导入")
+        self._sync_controls()
 
     def _on_rec_done(self, wav, sr):
+        if getattr(self, "_closing", False):
+            return
         self._rec_busy = False
         self._reset_rec_btn()
         self._stop_playback()
         self._user_wav = wav
         self._user_sr = int(sr)
-        self._invalidate_preview_cache(clear_dry=True)
+        self._discard_results()
         dur = wav.size / float(max(1, sr))
         mic = cal.analyze_mic_levels(wav, sr)
         if mic["has_speech"]:
@@ -667,6 +775,7 @@ class CalibrationDialog(QDialog):
         else:
             self._user_label = "⚠ 上次录音 %.1f 秒但声音偏小，建议重录" % dur
             self.lbl_rec_stat.setText("⚠ 录音 %.1f 秒但声音偏小，建议靠近麦克风重录" % dur)
+        self._save_dry_if_enabled()
         self._sync_controls()
 
     def _on_rec_failed(self, err):
@@ -685,7 +794,7 @@ class CalibrationDialog(QDialog):
             wav, sr = cal.load_audio_mono(p, target_sr=48000, rvc_dir=rvc_dir)
             self._user_wav = wav
             self._user_sr = sr
-            self._invalidate_preview_cache(clear_dry=True)
+            self._discard_results()
             dur = wav.size / float(sr)
             mic = cal.analyze_mic_levels(wav, sr)
             self._user_label = "✓ 已沿用导入干声 %s（%.1f 秒）" % (os.path.basename(p), dur)
@@ -694,6 +803,7 @@ class CalibrationDialog(QDialog):
                 % (os.path.basename(p), dur, mic["noise_floor_db"])
             )
             self.lbl_prog.setText("干声已就绪，点击「开始声线校准」即可分析推荐参数")
+            self._save_dry_if_enabled()
         except Exception as exc:
             self.lbl_rec_stat.setText("导入失败：%s" % exc)
         self._sync_controls()
@@ -705,24 +815,49 @@ class CalibrationDialog(QDialog):
             self._set_ref_path(p)
 
     def _set_ref_path(self, path):
+        if self._run_busy:
+            return
         self._stop_playback()
-        self._ref_path = (path or "").strip()
-        self._invalidate_preview_cache(clear_ref=True)
-        has_ref = bool(self._ref_path and os.path.isfile(self._ref_path))
-        self.btn_play_ref.setVisible(has_ref)
-        self.btn_clr_ref.setVisible(has_ref)
-        self.hint_row_w.setVisible(not has_ref)
-        if has_ref:
-            self.lbl_ref_info.setText("✓ 精准对比模式：%s（将对齐原声音高、声道共振峰、高频与齿音）" % os.path.basename(self._ref_path))
-            self.lbl_ref_info.setToolTip(self._ref_path)
-        else:
-            self._ref_path = ""
-            self.lbl_ref_info.setText("拖入 3–10 秒该角色/原主人的清晰干声（WAV/MP3/FLAC/MP4）可精确对齐音调与声线粗细；留空则使用下方目标声线自探测")
-            self.lbl_ref_info.setToolTip("")
+        self._discard_results()
+        path = os.path.abspath(path) if path else ""
+        self._show_reference(path)
+        try:
+            self._store.save_reference(path)
+        except (OSError, ValueError):
+            if self._ref_invalid:
+                self.lbl_ref_info.setText("参考文件已失效，本机记录未更新，请重新选择或清除")
+            elif path:
+                self.lbl_ref_info.setText("本次使用 %s，本机记录未更新，请检查权限后重新选择" % os.path.basename(path))
+            else:
+                self.lbl_ref_info.setText("本次已切换到无参考模式，本机记录未删除，请检查权限后再点「清除」")
+                self.btn_clr_ref.setVisible(True)
+        self._sync_controls()
 
+    def _show_reference(self, path, invalid=False):
+        has_ref = bool(path and os.path.isfile(path))
+        self._ref_invalid = invalid or (bool(path) and not has_ref)
+        self._ref_path = path if has_ref else ""
+        self.btn_play_ref.setVisible(has_ref)
+        self.btn_clr_ref.setVisible(has_ref or self._ref_invalid)
+        self.hint_row_w.setVisible(not has_ref and not self._ref_invalid)
+        self.lbl_ref_info.setToolTip(path)
+        if self._ref_invalid:
+            self.lbl_ref_info.setText("参考文件已失效，请重新选择或点「清除」改用无参考模式")
+        elif has_ref:
+            self.lbl_ref_info.setText("✓ %s（仅保存路径，清除记录不会删除源文件）" % os.path.basename(path))
+        else:
+            self.lbl_ref_info.setText("拖入 3–10 秒清晰参考音频以对齐音调与声线粗细。留空则按下方目标声线自探测。")
+
+    def _reference_ready(self):
+        if self._ref_path and not os.path.isfile(self._ref_path):
+            self._stop_playback()
+            self._discard_results()
+            self._show_reference(self._ref_path)
+            self._sync_controls()
+        return not self._ref_invalid
 
     def _start_calibration(self):
-        if self._user_wav is None or self._run_busy:
+        if self._user_wav is None or self._run_busy or not self._reference_ready():
             return
         self._stop_playback()
         self.prog_bar.setValue(3)
@@ -785,12 +920,7 @@ class CalibrationDialog(QDialog):
         lv.setText("底噪 %.0f dB · SNR %.0f dB" % (mic["noise_floor_db"], mic["snr_db"]))
         ls.setText("建议门限 %d dB · 增益 %d%%" % (mic["threhold"], mic["input_gain"]))
 
-        while self.cards_lay.count():
-            it = self.cards_lay.takeAt(0)
-            if it.widget() is not None:
-                it.widget().deleteLater()
-        self._preset_cards.clear()
-        self._preset_play_btns.clear()
+        self._clear_preset_cards()
 
         for pr in res["presets"]:
             pid = pr["id"]
@@ -852,6 +982,14 @@ class CalibrationDialog(QDialog):
         self._recenter()
         QTimer.singleShot(0, lambda: self._scroll.verticalScrollBar().setValue(self._scroll.verticalScrollBar().maximum()))
 
+    def _clear_preset_cards(self):
+        while self.cards_lay.count():
+            it = self.cards_lay.takeAt(0)
+            if it.widget() is not None:
+                it.widget().deleteLater()
+        self._preset_cards.clear()
+        self._preset_play_btns.clear()
+
     def _select_preset(self, pid):
         self._selected_id = pid
         for k, box in self._preset_cards.items():
@@ -872,6 +1010,8 @@ class CalibrationDialog(QDialog):
         self._update_play_buttons()
         mon = self.studio._get_monitor_device() if hasattr(self.studio, "_get_monitor_device") else ""
         host = self.studio.host_combo.currentText() if hasattr(self.studio, "host_combo") else ""
+        if host.strip().upper() == "ASIO":
+            host = ""  # 校准回放沿用引擎的非 ASIO 监听候选，避免占用录音驱动。
         excl = self.studio.out_combo.currentText() if hasattr(self.studio, "out_combo") else ""
 
         def _done(err=""):
@@ -922,10 +1062,10 @@ class CalibrationDialog(QDialog):
             self._play_clip("dry", self._user_wav, self._user_sr)
 
     def _play_ref_audio(self):
+        if not self._reference_ready() or not self._ref_path:
+            return
         if self._result is not None and self._result.get("ref_preview_audio") is not None:
             self._play_clip("ref", self._result["ref_preview_audio"], self._result["sr"])
-            return
-        if not self._ref_path or not os.path.isfile(self._ref_path):
             return
         try:
             rvc_dir = getattr(self.studio, "_app_install_dir", lambda: "")()

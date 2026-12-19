@@ -10,6 +10,7 @@
    - Flow 滑动一致隐变量噪声（cache_noise_z）+ HiFiGAN 右前瞻上下文解码（dec_right_pad）
 """
 import contextlib
+from contextvars import ContextVar
 import importlib
 import inspect
 import math
@@ -109,6 +110,34 @@ def load_hubert_model(device, is_half=False):
     model.eval()
     model._rvc_hubert_backend = "fairseq"
     return model
+
+
+def _restore_legacy_hubert_norm(model, model_dir):
+    """老 Transformers 的位置卷积仍用 weight_g/v，可能忽略新版权重的 original0/1。"""
+    encoder = getattr(model, "encoder", None)
+    conv = getattr(getattr(encoder, "pos_conv_embed", None), "conv", None)
+    if not (hasattr(conv, "weight_g") and hasattr(conv, "weight_v")):
+        return
+    # 只在初次加载老式卷积时读取上游的本地单文件权重，避免覆盖其他格式的模型。
+    path = os.path.join(model_dir, "pytorch_model.bin")
+    if not os.path.isfile(path) or os.path.isfile(os.path.join(model_dir, "model.safetensors")):
+        return
+    loader = _TORCH_ORIG_LOAD or torch.load
+    if "weights_only" not in inspect.signature(loader).parameters:
+        return
+    state = loader(path, map_location="cpu", weights_only=True)
+    prefix = "encoder.pos_conv_embed.conv."
+    if prefix + "weight_g" in state or prefix + "weight_v" in state:
+        return
+    g, v = (state.get(prefix + "parametrizations.weight.original%d" % i) for i in (0, 1))
+    if g is None and v is None:
+        return
+    for src, dst in ((g, conv.weight_g), (v, conv.weight_v)):
+        if not torch.is_tensor(src) or src.shape != dst.shape or not torch.isfinite(src).all():
+            raise RuntimeError("HuBERT 位置卷积权重不兼容，请核对底座和 Transformers 版本")
+    with torch.no_grad():
+        conv.weight_g.copy_(g)
+        conv.weight_v.copy_(v)
 
 
 def extract_hubert_features(model, source, version, padding_mask=None):
@@ -223,6 +252,32 @@ def _diagnose_rvc_load_error(pth_path, device, hubert_missing=False):
     return "模型加载失败，请检查 .pth 文件是否完整：%s" % p
 
 
+# 上游 dec.forward 没有相位参数。仅在解码期间传递显式 CUDA Graph 输入，
+# 不在共享模型上保存状态，也不影响其他线程的离线推理。
+_sine_context = ContextVar("rvc_sine_context", default=(None, None, None))
+
+
+def _seam_phase(previous, f0, left, length, shift):
+    """以重叠区中心为锚点（单位为周），抵消滑窗重估左侧 F0 引入的相位差。"""
+    anchor = left + max(0, length - shift) // 2
+    before = f0[:, :anchor].sum(dim=1, keepdim=True) * 0.01
+    advance = f0[:, anchor:anchor + shift].sum(dim=1, keepdim=True) * 0.01
+    start = (previous - before).remainder(1.0)
+    return start, (previous + advance).remainder(1.0)
+
+
+def _stretch_time(x, size, inverse, samples_per_frame=1):
+    """解码器特征和逐采样激励共用同一时基，origin 以解码帧为单位。"""
+    pos = torch.arange(size, device=x.device, dtype=torch.float32)
+    if isinstance(inverse, tuple):
+        inverse, origin = inverse
+        pos = pos - origin * samples_per_frame
+    pos = ((pos + 0.5) * inverse - 0.5).clamp(0, x.shape[-1] - 1)
+    lo = pos.long()
+    hi = (lo + 1).clamp_max(x.shape[-1] - 1)
+    return torch.lerp(x.index_select(-1, lo), x.index_select(-1, hi), (pos - lo).to(x.dtype))
+
+
 def _patch_sinegen_hifi(sin_gen):
     """运行时为上游 SineGen 实例注入泛音锁相与 10 ms 线性平滑 U/V 过渡（幂等）。"""
     if sin_gen is None or getattr(sin_gen, "_rvc_hifi_patched", False):
@@ -264,7 +319,11 @@ def _patch_sinegen_hifi(sin_gen):
             tmp_over_one_idx = (tmp_over_one[:, 1:, :] - tmp_over_one[:, :-1, :]) < 0
             cumsum_shift = torch.zeros_like(rad_values)
             cumsum_shift[:, 1:, :] = tmp_over_one_idx * -1.0
-            sine_waves = torch.sin(torch.cumsum(rad_values + cumsum_shift, dim=1) * 2 * torch.pi)
+            cycles = torch.cumsum(rad_values + cumsum_shift, dim=1)
+            phase, inverse, frames = _sine_context.get()
+            if phase is not None:
+                cycles = cycles + phase.unsqueeze(-1) * harm_m
+            sine_waves = torch.sin(cycles * 2 * torch.pi)
             sine_waves = sine_waves * self.sine_amp
             uv = self._f02uv(f0_t)
             if getattr(self, "smooth_uv", True) and uv.shape[1] > 1:
@@ -286,6 +345,9 @@ def _patch_sinegen_hifi(sin_gen):
                 base_n = tbl.repeat(reps)[:need].view(sine_waves.shape)
             noise = noise_amp * base_n
             sine_waves = sine_waves * uv + noise
+            if inverse is not None:
+                # 上游 SourceModule 只消费第一项，UV 和噪声在原时基上已混合。
+                sine_waves = _stretch_time(sine_waves.transpose(1, 2), frames * upp, inverse, upp).transpose(1, 2)
         return sine_waves, uv, noise
 
     sin_gen.forward = types.MethodType(_hifi_forward, sin_gen)
@@ -315,6 +377,7 @@ def _patch_net_g_hifi(net_g, if_f0=1):
     except Exception:
         _dec_params = {}
     _dec_has_n_res = ("n_res" in _dec_params)
+    net_g._rvc_can_warp = _dec_has_n_res and sin_gen is not None and hasattr(net_g.dec, "upp")
     _dec_nres_tensor = (
         _dec_has_n_res
         and _dec_params["n_res"].annotation is not inspect._empty
@@ -338,6 +401,7 @@ def _patch_net_g_hifi(net_g, if_f0=1):
         self, phone, phone_lengths, pitch, nsff0, sid, with_f0,
         skip_head=None, return_length=None, return_length2=None,
         noise_z=None, dec_left_pad=0, dec_right_pad=0, n_res_override=None,
+        phase=None, inverse=None,
     ):
         g = self.emb_g(sid).unsqueeze(-1)
         noise_scale = float(getattr(self, "noise_scale", 0.66666))
@@ -365,7 +429,10 @@ def _patch_net_g_hifi(net_g, if_f0=1):
             if with_f0:
                 nsff0 = nsff0[:, head - lpad : head + length + rpad]
             rl2 = int(return_length2.item()) if isinstance(return_length2, torch.Tensor) else int(return_length2 or length)
-            if lpad > 0 or rpad > 0:
+            if inverse is not None:
+                # 与激励信号采用同一时基，整帧解码后在图外精确到采样点裁切。
+                n_res_dec = int(n_res_override)
+            elif lpad > 0 or rpad > 0:
                 n_res_dec = int(n_res_override) if n_res_override else (
                     int(math.ceil(rl2 * dec_len / float(length))) if rl2 != length else dec_len
                 )
@@ -384,10 +451,17 @@ def _patch_net_g_hifi(net_g, if_f0=1):
             z = self.flow(z_p, x_mask, g=g, reverse=True)
             n_res_dec = return_length2
         if with_f0:
-            if _dec_has_n_res:
-                o = self.dec(z * x_mask, nsff0, g=g, n_res=_wrap_int(n_res_dec, _dec_nres_tensor))
-            else:
-                o = self.dec(z * x_mask, nsff0, g=g)
+            dec_input = z * x_mask
+            if inverse is not None:
+                dec_input = _stretch_time(dec_input, n_res_dec, inverse)
+            token = _sine_context.set((phase, inverse, n_res_dec))
+            try:
+                if _dec_has_n_res:
+                    o = self.dec(dec_input, nsff0, g=g, n_res=_wrap_int(n_res_dec, _dec_nres_tensor))
+                else:
+                    o = self.dec(dec_input, nsff0, g=g)
+            finally:
+                _sine_context.reset(token)
         else:
             if _dec_has_n_res:
                 o = self.dec(z * x_mask, g=g, n_res=_wrap_int(n_res_dec, _dec_nres_tensor))
@@ -409,9 +483,11 @@ def _patch_net_g_hifi(net_g, if_f0=1):
             self, phone, phone_lengths, pitch, nsff0, sid,
             skip_head=None, return_length=None, return_length2=None,
             noise_z=None, dec_left_pad=0, dec_right_pad=0, n_res_override=None,
+            phase=None, inverse=None,
         ):
             return _hifi_infer_core(
                 self, phone, phone_lengths, pitch, nsff0, sid, True,
+                phase=phase, inverse=inverse,
                 skip_head=skip_head, return_length=return_length, return_length2=return_length2,
                 noise_z=noise_z, dec_left_pad=dec_left_pad, dec_right_pad=dec_right_pad, n_res_override=n_res_override,
             )
@@ -578,6 +654,28 @@ def load_index_bundle(index_path, device, max_gpu_bytes=GPU_INDEX_MAX_BYTES):
     return bundle
 
 
+def _speech_inflection(semi, voiced, strength):
+    """只根据已出现的音高走势调整重音，保持清音间隙和稳定长音。"""
+    # 连续浊音内分别估计 30 ms 和 160 ms 趋势，跨停顿不借用上个音节。
+    # 用前缀和计算变长窗口，左端截在最近一次清音之后。
+    pos = np.flatnonzero(voiced)
+    starts = np.maximum.accumulate(np.where(np.diff(pos, prepend=-2) > 1, np.arange(pos.size), 0))
+    end = np.arange(1, pos.size + 1)
+    acc = np.empty(pos.size + 1, dtype=np.float64)
+    acc[0] = 0.0
+    np.cumsum(semi, dtype=np.float64, out=acc[1:])
+
+    def local_mean(n):
+        left = np.maximum(starts, end - n)
+        return (acc[1:] - acc[left]) / (end - left)
+
+    motion = local_mean(3) - local_mean(16)
+    # 不放大孤立跳音，下降段的幅度小于上扬段，避免句尾进一步下坠。
+    trust = np.clip((5.0 - np.abs(motion)) / 2.0, 0.0, 1.0)
+    lift = np.tanh(motion / 1.8) * np.where(motion > 0.0, 0.95, 0.35)
+    return semi + (strength * trust * lift).astype(np.float32)
+
+
 class FastRVC(rvc_for_realtime.RVC):
     """继承上游 RVC：GPU FP16 索引 + 中文路径 + RMVPE 置信度门控 + 高音质运行时热补丁。"""
 
@@ -682,6 +780,11 @@ class FastRVC(rvc_for_realtime.RVC):
                     pth_path, config.device, hubert_missing=getattr(self, "model", None) is None,
                 )
             )
+        if _HAS_INFER_HUBERT and self.model is not getattr(last_rvc, "model", None):
+            from infer import hubert
+            model_dir = getattr(hubert, "HUBERT_MODEL_PATH", None)
+            if model_dir:
+                _restore_legacy_hubert_norm(self.model, model_dir)
         # 补齐老版 tools.rvc_for_realtime.RVC 可能缺失的属性，统一张量类型的 pitch 缓存
         if not hasattr(self, "formant_shift"):
             self.formant_shift = float(getattr(self, "formant", formant) or 0.0)
@@ -736,6 +839,8 @@ class FastRVC(rvc_for_realtime.RVC):
         self.cache_noise_z = self._noise_ring[:, :, :_FLOW_NOISE_PAD]
         # 缓存常驻 GPU 常量张量，消除每块 CPU->GPU 拷贝与隐式同步
         self._sid_tensor = torch.zeros(1, device=self.device, dtype=torch.long)
+        self._warp_offset = 0
+        self._phase_anchor = torch.zeros((1, 1), device=self.device, dtype=torch.float32)
         self._plen_cache = {}
 
         rate = float(index_rate or 0.0)
@@ -982,6 +1087,9 @@ class FastRVC(rvc_for_realtime.RVC):
                 a = semi[hi] - edge_semi
                 semi[hi] = semi[hi] - 0.42 * (a * a) / (a + 2.5)
 
+        if up > 4.5 and amt > 0.5:
+            strength = min(1.0, (up - 4.5) / 4.0) * min(1.0, (amt - 0.5) * 3.0)
+            semi = _speech_inflection(semi, voiced, strength)
         out[voiced] = np.clip(np.power(2.0, semi / 12.0), 50.0, 1080.0).astype(np.float32)
         return out
 
@@ -1089,6 +1197,8 @@ class FastRVC(rvc_for_realtime.RVC):
     def reset_flow_noise(self):
         """刷新 Flow 隐变量环形白噪表与动态统计状态（避免预热正弦波污染首句声线）。"""
         self._f0_ema_semi = None
+        self._warp_offset = 0
+        self._phase_anchor.zero_()
         self._active_rms_ema = None
         self._conf_pitch_ref_semi = None
         self._conf_ref_stale_blocks = 0
@@ -1169,6 +1279,11 @@ class FastRVC(rvc_for_realtime.RVC):
         factor = pow(2, formant_shift / 12)
         return_length2 = int(np.ceil(return_length * factor))
         shift = max(1, int(block_frame_16k // 160))
+        upp = int(self.tgt_sr) // 100
+        # 训练时的 coarse pitch 仍按 pitch - formant 量化。实时 NSF 以目标音高
+        # 积分，激励与 z 统一按 upp_res/upp 拉伸，末端恰按其倒数还原。
+        warp = self.if_f0 == 1 and self.net_g._rvc_can_warp and formant_shift != 0
+        upp_res = max(1, round(factor * upp) if warp else int(factor * upp))
 
         with torch.no_grad():
             feats = input_wav.half().view(1, -1) if self.is_half else input_wav.float().view(1, -1)
@@ -1197,7 +1312,7 @@ class FastRVC(rvc_for_realtime.RVC):
                 self.cache_pitch[-n_write:] = pitch[3:-1]
                 self.cache_pitchf[-n_write:] = pitchf[3:-1]
             cache_pitch = self.cache_pitch[None, -p_len:]
-            cache_pitchf = self.cache_pitchf[None, -p_len:] * return_length2 / return_length
+            cache_pitchf = self.cache_pitchf[None, -p_len:] * (factor if warp else return_length2 / return_length)
 
         use_protect = bool(
             self.if_f0 == 1
@@ -1238,10 +1353,20 @@ class FastRVC(rvc_for_realtime.RVC):
         nat = float(getattr(self, "naturalness", 0.0) or 0.0)
         if nat > 0.005:
             noise_z.mul_(1.0 + 0.16 * nat)
+        if cache_pitchf is not None:
+            # 浊音的随机激励过强会增加稳定元音的帧间谱波动。只缩放本块副本，
+            # 在清浊交界用 5 帧渐变，保留连续清辅音和换气的完整噪声分量。
+            voiced = (cache_pitchf[:, flow_head:] > 0).float().unsqueeze(1)
+            strength = F.avg_pool1d(voiced, 5, stride=1, padding=2, count_include_pad=False)
+            noise_z.mul_(1.0 - 0.35 * strength)
         lpad_v = min(4, sh_v - flow_head)
         rpad_v = min(4, max(0, p_len - (sh_v + rl_v)))
         dec_len_v = lpad_v + rl_v + rpad_v
-        n_res_v = max(1, int(math.ceil(dec_len_v * factor))) if abs(factor - 1.0) > 1e-5 else dec_len_v
+        if warp:
+            # 跨块保持解码器 10 ms 网格连续。固定预留一帧，游标变化时复用同一张图。
+            n_res_v = (dec_len_v * upp_res + upp - 1) // upp + 1
+        else:
+            n_res_v = max(1, int(math.ceil(dec_len_v * factor))) if abs(factor - 1.0) > 1e-5 else dec_len_v
         fp32_flag = int(bool(getattr(self, "vocoder_fp32", True)))
         feats_dec = feats.float() if fp32_flag else feats.half()
         if noise_z.dtype != feats_dec.dtype:
@@ -1253,15 +1378,34 @@ class FastRVC(rvc_for_realtime.RVC):
         sid = self._sid_tensor
         with torch.no_grad():
             if self.if_f0 == 1:
+                # 在图外仅推进一次，避免抓图 warmup 重复推进。相位和时基
+                # 走固定形状 FP32 输入，滑杆微调命中同一张图时也能更新比值。
+                inverse = self._phase_anchor.new_full((1,), upp / upp_res)
+                # 仅在图外推进一次，抓图预热不能改变下一块的起点。
+                offset = self._warp_offset if warp else 0
+                origin = self._phase_anchor.new_full((1,), offset / upp) if warp else inverse
+                phase, next_phase = _seam_phase(
+                    self._phase_anchor, cache_pitchf[:, sh_v - lpad_v:], lpad_v, rl_v, shift,
+                )
+                if not warp and formant_shift != 0:
+                    # 旧版不支持按指定长度解码，保留原有固定起相。
+                    phase.zero_()
+                    next_phase.zero_()
                 infered_audio = run_cuda_graph(
                     self.net_g,
-                    "rvc-hifi-f0-%s-%s-%s-%s-%s-%s-%s" % (sh_v, rl_v, rl2_v, lpad_v, rpad_v, n_res_v, fp32_flag),
-                    lambda ph, ln, co, ct, sp, nz: self.net_g.infer(
+                    "rvc-hifi-f0-%s-%s-%s-%s-%s-%s-%s-%s" % (
+                        sh_v, rl_v, rl2_v, lpad_v, rpad_v, n_res_v, fp32_flag, warp,
+                    ),
+                    lambda ph, ln, co, ct, sp, nz, initial, inv, start: self.net_g.infer(
                         ph, ln, co, ct, sp, sh_v, rl_v, rl2_v,
                         noise_z=nz, dec_left_pad=lpad_v, dec_right_pad=rpad_v, n_res_override=n_res_v,
+                        phase=initial,
+                        inverse=(inv, start) if warp else None,
                     )[0],
-                    feats_dec, p_len_tensor, cache_pitch, cache_pitchf, sid, noise_z,
+                    feats_dec, p_len_tensor, cache_pitch, cache_pitchf, sid, noise_z, phase, inverse, origin,
                 )
+                self._phase_anchor = next_phase
+                self._warp_offset = (offset + shift * upp_res) % upp if warp else 0
             else:
                 infered_audio = run_cuda_graph(
                     self.net_g,
@@ -1273,7 +1417,9 @@ class FastRVC(rvc_for_realtime.RVC):
                     feats_dec, p_len_tensor, sid, noise_z,
                 )
         infered_audio = infered_audio.squeeze(1).float()
-        upp_res = int(np.floor(factor * self.tgt_sr // 100))
+        if warp:
+            start = offset + lpad_v * upp_res
+            infered_audio = infered_audio[:, start:start + rl_v * upp_res]
         if upp_res != self.tgt_sr // 100:
             if upp_res not in self.resample_kernel:
                 # 限制共振峰重采样核缓存上限（最多 8 个），防止频繁拖动滑杆持续累积显存

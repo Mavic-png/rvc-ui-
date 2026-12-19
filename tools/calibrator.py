@@ -7,23 +7,103 @@
 2. 无参考自探测模式：测量麦克风底噪/响度，并在多档半音上实测模型输出谐波比 (HNR)、
    F0 跟踪稳定度与频谱健康度，自动定位甜区并生成 3 组可即时 AB 试听的成品方案。
 """
+import hashlib
+import io
 import math
 import os
+from pathlib import Path
 import subprocess
 import threading
 import time
 
 import numpy as np
-import sounddevice as sd
 import soundfile as sf
 import torch
 import torch.nn.functional as F
 from scipy import signal as sp_signal
 from torchaudio.transforms import Resample
 
+from tools.audio_backend import asio_rates, invalid_sample_rate, sd
+
 TARGET_SR = 16000
 MAX_CALIB_SEC = 7.0
 MAX_REF_SEC = 12.0
+
+
+class CalibrationStore:
+    """按安装目录隔离干声，按模型绝对路径隔离参考记录。读取时不创建目录或回退到备份。"""
+
+    def __init__(self, install_dir, model_path, cache_root=None):
+        def key(path):
+            normalized = os.path.normcase(os.path.abspath(path))
+            return hashlib.sha256(os.fsencode(normalized)).hexdigest()
+
+        if cache_root is None:
+            cache_root = os.environ.get("LOCALAPPDATA") or Path.home() / ".cache"
+        self.directory = Path(cache_root) / "RVC Studio" / "Calibration" / key(install_dir)
+        self.dry_path = self.directory / "dry.wav"
+        self.reference_path = self.directory / (key(model_path) + ".txt")
+
+    @staticmethod
+    def _replace(path, data):
+        # 仅写一个已知临时文件。取消保留时也能清除上次异常退出留下的内容。
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.unlink(missing_ok=True)
+        try:
+            with tmp.open("xb") as stream:
+                stream.write(data)
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    @staticmethod
+    def _clear(path):
+        for suffix in ("", ".tmp", ".bak"):
+            path.with_name(path.name + suffix).unlink(missing_ok=True)
+
+    def clear_dry(self):
+        self._clear(self.dry_path)
+
+    def save_dry(self, wav, sr):
+        sr = int(sr)
+        samples = np.asarray(wav, dtype=np.float32)
+        if not 8000 <= sr <= 384000 or samples.ndim != 1 or not samples.size:
+            raise ValueError("无效的校准干声")
+        if samples.size > sr * MAX_CALIB_SEC:
+            samples = select_best_speech_window(samples, sr)
+        if not np.isfinite(samples).all():
+            raise ValueError("校准干声包含无效采样")
+        buf = io.BytesIO()
+        sf.write(buf, samples, sr, format="WAV", subtype="FLOAT")
+        self._replace(self.dry_path, buf.getvalue())
+
+    def load_dry(self):
+        if not self.dry_path.is_file():
+            return None
+        with sf.SoundFile(str(self.dry_path)) as stream:
+            sr = stream.samplerate
+            if (stream.format != "WAV" or stream.channels != 1 or not 8000 <= sr <= 384000
+                    or not 0 < stream.frames <= sr * MAX_CALIB_SEC):
+                raise ValueError("本地干声格式无效")
+            samples = stream.read(dtype="float32")
+        if not np.isfinite(samples).all():
+            raise ValueError("本地干声包含无效采样")
+        return samples, sr
+
+    def save_reference(self, path):
+        if not path:
+            self._clear(self.reference_path)
+            return
+        self._replace(self.reference_path, os.path.abspath(path).encode("utf-8"))
+
+    def load_reference(self):
+        if not self.reference_path.is_file():
+            return ""
+        path = self.reference_path.read_text(encoding="utf-8")
+        if not os.path.isabs(path) or "\x00" in path:
+            raise ValueError("参考路径记录无效")
+        return path
 
 
 def _resample_np(wav, src_sr, dst_sr):
@@ -114,11 +194,18 @@ def select_best_speech_window(wav, sr, max_sec=MAX_CALIB_SEC):
 def _resolve_input_candidates(hostapi_name="", device_name=""):
     devs = sd.query_devices()
     apis = sd.query_hostapis()
+    target = (device_name or "").strip()
+    h_pref = (hostapi_name or "").strip().upper()
+    asio = h_pref == "ASIO"
     host_map = {}
     for api in apis:
-        aname = api.get("name", "")
+        aname = api.get("name", "").strip().upper()
         for di in api.get("devices", []):
             host_map[di] = aname
+    for i, dev in enumerate(devs):
+        host_idx = dev.get("hostapi", -1)
+        if isinstance(host_idx, int) and 0 <= host_idx < len(apis):
+            host_map[i] = apis[host_idx]["name"].strip().upper()
     cands = []
     seen = set()
 
@@ -126,20 +213,26 @@ def _resolve_input_candidates(hostapi_name="", device_name=""):
         if not isinstance(idx, int) or idx < 0 or idx >= len(devs) or idx in seen:
             return
         d = devs[idx]
-        if d.get("max_input_channels", 0) <= 0:
+        if (host_map.get(idx) == "ASIO") != asio or d.get("max_input_channels", 0) <= 0:
             return
         seen.add(idx)
         cands.append((idx, d["name"], int(d.get("default_samplerate", 48000) or 48000)))
 
-    target = (device_name or "").strip()
-    h_pref = (hostapi_name or "").strip().upper()
+    if asio:
+        # 不对 ASIO 做前缀匹配、系统默认或其他麦克风回退。
+        for i, dev in enumerate(devs):
+            if target and dev["name"].strip() == target:
+                _add(i)
+        if len(cands) != 1:
+            raise RuntimeError("ASIO 输入设备不可用或存在同名驱动，请在音频设备页重新选择")
+        return cands
     if target:
         for exact in (True, False):
             for match_api in (True, False):
                 for i, d in enumerate(devs):
                     if d.get("max_input_channels", 0) <= 0:
                         continue
-                    if match_api and h_pref and h_pref not in host_map.get(i, "").upper():
+                    if match_api and h_pref and h_pref not in host_map.get(i, ""):
                         continue
                     dn = d["name"]
                     if (dn == target) if exact else (dn.startswith(target) or target.startswith(dn)):
@@ -156,26 +249,47 @@ def _resolve_input_candidates(hostapi_name="", device_name=""):
     return cands
 
 
-def record_mic_clip(duration_sec=5.0, hostapi_name="", device_name="", on_level=None, stop_event=None):
+def record_mic_clip(duration_sec=5.0, hostapi_name="", device_name="", on_level=None,
+                    stop_event=None, asio_input_channel=None):
     """直接从指定输入麦克风录制单声道干声（即使变声引擎未启动也能录），返回 (audio_f32, sr)。"""
     cands = _resolve_input_candidates(hostapi_name, device_name)
     if not cands:
         raise RuntimeError("未找到可用的麦克风输入设备")
+    asio = (hostapi_name or "").strip().upper() == "ASIO"
     last_exc = None
-    for dev_idx, _dev_name, dev_sr in cands[:4]:
+    for dev_idx, dev_name, dev_sr in cands[:4]:
         if stop_event is not None and stop_event.is_set():
             raise RuntimeError("录音已取消")
-        max_in = max(1, int(sd.query_devices(dev_idx).get("max_input_channels", 1) or 1))
-        ch_list = []
-        for c in (1, min(2, max_in), max_in):
-            if 1 <= c <= max_in and c not in ch_list:
-                ch_list.append(c)
+        info = sd.query_devices(dev_idx)
+        max_in = int(info.get("max_input_channels", 0))
+        # 重新枚举或热插拔时，旧索引可能已经指向另一种接口的同名设备。
+        api_idx = info.get("hostapi")
+        if api_idx is not None:
+            apis = sd.query_hostapis()
+            if (not 0 <= api_idx < len(apis)
+                    or (apis[api_idx]["name"].strip().upper() == "ASIO") != asio):
+                raise RuntimeError("录音接口已变化，请刷新并重新选择输入设备")
+        stream_options = {}
+        if asio:
+            if info["name"] != dev_name or max_in <= 0:
+                raise RuntimeError("ASIO 输入设备已变化，请重新选择驱动")
+            if type(asio_input_channel) is not int or not 0 <= asio_input_channel < max_in:
+                raise RuntimeError("ASIO 输入通道不可用，请选择 1 到 %d 之间的通道" % max_in)
+            if not hasattr(sd, "AsioSettings"):
+                raise RuntimeError("当前音频库不支持 ASIO 通道选择")
+            # ASIO 的选择器长度必须等于 channels。保留设置对象直到流关闭。
+            stream_options["extra_settings"] = sd.AsioSettings(channel_selectors=[asio_input_channel])
+            ch_list = [1]
+        else:
+            ch_list = []
+            for c in (1, min(2, max_in), max_in):
+                if 1 <= c <= max_in and c not in ch_list:
+                    ch_list.append(c)
         for nch in ch_list:
             if stop_event is not None and stop_event.is_set():
                 raise RuntimeError("录音已取消")
             chunks = []
             latest_rms = [0.0]
-            t0 = time.perf_counter()
 
             def _cb(indata, frames, _ti, _status):
                 arr = np.asarray(indata, dtype=np.float32)
@@ -184,10 +298,23 @@ def record_mic_clip(duration_sec=5.0, hostapi_name="", device_name="", on_level=
                 latest_rms[0] = float(np.sqrt(np.mean(mono * mono) + 1e-12))
 
             try:
-                with sd.InputStream(
-                    device=dev_idx, samplerate=dev_sr, channels=nch,
-                    dtype="float32", blocksize=max(256, int(dev_sr // 50)), callback=_cb,
-                ):
+                # 仅重试 PortAudio 开流时的采样率错误。开始采集后不得重放或拼接其他采样率。
+                rates = asio_rates(dev_sr, info.get("default_samplerate") or dev_sr) if asio else (dev_sr,)
+                for rate in rates:
+                    if stop_event is not None and stop_event.is_set():
+                        raise RuntimeError("录音已取消")
+                    try:
+                        stream = sd.InputStream(
+                            device=dev_idx, samplerate=rate, channels=nch,
+                            dtype="float32", blocksize=0 if asio else max(256, int(rate // 50)),
+                            callback=_cb, **stream_options,
+                        )
+                        break
+                    except Exception as exc:
+                        if not asio or rate == rates[-1] or not invalid_sample_rate(exc):
+                            raise
+                with stream:
+                    t0 = time.perf_counter()
                     while (time.perf_counter() - t0) < float(duration_sec):
                         if stop_event is not None and stop_event.is_set():
                             break
@@ -195,7 +322,7 @@ def record_mic_clip(duration_sec=5.0, hostapi_name="", device_name="", on_level=
                             on_level(latest_rms[0], time.perf_counter() - t0)
                         time.sleep(0.03)
                 if chunks:
-                    return np.concatenate(chunks).astype(np.float32, copy=False), int(dev_sr)
+                    return np.concatenate(chunks).astype(np.float32, copy=False), int(rate)
                 if stop_event is not None and stop_event.is_set():
                     raise RuntimeError("录音时间过短，未采集到音频")
             except Exception as exc:
@@ -203,6 +330,8 @@ def record_mic_clip(duration_sec=5.0, hostapi_name="", device_name="", on_level=
                     raise
                 last_exc = exc
                 continue
+    if asio:
+        raise RuntimeError("ASIO 输入录音失败，请检查驱动占用及通道设置（%s）" % (last_exc or "未收到音频"))
     raise RuntimeError("麦克风录音失败：%s" % (last_exc or "无法打开输入流"))
 
 

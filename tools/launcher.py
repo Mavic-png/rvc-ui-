@@ -174,7 +174,8 @@ def main():
     t0 = time.time()
     if safe_mode:
         env["RVC_CUDA_GRAPH"] = "0"
-        print("[RVC Studio 安全模式] 正在启动（已关闭 CUDA Graph，保留终端报错输出）...")
+        env["RVC_DISABLE_ASIO"] = "1"
+        print("[RVC Studio 安全模式] 正在启动（已关闭 CUDA Graph 和 ASIO 路由，保留终端报错输出）...")
         rc = subprocess.call([sys.executable, "-X", "utf8", entry] + extra_args, cwd=app_dir, env=env)
         if rc != 0:
             code_str = _format_exit_code(rc)

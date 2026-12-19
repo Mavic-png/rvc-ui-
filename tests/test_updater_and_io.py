@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 import os
+from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -11,9 +13,80 @@ if ROOT not in sys.path:
 
 from tools.file_io import read_text, write_text_atomic
 from tools import updater
+from tools.voice_presets import VOICE_PRESET_KEYS, preset_name, read_named_presets
+
+
+class TestVoicePresets(unittest.TestCase):
+    def test_names_trimmed_distinct_and_rename_safe(self):
+        names = {"日常": {}, "Song": {}}
+        self.assertEqual(preset_name("  轻声  ", names), "轻声")
+        self.assertEqual(preset_name("song", names, "Song"), "song")
+        for invalid in (None, "", " \t ", "A\nB", "日常", " SONG ", "长" * 65):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                preset_name(invalid, names)
+
+    def test_only_voice_controls_cross_models(self):
+        self.assertIn("tools/voice_presets.py", updater.MANAGED_FILES)
+        values = dict(pitch=13, formant=-85, naturalness=75, index_rate=21, rms_mix_rate=26,
+                      protect=33, deess=30, eq_high=2, voice_sim=5, clarity=False)
+        self.assertEqual(set(values) - {"clarity"}, set(VOICE_PRESET_KEYS))
+        private = dict(index="other.index", pth="other.pth", host="ASIO", asio_input_channel=3,
+                       block_time=20, input_gain=125, output_gain=80, fx_rack={})
+        source = dict(values, **private)
+        bounds = {k: (-600, 600) for k in source}
+        read = read_named_presets({" 对话 ": source}, bounds)
+        source["pitch"] = 0
+        self.assertEqual(read, {"对话": values})
+
+    def test_partial_and_malformed_voice_presets(self):
+        limits = {"pitch": (-24, 24), "formant": (-600, 600), "protect": (0, 50)}
+        for empty in (None, [], 1, {"a": []}, {"": {"pitch": 4}}):
+            self.assertEqual(read_named_presets(empty, limits), {})
+        raw = {"A": {"pitch": 8, "formant": 601, "clarity": "false"},
+               "a": {"pitch": 12}, "B": {"pitch": True, "protect": 51},
+               "C": {"formant": -600, "clarity": False}}
+        self.assertEqual(read_named_presets(raw, limits),
+                         {"A": {"pitch": 8}, "C": {"formant": -600, "clarity": False}})
 
 
 class TestUpdaterAndIo(unittest.TestCase):
+    def test_asio_prefs_do_not_enable_on_malformed_settings(self):
+        from tools.audio_backend import _read_preferences
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td, "settings.json")
+            path.write_text('{"enable_asio":"false"}', encoding="utf-8")
+            self.assertEqual(_read_preferences(path), (False, False))
+            path.write_text("{", encoding="utf-8")
+            self.assertEqual(_read_preferences(path), (False, False))
+            Path(str(path) + ".bak").write_text(
+                '{"enable_asio":true,"host":"ASIO"}', encoding="utf-8"
+            )
+            self.assertEqual(_read_preferences(path), (True, True))
+            self.assertIn("tools/audio_backend.py", updater.MANAGED_FILES)
+
+    def test_asio_import_order_fallback_and_safe_mode(self):
+        from tools import audio_backend as backend
+        key = "SD_ENABLE_ASIO"
+        attempts = []
+        driver = object()
+
+        def load(name):
+            self.assertEqual(name, "sounddevice")
+            attempts.append(os.environ.get(key))
+            if key in os.environ:
+                raise OSError("missing ASIO DLL")
+            return driver
+
+        with mock.patch.dict(os.environ), mock.patch.object(backend.importlib, "import_module", load):
+            os.environ.pop(key, None)
+            self.assertEqual(backend._load_sounddevice(False, False), (driver, ""))
+            self.assertEqual(backend._load_sounddevice(True, False), (driver, "missing ASIO DLL"))
+            self.assertNotIn(key, os.environ)
+            os.environ[key] = "0"
+            self.assertEqual(backend._load_sounddevice(True, True), (driver, ""))
+            self.assertEqual(os.environ[key], "0")
+            self.assertEqual(attempts, [None, "1", None, None])
+
     def test_file_io_encodings_and_atomic_write(self):
         with tempfile.TemporaryDirectory() as td:
             p_utf = os.path.join(td, "u.txt")
