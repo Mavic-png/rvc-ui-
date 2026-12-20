@@ -24,7 +24,10 @@ import torchaudio.transforms as tat
 from scipy.signal import butter, lfilter, resample_poly, sosfilt
 
 from configs.config import Config
-from tools.cuda_graph import clear_cuda_graph_cache, cuda_graph_enabled, run_cuda_graph
+from tools.cuda_graph import (
+    clear_cuda_graph_cache, cuda_graph_enabled, empty_cuda_cache_safely, run_cuda_graph,
+    stage_cuda_graph_warmup,
+)
 from tools.fast_rtrvc import (
     FastRVC,
     _torch_load_compat,
@@ -46,6 +49,55 @@ def _is_asio(hostapi):
     return str(hostapi or "").strip().upper() == "ASIO"
 
 
+class _WindowsGpuPriority:
+    """只操作当前进程的 WDDM 调度级别。驱动不支持时由调用方保留缓冲保护。"""
+
+    ABOVE_NORMAL = 3  # D3DKMT_SCHEDULINGPRIORITYCLASS_ABOVE_NORMAL
+
+    def __init__(self):
+        import ctypes
+        from ctypes.wintypes import HANDLE
+
+        current = ctypes.WinDLL("kernel32").GetCurrentProcess
+        current.argtypes = ()
+        current.restype = HANDLE
+        self._process = current()
+        gdi = ctypes.WinDLL("gdi32")
+        self._get = gdi.D3DKMTGetProcessSchedulingPriorityClass
+        self._get.argtypes = (HANDLE, ctypes.POINTER(ctypes.c_int))
+        self._get.restype = ctypes.c_long
+        self._set = gdi.D3DKMTSetProcessSchedulingPriorityClass
+        self._set.argtypes = (HANDLE, ctypes.c_int)
+        self._set.restype = ctypes.c_long
+        self._previous = None
+
+    def _read(self):
+        import ctypes
+
+        level = ctypes.c_int(-1)
+        status = self._get(self._process, ctypes.byref(level))
+        if status or not 0 <= level.value <= 5:
+            raise OSError("D3DKMTGetProcessSchedulingPriorityClass: 0x%08x" % (status & 0xffffffff))
+        return level.value
+
+    def _write(self, level):
+        status = self._set(self._process, level)
+        if status:
+            raise OSError("D3DKMTSetProcessSchedulingPriorityClass: 0x%08x" % (status & 0xffffffff))
+
+    def enable(self):
+        current = self._read()
+        if current < self.ABOVE_NORMAL:
+            self._write(self.ABOVE_NORMAL)
+            self._previous = current
+
+    def restore(self):
+        # 不覆盖用户在运行期间从外部设置的新优先级。
+        if self._previous is not None and self._read() == self.ABOVE_NORMAL:
+            self._write(self._previous)
+        self._previous = None
+
+
 class EngineConfig:
     def __init__(self) :
         self.pth_path = ""
@@ -58,6 +110,8 @@ class EngineConfig:
         self.crossfade_time = 0.05
         self.extra_time = 2.5
         self.lookahead_time = 0.04
+        self.output_cushion_ms = 0  # 0 为自动，正值为固定输出余量
+        self.game_mode = False
         self.protect = 0.33
         self.I_noise_reduce = False
         self.O_noise_reduce = False
@@ -209,10 +263,16 @@ class _AudioRingBuffer:
             self._len -= n
             return out
 
-    def read_into(self, out_buf):
-        """零分配原地读取至预分配一维 float32 缓冲，不足部分原地补零（保持与 trim_to 线程安全）。"""
+    def read_into(self, out_buf, initial_silence_limit=0):
+        """原地读入预分配的单声道缓冲，缺帧时补零。可在启动时跳过多余的纯静音。"""
         n = out_buf.shape[0]
         with self._lock:
+            if initial_silence_limit and n <= initial_silence_limit < self._len:
+                # 只看本次准备丢弃的前缀。已回绕或混有任何非零采样时保留整段。
+                end = self._r + self._len - initial_silence_limit
+                if end <= self.cap and not self._buf[self._r:end].any():
+                    self._r = end % self.cap
+                    self._len = initial_silence_limit
             got = min(n, self._len)
             if got > 0:
                 first = min(got, self.cap - self._r)
@@ -351,6 +411,17 @@ class _MonitorResampler:
         return b
 
 
+class _ModelWarmup:
+    """在旧模型仍驱动音频时，把新模型的预热分配到多个块末。"""
+
+    def __init__(self, model, resampler):
+        self.model = model
+        self.resampler = resampler
+        self.remaining = stage_cuda_graph_warmup(model.net_g, resampler)
+        self.finished = threading.Event()
+        self.error = None
+
+
 class VoiceEngine:
     """实时变声引擎。"""
 
@@ -396,6 +467,8 @@ class VoiceEngine:
         self._deboom_state = None
         self._gate_gain = 1.0
         self._gate_hold = 0
+        self._gate_floor = None
+        self._speech_rms = None
         self.auto_gain = True
         self.f0_smooth = True
         self._agc_gain = 1.0
@@ -421,11 +494,13 @@ class VoiceEngine:
         self._scope_out_ring = _AudioRingBuffer(16384)
         self._in_event = threading.Event()
         self._worker_thread = None
+        self._model_warmup = None
         self._in_ring = None
         self._out_ring = None
         self._io_frame = 480
         self._out_cushion = 1920
         self._asio_reserve = 0
+        self._game_gpu_priority = False
         self._out_last_sample = 0.0
         self._underrun_active = False
         self._prepare_callback_buffers(480)
@@ -445,6 +520,7 @@ class VoiceEngine:
         self._mon_lock = threading.Lock()
         self._mon_stream = None
         self._mon_ring = None
+        self._mon_start_reads = 0
         self._mon_sr = 48000
         self._mon_src_sr = 48000
         self._mon_cb_buf = np.empty(8192, dtype=np.float32)
@@ -469,6 +545,7 @@ class VoiceEngine:
         self._last_cb_at = 0.0
         self.stat_overflows = 0
         self.stat_underflows = 0
+        self.stat_output_underruns = 0
         self.reset_stats()
 
         self.block_frame = None
@@ -649,6 +726,7 @@ class VoiceEngine:
             self._lat_period.clear()
             self.stat_overflows = 0
             self.stat_underflows = 0
+            self.stat_output_underruns = 0
             self._last_cb_at = 0.0
 
     def stats_snapshot(self):
@@ -658,6 +736,7 @@ class VoiceEngine:
             period = list(self._lat_period)
             overflows = int(self.stat_overflows)
             underflows = int(self.stat_underflows)
+            output_underruns = int(self.stat_output_underruns)
         return {
             "cb_avg_ms": round(sum(cb) / len(cb), 1) if cb else 0.0,
             "cb_p95_ms": round(self._pct(cb, 0.95), 1),
@@ -669,6 +748,7 @@ class VoiceEngine:
             "samples": len(cb),
             "overflows": overflows,
             "underflows": underflows,
+            "output_underruns": output_underruns,
         }
 
     def _use_ai_input_nr(self, fn=None):
@@ -782,6 +862,7 @@ class VoiceEngine:
         self.rvc_config.dml = bool(target_dml)
         self.rvc_config.precision_mode = str(getattr(self, "precision_mode", "auto") or "auto")
         if old_dev_str != target_dev_str:
+            clear_cuda_graph_cache(self)
             self._release_old_rvc(getattr(self, "rvc", None))
             self.rvc = None
             for attr in ("resampler", "resampler2"):
@@ -835,6 +916,7 @@ class VoiceEngine:
             with self._cb_lock:
                 cur_rvc = getattr(self, "rvc", None)
                 for obj in (
+                    self,
                     cur_rvc,
                     getattr(cur_rvc, "net_g", None),
                     getattr(self, "resampler", None),
@@ -851,9 +933,9 @@ class VoiceEngine:
 
     def status(self):
         delay = 0.0
+        sr = max(1, int(getattr(self.cfg, "samplerate", 48000) or 48000))
         if self._running and self.stream is not None:
             try:
-                sr = max(1, int(getattr(self.cfg, "samplerate", 48000) or 48000))
                 xfade = float(getattr(self.cfg, "crossfade_time", 0.0) or 0.0)
                 sola_s = min(xfade, 0.04)
                 look_s = float(getattr(self, "lookahead_frame", 0) or 0) / sr
@@ -875,6 +957,9 @@ class VoiceEngine:
             "running": bool(self._running),
             "sr": int(getattr(self.cfg, "samplerate", 0) or 0),
             "delay_ms": int(round(delay * 1000)),
+            "output_cushion_ms": round(1000 * (self._out_cushion - self._asio_reserve) / sr) if self._running else 0,
+            "game_mode": self.cfg.game_mode,
+            "game_gpu_priority": self._game_gpu_priority,
             "block_ms": int(round(float(getattr(self.cfg, "block_time", 0.25) or 0.25) * 1000)),
             "infer_ms": int(getattr(self, "stat_infer", 0) or 0),
             "faulted": bool(self._faulted),
@@ -908,6 +993,8 @@ class VoiceEngine:
                 new_in = bool(in_nr)
                 if new_in != bool(getattr(self.cfg, "I_noise_reduce", False)):
                     self.cfg.I_noise_reduce = new_in
+                    if self.rvc is not None:
+                        self.rvc.reset_speech_history()
                     if self.ai_denoiser is not None:
                         self.ai_denoiser.reset()
                     if self.nr_buffer is not None:
@@ -1270,7 +1357,15 @@ class VoiceEngine:
                     # 避免低采样率上采样后，一次写入就覆盖仍未消费的数据。
                     max_push = (self._cb_out_buf.size * mon_sr + src_sr - 1) // src_sr
                     ring = _AudioRingBuffer(max(int(0.4 * mon_sr), max_push + 10 * mon_block))
-                    ring.write(np.zeros(max(mon_block, int(0.02 * mon_sr)), dtype=np.float32))
+                    # 共享 WASAPI 可能连取两帧才进入正常节拍，也可能迟到数十毫秒。
+                    # 给前者多留一个回调，后者只在启动期收回排队的数字静音。
+                    shared_pair = (
+                        api_name == "Windows WASAPI" and self.cfg.sg_hostapi == "Windows WASAPI"
+                        and not self.cfg.sg_wasapi_exclusive
+                    )
+                    self._mon_start_reads = 8 if shared_pair else 0
+                    prefill = 3 * mon_block if shared_pair else max(mon_block, int(0.02 * mon_sr))
+                    ring.write(np.zeros(prefill, dtype=np.float32))
                     self._mon_src_sr = src_sr
                     self._mon_sr = mon_sr
                     self._mon_ring = ring
@@ -1363,7 +1458,11 @@ class VoiceEngine:
                 outdata.fill(0.0)
                 return
             buf = self._mon_cb_buf[:frames]
-            got = ring.read_into(buf)
+            if self._mon_start_reads:
+                self._mon_start_reads -= 1
+                got = ring.read_into(buf, 3 * max(64, self._mon_sr // 100))
+            else:
+                got = ring.read_into(buf)
             if got < frames:
                 fade_start = float(buf[got - 1]) if got > 0 else float(self._mon_last_sample)
                 fade_n = min(64, frames - got)
@@ -1576,6 +1675,7 @@ class VoiceEngine:
         if thr_db <= -60.0 or indata.size == 0:
             self._gate_gain = 1.0
             self._gate_hold = 0
+            self._gate_floor = None
             return indata
         zc = max(1, int(self.zc))
         n = indata.shape[0]
@@ -1584,7 +1684,7 @@ class VoiceEngine:
         close_thr = 10.0 ** ((thr_db - 4.0) / 20.0)
         hold_hops = 18  # 180 ms 保持，防止截断字尾与气口
         atk_step = 1.0  # 10 ms 内快速打开
-        rel_mul = 0.72  # 约 80 ms 平滑淡出至静音
+        rel_mul = 0.72 + 0.12 * speech  # 对话时把保持期后的 20 dB 衰减从 70 ms 放缓到 130 ms
         g = float(getattr(self, "_gate_gain", 1.0))
         hold = int(getattr(self, "_gate_hold", 0))
         gains = np.empty(n_hops + 1, dtype=np.float32)
@@ -1592,18 +1692,30 @@ class VoiceEngine:
         hop_rms = np.sqrt(
             np.mean(indata[: n_hops * zc].reshape(n_hops, zc) ** 2, axis=1, dtype=np.float64) + 1e-12
         )
+        # 安静房间里，换气和送气音可能低于门限。只在底噪显著低于门限时
+        # 短暂放行有明显能量反差的弱音，保留用户设置的高门限。
+        floor = getattr(self, "_gate_floor", None)
+        if floor is None:
+            floor = open_thr
+        sensitivity = speech * max(0.0, min(1.0, (-40.0 - thr_db) / 10.0))
         for i in range(n_hops):
             rms = float(hop_rms[i])
-            if rms >= open_thr:
+            onset_thr = open_thr
+            if sensitivity > 0.0:
+                level = min(rms, open_thr)
+                floor += (0.12 if level < floor else 0.025) * (level - floor)
+                contrast = max(0.0, min(1.0, (0.24 - floor / open_thr) * 6.0))
+                onset_thr *= 1.0 - 0.76 * sensitivity * contrast
+            if rms >= onset_thr:
                 # 阈值往往由元音触发。只回看本块内紧邻的弱起音，保留首采样
-                # 的跨块增益，既不提前开启下一块，也不让低于阈值的信号独自开门。
+                # 的跨块增益，不提前开启下一块。
                 if speech > 0.0 and i and g < 1.0:
                     first = i
                     while first > max(0, i - 4) and hop_rms[first - 1] >= 0.20 * open_thr:
                         first -= 1
                     lead = gains[max(1, first):i + 1]
                     lead += (1.0 - lead) * speech
-                hold = hold_hops
+                hold = hold_hops if rms >= open_thr else max(hold, 5)
                 g = min(1.0, g + atk_step)
             elif hold > 0 or rms >= close_thr:
                 if hold > 0:
@@ -1614,6 +1726,7 @@ class VoiceEngine:
                 if g < 1e-3:
                     g = 0.0
             gains[i + 1] = g
+        self._gate_floor = floor if sensitivity > 0.0 else None
         self._gate_gain = g
         self._gate_hold = hold
         env = np.interp(
@@ -1621,6 +1734,12 @@ class VoiceEngine:
             np.arange(n_hops + 1, dtype=np.float32),
             gains,
         ).astype(np.float32)
+        # 字头恰好在分块首帧时没有可回看的帧。缩短上升段，保留跨块首采样。
+        if speech > 0.0:
+            for i in np.flatnonzero(np.diff(gains) > 0.1):
+                ramp = env[i * zc : (i + 1) * zc]
+                t = np.arange(ramp.size, dtype=np.float32) / zc
+                ramp += speech * (gains[i + 1] - gains[i]) * (1.0 - (1.0 - t) ** 5 - t)
         return indata * env
 
     @staticmethod
@@ -1654,6 +1773,35 @@ class VoiceEngine:
         smooth = F.avg_pool1d(weight, 3, stride=1, padding=1, count_include_pad=False)
         return smooth[:, :, left:left + length]
 
+    @staticmethod
+    def _breath_weight(input_16k, cp, sh, rl):
+        """从输入窗口和基频计算逐帧气声权重，图内不读取可变的引擎状态。"""
+        p_len = input_16k.shape[0] // 160
+        half = 5  # 11 帧 = 110 ms 居中窗口（<=80 ms 正常清辅音权重保持 0）
+        lo_i = max(0, sh - half)
+        hi_i = min(p_len, sh + rl + half)
+        uv_f = (cp[lo_i:hi_i] < 1.0).float().reshape(1, 1, -1)
+        pad_l = half - (sh - lo_i)
+        pad_r = half - (hi_i - (sh + rl))
+        if pad_l > 0 or pad_r > 0:
+            uv_f = F.pad(uv_f, (max(0, pad_l), max(0, pad_r)), mode="replicate")
+        uv_sust = F.avg_pool1d(uv_f, kernel_size=2 * half + 1, stride=1, padding=0)[:, :, :rl]
+        breath_w = torch.clamp((uv_sust - 0.72) / 0.25, 0.0, 1.0)
+        s0 = sh * 160
+        x16 = input_16k[s0 : s0 + rl * 160].reshape(1, 1, -1)
+        rms16 = torch.sqrt(
+            F.avg_pool1d(x16 * x16, kernel_size=320, stride=160, padding=160, count_include_pad=False)[:, :, :rl]
+            + 1e-12
+        )
+        quiet_w = torch.clamp((0.085 - rms16) / 0.040, 0.0, 1.0)
+        fricative = VoiceEngine._fricative_weight(input_16k, sh, rl)
+        # 元音刚结束时逐步恢复气声压制。只读已有的 F0 历史，不延长浊音。
+        recent = (cp[max(0, sh - 12):sh + rl] > 0).float().reshape(1, 1, -1)
+        if sh < 12:
+            recent = F.pad(recent, (12 - sh, 0))
+        tail = (F.avg_pool1d(recent, 13, stride=1) * 1.6).clamp(0.0, 1.0)
+        return (1.0 - 0.75 * tail) * breath_w * quiet_w * (1.0 - 0.90 * fricative)
+
     def _apply_breath_tamer(self, infer_wav, speech=0.0):
         """持续清音中柔化低电平换气，减少对高频擦音字头的误压。"""
         try:
@@ -1663,30 +1811,14 @@ class VoiceEngine:
             if rl <= 0 or p_len <= 0:
                 return infer_wav
             cp = self.rvc.cache_pitchf[-p_len:]
-            half = 5  # 11 帧 = 110 ms 居中窗口（<=80 ms 正常清辅音权重保持 0）
-            lo_i = max(0, sh - half)
-            hi_i = min(p_len, sh + rl + half)
-            uv_f = (cp[lo_i:hi_i] < 1.0).float().reshape(1, 1, -1)
-            pad_l = half - (sh - lo_i)
-            pad_r = half - (hi_i - (sh + rl))
-            if pad_l > 0 or pad_r > 0:
-                uv_f = F.pad(uv_f, (max(0, pad_l), max(0, pad_r)), mode="replicate")
-            uv_sust = F.avg_pool1d(uv_f, kernel_size=2 * half + 1, stride=1, padding=0)[:, :, :rl]
-            breath_w = torch.clamp((uv_sust - 0.72) / 0.25, 0.0, 1.0)
-            s0 = sh * 160
-            x16 = self.input_wav_res[s0 : s0 + rl * 160].reshape(1, 1, -1)
-            rms16 = torch.sqrt(
-                F.avg_pool1d(x16 * x16, kernel_size=320, stride=160, padding=160, count_include_pad=False)[:, :, :rl]
-                + 1e-12
-            )
-            quiet_w = torch.clamp((0.085 - rms16) / 0.040, 0.0, 1.0)
-            fricative = self._fricative_weight(self.input_wav_res, sh, rl)
-            # 元音刚结束时逐步恢复气声压制。只读已有的 F0 历史，不延长浊音。
-            recent = (cp[max(0, sh - 12):sh + rl] > 0).float().reshape(1, 1, -1)
-            if sh < 12:
-                recent = F.pad(recent, (12 - sh, 0))
-            tail = (F.avg_pool1d(recent, 13, stride=1) * 1.6).clamp(0.0, 1.0)
-            eff_w = (1.0 - 0.75 * tail) * breath_w * quiet_w * (1.0 - 0.90 * fricative)
+            if speech > 0.0:
+                eff_w = run_cuda_graph(
+                    self, "speech-breath-%s-%s" % (sh, rl),
+                    lambda mic, f0: self._breath_weight(mic, f0, sh, rl),
+                    self.input_wav_res, cp,
+                )
+            else:
+                eff_w = self._breath_weight(self.input_wav_res, cp, sh, rl)
             # 普通对话最多将持续换气的衰减从约 9.5 dB 收窄到 5 dB。
             duck_gain = 0.335 + 0.225 * speech
             gain_fr = 1.0 - eff_w * (1.0 - duck_gain)
@@ -1723,22 +1855,33 @@ class VoiceEngine:
                 rvc.f0_smooth = self.f0_smooth
         if not self.auto_gain:
             self._agc_gain = 1.0
+            self._speech_rms = None
 
-    def _apply_input_agc(self, indata):
+    def _apply_input_agc(self, indata, speech=0.0):
         """轻度输入稳声：仅在有效人声段缓慢校准至 -18 dBFS，不抬静音底噪、防削波。"""
+        if speech <= 0.0:
+            self._speech_rms = None
         if not getattr(self, "auto_gain", True) or indata.size == 0:
             return indata
         rms = float(np.sqrt(np.mean(indata * indata) + 1e-12))
         prev_g = float(getattr(self, "_agc_gain", 1.0))
         if rms > 0.0080:  # 约 -42 dBFS 以上才视为有效人声，避免抬升气口与细微呼吸
             target_rms = 0.125  # -18 dBFS：HuBERT 与 RMVPE 最稳区间，保持近场贴耳电平
-            want_g = max(0.55, min(2.9, target_rms / rms))
+            level = rms
+            if speech > 0.0:
+                # 按有效说话时长累积均方能量，不追着每个音节改变增益。
+                # 突然提高音量时仍按当前块限制放大倍数。
+                mean = getattr(self, "_speech_rms", None) or 0.07
+                alpha = -math.expm1(-indata.size / (3.0 * self.cfg.samplerate))
+                self._speech_rms = math.sqrt((1.0 - alpha) * mean**2 + alpha * rms**2)
+                level += speech * (max(self._speech_rms, 0.68 * rms) - rms)
+            want_g = max(0.55, min(2.9, target_rms / level))
             alpha = 0.30 if want_g < prev_g else 0.15
             new_g = prev_g + (want_g - prev_g) * alpha
         else:
             new_g = prev_g
         self._agc_gain = new_g
-        if abs(new_g - 1.0) < 0.01 and abs(prev_g - 1.0) < 0.01:
+        if speech <= 0.0 and abs(new_g - 1.0) < 0.01 and abs(prev_g - 1.0) < 0.01:
             return indata
         ramp = np.linspace(prev_g, new_g, indata.shape[0], dtype=np.float32)
         y = indata * ramp
@@ -1906,6 +2049,12 @@ class VoiceEngine:
         self.cfg.crossfade_time = values["crossfade_length"]
         self.cfg.extra_time = values["extra_time"]
         self.cfg.lookahead_time = float(values.get("lookahead_time", 0.04))
+        try:
+            ms = int(values.get("output_cushion_ms", 0))
+        except (TypeError, ValueError, OverflowError):
+            ms = 0
+        self.cfg.output_cushion_ms = max(20, min(200, ms)) if ms > 0 else 0
+        self.cfg.game_mode = values.get("game_mode") is True
         self.cfg.protect = float(values.get("protect", 0.33))
         self.cfg.I_noise_reduce = values["I_noise_reduce"]
         self.cfg.O_noise_reduce = values["O_noise_reduce"]
@@ -1921,6 +2070,8 @@ class VoiceEngine:
 
     def _apply_slider(self, key, v):
         if key == "threhold":
+            if self.cfg.threhold != v:
+                self._gate_floor = None
             self.cfg.threhold = v
         elif key == "pitch":
             self.cfg.pitch = v
@@ -2130,6 +2281,53 @@ class VoiceEngine:
             getattr(old_net_g, "__dict__", {}).pop("infer", None)
             old_rvc.net_g = None
 
+    def _prepare_hot_model(self, model, resampler):
+        """热切线程只提交任务，抓图仍由原推理线程串行完成。"""
+        if (not cuda_graph_enabled(self.rvc_config.device) or self.function != "vc"
+                or self._worker_thread is None or self._worker_thread is threading.current_thread()
+                or self.rvc.net_g is model.net_g):
+            return
+        job = _ModelWarmup(model, resampler)
+        with self._cb_lock:
+            if not self._running:
+                return
+            self._model_warmup = job
+        try:
+            # 驱动暂停或输出余量过低时不无限等待。尚未完成的预热由后续真实块分摊。
+            block_sec = self.block_frame / max(1, self.cfg.samplerate)
+            job.finished.wait(min(1.0, (job.remaining + 1) * block_sec + 0.10))
+        finally:
+            with self._cb_lock:
+                self._model_warmup = None
+        if job.error is not None:
+            raise RuntimeError("新模型预热失败，保留当前模型") from job.error
+
+    @torch.no_grad()
+    def _advance_model_warmup(self, out_ring):
+        # 先把旧模型的声音写入输出环，余量不足时优先保证当前语音。
+        if out_ring.available < 6 * self._io_frame:
+            return
+        with self._cb_lock:
+            job = self._model_warmup
+            if job is None or not self._running:
+                return
+            try:
+                speech = min(1.0, 2.5 * self.naturalness) if self._singing_tone is None else 0.0
+                y = job.model.infer(
+                    self.input_wav_res, self.block_frame_16k, self.skip_head,
+                    self.return_length, self.cfg.f0method,
+                    lookahead_16k=self.lookahead_frame_16k, speech=speech,
+                )
+                if job.resampler is not None:
+                    run_cuda_graph(job.resampler, "realtime-output-resample", job.resampler, y)
+                job.remaining -= 1
+                if job.remaining:
+                    return
+            except Exception as exc:
+                job.error = exc
+            self._model_warmup = None
+            job.finished.set()
+
     def hot_switch_model(self, pth_path, index_path="", pitch=None, formant=None, index_rate=None,
                          clarity=False):
         """运行中热切声音模型（复用已加载的 HuBERT / F0 模型，支持中文路径，无需重启声卡流）。"""
@@ -2162,6 +2360,12 @@ class VoiceEngine:
                 if new_rvc.tgt_sr != sr
                 else None
             )
+            try:
+                self._prepare_hot_model(new_rvc, new_resampler2)
+            except Exception:
+                self._release_old_rvc(new_rvc, cur_rvc)
+                clear_cuda_graph_cache(new_resampler2)
+                raise
             old_rvc = None
             old_resampler2 = None
             aborted = False
@@ -2187,6 +2391,8 @@ class VoiceEngine:
                     self._sola_prev_offset = int(self.sola_search_frame or 0) // 2
                     self._sola_has_energy = False
                     self._agc_gain = 1.0
+                    self._speech_rms = None
+                    self._gate_floor = None
                     if getattr(self, "fx_rack", None) is not None:
                         self.fx_rack.reset()
             # 在 _cb_lock 之外释放旧模型与同步销毁旧图，避免阻塞音频推理线程
@@ -2198,6 +2404,12 @@ class VoiceEngine:
             self._release_old_rvc(old_rvc, new_rvc)
             if old_resampler2 is not None and old_resampler2 is not new_resampler2:
                 clear_cuda_graph_cache(old_resampler2)
+            # 已销毁图的私有显存池仍可能被分配器保留。仅在热切线程按需回收。
+            dev = self.rvc_config.device
+            if cuda_graph_enabled(dev):
+                unused = torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev)
+                if unused > 512 * 2**20:
+                    empty_cuda_cache_safely(dev)
         idx_be = getattr(new_rvc, "index_backend", "none")
         idx_note = " · 索引 %s" % ("GPU FP16" if idx_be == "gpu_fp16" else "CPU") if idx_be != "none" else ""
         self._log("已热切换模型：%s（%d Hz%s）", os.path.basename(pth_path), int(new_rvc.tgt_sr), idx_note)
@@ -2331,6 +2543,7 @@ class VoiceEngine:
 
     def _prepare_processing(self):
         # 开流前锁定本次形状和独立滤波状态，保留原有配置与机架参数。
+        clear_cuda_graph_cache(self)
         self._singing_tone = (
             SingingTone(self.cfg.samplerate)
             if self.singing_c_enabled and SingingTone is not None else None
@@ -2472,11 +2685,14 @@ class VoiceEngine:
 
     def _reset_block_state(self):
         self._clarity = None
+        if getattr(self, "rvc", None) is not None:
+            self.rvc.reset_speech_history()
         if getattr(self, "_singing_tone", None) is not None:
             self._singing_tone.reset()
         self._hp_state = self._in_hp_state = self._deboom_state = None
         self._gate_gain = self._agc_gain = self._out_gate_gain = 1.0
         self._gate_hold = self._out_gate_hold = self._silent_samples = 0
+        self._gate_floor = self._speech_rms = None
         self._last_fn = self.function
         self._cpu_nr_tail = None
         self._input_wav_dirty = self._silence_window_zeroed = False
@@ -2528,7 +2744,14 @@ class VoiceEngine:
                     self.fx_rack.reset()
                 self.reset_stats()
                 self.stat_infer = 0
-        cushion = self._startup_cushion(self.block_frame, self._io_frame, self.cfg.samplerate, durations, cold)
+        if self.cfg.output_cushion_ms:
+            # 输出环可排队多个推理块，短块也能留足 100–200 ms。ASIO 余量另算。
+            cushion = max(min(self.block_frame, 3 * self._io_frame),
+                          round(self.cfg.output_cushion_ms * self.cfg.samplerate / 1000))
+        elif self.cfg.game_mode:
+            cushion = round(0.120 * self.cfg.samplerate)
+        else:
+            cushion = self._startup_cushion(self.block_frame, self._io_frame, self.cfg.samplerate, durations, cold)
         return max(cushion, self._singing_reserve())
 
     def prewarm_cuda_graph(self):
@@ -2557,6 +2780,14 @@ class VoiceEngine:
                 resample_input,
             )
 
+            speech = min(1.0, 2.5 * self.naturalness) if self._singing_tone is None else 0.0
+            if self._singing_tone is None:
+                # 自然度在 0 与非零之间热切时不能在音频线程临时抓另一种长度的图。
+                if self.rvc.version == "v2" and self.rvc.if_f0 == 1:
+                    alternate = 0.0 if speech > 0.0 else 1.0
+                    self.rvc.realtime_content(self.input_wav_res, alternate)
+                if self.sola_buffer_frame > 0:
+                    self._mix_speech_overlap(self.sola_buffer, self.cfg.samplerate, 1.0)
             inferred = self.rvc.infer(
                 self.input_wav_res,
                 self.block_frame_16k,
@@ -2564,6 +2795,7 @@ class VoiceEngine:
                 self.return_length,
                 self.cfg.f0method,
                 lookahead_16k=self.lookahead_frame_16k,
+                speech=speech,
             )
             if self.resampler2 is not None:
                 inferred = run_cuda_graph(
@@ -2574,6 +2806,8 @@ class VoiceEngine:
                 )
             if self.cfg.O_noise_reduce:
                 self.tg(inferred.unsqueeze(0), self.output_buffer.unsqueeze(0))
+            if self._singing_tone is None and self.rvc.if_f0 == 1:
+                self._apply_breath_tamer(inferred, 1.0)
             torch.cuda.synchronize(self.rvc_config.device)
             self._log("CUDA Graph预热完成")
         except Exception:
@@ -2774,6 +3008,7 @@ class VoiceEngine:
                 if not self._underrun_active:
                     with self._lat_lock:
                         self.stat_underflows += 1
+                        self.stat_output_underruns += 1
                 self._underrun_active = True
             elif self._underrun_active:
                 fade_n = min(64, frames)
@@ -2832,14 +3067,32 @@ class VoiceEngine:
             self._handle_callback_error(from_pa_callback=True)
 
     def _worker_loop(self, ready, errors):
+        priority = None
         try:
+            if self.cfg.game_mode and sys.platform == "win32" and str(self.rvc_config.device).startswith("cuda"):
+                try:
+                    priority = _WindowsGpuPriority()
+                    priority.enable()
+                    self._game_gpu_priority = True
+                    self._log("游戏模式已启用 RVC 进程 GPU 优先调度")
+                except (AttributeError, OSError, ValueError) as exc:
+                    self._log("GPU 优先调度不可用，沿用输出缓冲保护 (%s)", exc)
             self._prepare_worker()
-        except BaseException as exc:
-            errors.append(exc)
-            return
-        finally:
             ready.set()
-        self._run_blocks()
+            self._run_blocks()
+        except BaseException as exc:
+            if ready.is_set():
+                self._handle_callback_error()
+            else:
+                errors.append(exc)
+        finally:
+            if priority is not None:
+                try:
+                    priority.restore()
+                except (AttributeError, OSError, ValueError) as exc:
+                    self._log("恢复 RVC 进程 GPU 调度级别失败 (%s)", exc)
+            self._game_gpu_priority = False
+            ready.set()
 
     def _prepare_worker(self):
         """独立 GPU 推理工作线程：消费 block_frame 输入块、产出变声块并防时钟漂移积压。"""
@@ -2871,27 +3124,33 @@ class VoiceEngine:
                         self._asio_reserve = max(0, frames - self._io_frame)
                 self._out_cushion = self._prime_worker() + self._asio_reserve
                 self._out_ring.write(np.zeros(self.block_frame + self._out_cushion, dtype=np.float32))
+                if self.cfg.output_cushion_ms or self.cfg.game_mode:
+                    mode = "手动" if self.cfg.output_cushion_ms else "游戏自动"
+                    self._log("输出缓冲 · %s %.0f ms · ASIO 额外余量 %.0f ms", mode,
+                              (self._out_cushion - self._asio_reserve) * 1000 / self.cfg.samplerate,
+                              self._asio_reserve * 1000 / self.cfg.samplerate)
 
     @staticmethod
-    def _quiet_reserve_delta(y, room, cushion, hop, sr, block, costs=(), reserve=0):
+    def _quiet_reserve_delta(y, room, cushion, hop, sr, block, costs=(), reserve=0, game_mode=False):
         """仅在整块接近数字静音时调整余量，避免在说话、气口或尾音中插删采样。"""
         if len(room) < 2:
             return 0
         low = min(room)
-        floor = min(block, max(reserve, 3 * hop, int(0.035 * sr)))
+        limit = round(0.200 * sr) if game_mode else min(block, 8 * hop)
+        floor = round(0.120 * sr) if game_mode else min(block, max(reserve, 3 * hop, int(0.035 * sr)))
         # 开流第一秒还没有完整的负载历史。若余量已不足两个回调，
         # 趁静音预留一次突发调度余量，轻载时仍按下面的规则逐步回收。
         if 0 < len(costs) * block <= sr and low < 2 * hop:
             floor = max(floor, min(block, 7 * hop))
         # 连续负载下，短暂空闲不代表下一句话仍有足够的余量。至少两次
-        # 处理超过 30 ms 才启用保护，按峰值多留三个回调，最多 80 ms。
+        # 处理超过 30 ms 才启用保护，按峰值多留三个回调。
         if sum(cost > 3 * hop for cost in costs) >= 2:
             ticks = math.ceil(max(costs) / hop)
-            floor = max(floor, min(block, 8 * hop, (ticks + 3) * hop))
+            floor = max(floor, min(limit, (ticks + 3) * hop))
         if cushion < floor:
-            delta = min(4 * hop, floor - cushion)
+            delta = min(block, 4 * hop, floor - cushion)
         elif low <= hop:
-            delta = min(3 * hop - low, min(block, 8 * hop) - cushion)
+            delta = min(block, 3 * hop - low, limit - cushion)
         elif low >= 4 * hop and len(room) == room.maxlen:
             delta = -min(hop, max(0, cushion - floor))
         else:
@@ -2929,12 +3188,12 @@ class VoiceEngine:
                 except Exception:
                     self._handle_callback_error()
                     break
-            if self.function == "vc" and self.rvc is not None:
+            if not self.cfg.output_cushion_ms and self.function == "vc" and self.rvc is not None:
                 costs.append((time.perf_counter() - now) * sr)
                 room.append(out_ring.available)
                 delta = self._quiet_reserve_delta(
                     y, room, self._out_cushion - self._asio_reserve,
-                    self._io_frame, sr, self.block_frame, costs, reserve
+                    self._io_frame, sr, self.block_frame, costs, reserve, self.cfg.game_mode
                 )
                 if delta:
                     if delta > 0:
@@ -2953,6 +3212,8 @@ class VoiceEngine:
             out_ring.write_and_trim(
                 y, max_out_backlog, self.block_frame + self._out_cushion, xfade_len=64
             )
+            if self._model_warmup is not None:
+                self._advance_model_warmup(out_ring)
 
     def _compute_sola_offset(self, infer_wav):
         """全 GPU 锚定式能量一致 + 基频自适应 SOLA（单次 .item() 同步，根治叠词跨周期误对齐口胡与吞字）。"""
@@ -3045,15 +3306,15 @@ class VoiceEngine:
         ratio = torch.clamp(rms1 / torch.clamp(rms2, min=1e-3), 0.0, 2.5)
         exponent = 1.0 - mix
         if speech > 0.0 and 0.0 < mix < 1.0:
-            # -50 dBFS 左右达到全权重，避免把微弱底噪提升到模型输出电平。
+            # 整段离线使用 1 - mix。对话仅保留小幅模型动态，避免把很轻的
+            # 吸气抬到正常字音的响度。静音和滑块两端仍遵循原始比例。
             active = (rms1 * 320.0).clamp(0.0, 1.0)
-            exponent = exponent * (1.0 - min(3.0 * mix, 0.54) * speech * active)
+            exponent *= 1.0 - min(mix * (2.0 / 3.0), 0.12) * speech * active
         return torch.pow(ratio, exponent)
 
     @staticmethod
     def _speech_overlap(previous, current, fade_out, fade_in, kernel, speech):
         """仅补偿不相关高频在交叉淡化中心的能量损失，不重复叠加基音。"""
-        mixed = previous * fade_out + current * fade_in
         pair = torch.stack((previous, current))
         high = pair - F.avg_pool1d(
             pair[None], kernel, stride=1, padding=kernel // 2, count_include_pad=False
@@ -3062,12 +3323,27 @@ class VoiceEngine:
         aa, bb = torch.dot(a, a), torch.dot(b, b)
         energy = aa + bb
         rho = (2.0 * torch.dot(a, b) / energy.clamp_min(1e-12)).clamp(0.0, 1.0)
-        # 一侧是停顿或瞬态时不补。最多约 +2 dB，淡化两端严格为零。
-        total = energy + 1e-6 * previous.numel()
+        # 一侧是停顿或瞬态时不补。最多约 +3 dB，淡化两端严格为零。
+        total = energy + 2e-7 * previous.numel()
         balance = (4.0 * aa * bb / (total * total)).clamp(0.0, 1.0)
-        loss = (1.8 * speech) * balance * (1.0 - rho) * fade_out * fade_in
-        correction = torch.rsqrt((1.0 - loss).clamp_min(0.63)) - 1.0
+        # 新块有更多上下文，只在两侧能量接近时提早过渡。单边起音沿用原窗。
+        advance = speech * balance * fade_in * fade_out
+        fade_in = fade_in + advance
+        fade_out = fade_out - advance
+        mixed = previous * fade_out + current * fade_in
+        loss = (2.0 * speech) * balance * (1.0 - rho) * fade_out * fade_in
+        correction = torch.rsqrt((1.0 - loss).clamp_min(0.50)) - 1.0
         return mixed + (a * fade_out + b * fade_in) * correction
+
+    def _mix_speech_overlap(self, current, sr, speech):
+        kernel = 2 * max(1, round(sr / 8000)) + 1
+        # 自然度是图的动态输入，滑杆变化时不抓新图，也不沿用预热时的值。
+        amount = current.new_full((1,), speech) if current.is_cuda else speech
+        return run_cuda_graph(
+            self, "speech-overlap-%s" % kernel,
+            lambda a, b, out_w, in_w, value: self._speech_overlap(a, b, out_w, in_w, kernel, value),
+            self.sola_buffer, current, self.fade_out_window, self.fade_in_window, amount,
+        )
 
     def _apply_clarity(self, raw, y):
         delay = self.lookahead_frame + self.sola_buffer_frame + self.sola_search_frame // 2
@@ -3100,7 +3376,7 @@ class VoiceEngine:
             indata = indata * self.input_gain
         indata = self._apply_noise_gate(indata, speech)
         if singing is None:
-            indata = self._apply_input_agc(indata)
+            indata = self._apply_input_agc(indata, speech)
         if singing is None and self.fx_rack is not None and cur_fn == "vc":
             _sr_pre = max(8000, int(getattr(self.cfg, "samplerate", 48000) or 48000))
             indata = self.fx_rack.process_pre(indata, sr=_sr_pre)
@@ -3118,6 +3394,8 @@ class VoiceEngine:
             self._silent_samples = 0
         # 模式切换（原声 im <-> 变声 vc）时重置降噪流与效果机架缓冲，避免陈旧缓存造成杂音与尾音串扰
         if cur_fn != getattr(self, "_last_fn", cur_fn):
+            if self.rvc is not None:
+                self.rvc.reset_speech_history()
             if self._singing_tone is not None:
                 self._singing_tone.reset()
             if getattr(self, "fx_rack", None) is not None:
@@ -3144,6 +3422,7 @@ class VoiceEngine:
         if silence_bypass and not getattr(self, "_sola_has_energy", True):
             self._clarity = None
             if not getattr(self, "_silence_window_zeroed", False):
+                self.rvc.reset_speech_history()
                 if singing is not None:
                     singing.reset()
                 for buf_name in ("input_wav", "input_wav_res", "input_wav_denoise", "nr_buffer", "output_buffer"):
@@ -3278,6 +3557,7 @@ class VoiceEngine:
                 self.return_length,
                 self.cfg.f0method,
                 lookahead_16k=self.lookahead_frame_16k,
+                speech=speech,
             )
             if self.resampler2 is not None:
                 infer_wav = run_cuda_graph(
@@ -3310,12 +3590,15 @@ class VoiceEngine:
             n_rms = infer_wav.shape[0]
             win = 4 * self.zc
             pad = 2 * self.zc
+            # 沿用 40 ms 居中窗口，对话的增益约每 1 ms 估计一次。
+            # 缩短擦音和元音交界处的插值区间，不增加音频前瞻。
+            rms_hop = max(1, self.zc // 10) if speech > 0.0 else self.zc
             if use_ai_nr:
                 s0 = self.skip_head * 160
                 x1_16k = self.input_wav_res[s0 : s0 + self.return_length * 160].reshape(1, 1, -1)
                 rms1 = torch.sqrt(
                     F.avg_pool1d(
-                        x1_16k * x1_16k, kernel_size=640, stride=160, padding=320,
+                        x1_16k * x1_16k, kernel_size=640, stride=16 if speech > 0.0 else 160, padding=320,
                         count_include_pad=False,
                     )
                     + 1e-12
@@ -3328,7 +3611,7 @@ class VoiceEngine:
                 x1 = input_wav[:n_rms].reshape(1, 1, -1)
                 rms1 = torch.sqrt(
                     F.avg_pool1d(
-                        x1 * x1, kernel_size=win, stride=self.zc, padding=pad,
+                        x1 * x1, kernel_size=win, stride=rms_hop, padding=pad,
                         count_include_pad=False,
                     )
                     + 1e-12
@@ -3336,7 +3619,7 @@ class VoiceEngine:
             x2 = infer_wav.reshape(1, 1, -1)
             rms2 = torch.sqrt(
                 F.avg_pool1d(
-                    x2 * x2, kernel_size=win, stride=self.zc, padding=pad,
+                    x2 * x2, kernel_size=win, stride=rms_hop, padding=pad,
                     count_include_pad=False,
                 )
                 + 1e-12
@@ -3368,10 +3651,7 @@ class VoiceEngine:
         infer_wav = infer_wav[sola_offset:]
         overlap = infer_wav[:self.sola_buffer_frame]
         if speech > 0.0 and not silence_bypass and self.sola_buffer_frame > 0:
-            kernel = 2 * max(1, round(sr_in / 12000)) + 1
-            overlap.copy_(self._speech_overlap(
-                self.sola_buffer, overlap, self.fade_out_window, self.fade_in_window, kernel, speech
-            ))
+            overlap.copy_(self._mix_speech_overlap(overlap, sr_in, speech))
         else:
             overlap *= self.fade_in_window
             overlap += self.sola_buffer * self.fade_out_window

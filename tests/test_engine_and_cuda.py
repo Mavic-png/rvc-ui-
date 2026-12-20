@@ -208,6 +208,48 @@ class TestAsioEngine(unittest.TestCase):
         np.testing.assert_allclose(out[:24, 0], np.linspace(0, .3, 24), atol=1e-6)
         self.assertIs(e._mon_cb_buf, work)
 
+    def test_shared_wasapi_monitor_catches_up_only_during_silent_start(self):
+        e = self.eng
+        e.cfg.sg_hostapi = "Windows WASAPI"
+        e.cfg.samplerate = 44100
+        e._running = True
+        self.assertTrue(e.start_live_monitor())
+        self.addCleanup(e.stop_live_monitor)
+        ring = e._mon_ring
+        hop = 441
+        out = np.empty((hop, 2), np.float32)
+        self.assertEqual(ring.available, 3 * hop)
+        # 声卡立即消耗两个回调，再等待主输出数帧才继续取数。
+        for _ in range(2):
+            e._monitor_callback(out, hop, None, None)
+            self.assertFalse(out.any())
+            self.assertFalse(e._mon_underrun)
+        self.assertEqual(ring.available, hop)
+        ring.write(np.zeros(4 * hop, np.float32))
+        ring.write(np.full(hop, .25, np.float32))
+        e._monitor_callback(out, hop, None, None)
+        self.assertFalse(out.any())
+        self.assertEqual(ring.available, 2 * hop)
+        e._monitor_callback(out, hop, None, None)
+        e._monitor_callback(out, hop, None, None)
+        np.testing.assert_array_equal(out, .25)
+        # 无论起音有多弱都不跳过，启动期结束后也不再回收静音。
+        first = np.zeros(4 * hop, np.float32)
+        first[12] = 1.e-9
+        ring.write(first)
+        e._monitor_callback(out, hop, None, None)
+        np.testing.assert_array_equal(out[:, 0], first[:hop])
+        for _ in range(2):
+            e._monitor_callback(out, hop, None, None)
+        ring.write(np.zeros(5 * hop, np.float32))
+        e._monitor_callback(out, hop, None, None)
+        self.assertEqual(ring.available, 5 * hop)
+        e.stop_live_monitor()
+        e.cfg.sg_wasapi_exclusive = True
+        self.assertTrue(e.start_live_monitor())
+        self.assertEqual(e._mon_ring.available, 2 * hop)
+        self.assertEqual(e._mon_start_reads, 0)
+
     def test_monitor_44100_to_48000_variable_asio_buffers(self):
         e = self.eng
         e.cfg.samplerate = 44100
@@ -252,6 +294,189 @@ class TestAsioEngine(unittest.TestCase):
         burst = (8192 * 48000 + 44099) // 44100
         self.assertEqual(ring.available, burst + 960)
         np.testing.assert_array_equal(ring.read_all()[-burst + 2:], 1.)
+
+    def test_output_cushion_legacy_settings_and_bounds(self):
+        e = self.eng
+        values = dict(vars(e.cfg), pth_path="model.pth", sr_model=False, sr_device=True,
+                      crossfade_length=.04, pm=False, rmvpe=True, fcpe=False)
+        values.pop("output_cushion_ms")
+        values.pop("game_mode")
+        for value, expected in ((-2, 0), (None, 0), ("invalid", 0), (float("inf"), 0),
+                                (0, 0), (1, 20), ("115", 115), (250, 200)):
+            self.assertTrue(e.set_values(dict(values, game_mode=True, output_cushion_ms=value)))
+            self.assertEqual(e.cfg.output_cushion_ms, expected)
+            self.assertTrue(e.cfg.game_mode)
+        self.assertTrue(e.set_values(values))
+        self.assertEqual(e.cfg.output_cushion_ms, 0)
+        self.assertFalse(e.cfg.game_mode)
+
+    def test_manual_cushion_exceeds_one_block_and_keeps_asio_reserve(self):
+        e = self.eng
+        for sr in (44100, 48000):
+            e.cfg.samplerate = sr
+            e.block_frame, e.zc = sr * 8 // 100, sr // 100
+            self.stream.samplerate = sr
+            self.stream.latency = (4096 / sr, 4096 / sr)
+            for game, ms, effective in ((False, 20, 30), (False, 150, 150), (True, 0, 120),
+                                        (True, 80, 80), (True, 200, 200)):
+                e.cfg.output_cushion_ms, e.cfg.game_mode = ms, game
+                e.start_stream()
+                try:
+                    padding = round(effective * sr / 1000) + 4096 - e.zc
+                    self.assertEqual(e._out_cushion, padding)
+                    self.assertEqual(e._out_ring.available, e.block_frame + padding)
+                    status = e.status()
+                    self.assertEqual(status["output_cushion_ms"], effective)
+                    self.assertEqual(status["game_mode"], game)
+                    self.assertFalse(status["game_gpu_priority"])
+                finally:
+                    e.stop_stream()
+
+    def test_hot_model_only_prepares_when_output_is_ready(self):
+        from rvc_engine import _ModelWarmup
+        e = self.eng
+        previous = e.rvc = SimpleNamespace(net_g=SimpleNamespace())
+        candidate = SimpleNamespace(net_g=SimpleNamespace(), infer=Mock(return_value=torch.ones(12)))
+        e._running, e._io_frame = True, 480
+        e.input_wav_res = torch.zeros(640)
+        e.block_frame_16k, e.lookahead_frame_16k = 1280, 800
+        e.skip_head, e.return_length = 200, 14
+        e.naturalness = 0.70
+        job = e._model_warmup = _ModelWarmup(candidate, None)
+        ring = _AudioRingBuffer(9600)
+        ring.write(np.zeros(480, np.float32))
+        e._advance_model_warmup(ring)
+        candidate.infer.assert_not_called()
+        ring.write(np.ones(3840, np.float32))
+        steps = job.remaining
+        for i in range(steps):
+            self.assertFalse(job.finished.is_set())
+            e._advance_model_warmup(ring)
+            self.assertEqual(candidate.infer.call_count, i + 1)
+        self.assertTrue(job.finished.is_set())
+        self.assertIsNone(e._model_warmup)
+        self.assertIsNone(job.error)
+        self.assertIs(e.rvc, previous)
+        self.assertEqual(ring.available, 4320)
+        np.testing.assert_array_equal(ring.read_exact(4320)[480:], np.ones(3840))
+
+    def test_bad_hot_model_preserves_current_stream(self):
+        from rvc_engine import _ModelWarmup
+        e = self.eng
+        current = e.rvc = SimpleNamespace(net_g=SimpleNamespace())
+        candidate = SimpleNamespace(net_g=SimpleNamespace(), infer=Mock(side_effect=ValueError("bad weights")))
+        e._running = True
+        e.input_wav_res = torch.zeros(640)
+        e.block_frame_16k, e.lookahead_frame_16k = 1280, 800
+        e.skip_head, e.return_length = 200, 14
+        job = e._model_warmup = _ModelWarmup(candidate, None)
+        e._advance_model_warmup(SimpleNamespace(available=4800))
+        self.assertIsInstance(job.error, ValueError)
+        self.assertTrue(job.finished.is_set())
+        self.assertIsNone(e._model_warmup)
+        self.assertIs(e.rvc, current)
+        self.assertTrue(e._running)
+        self.assertFalse(e._faulted)
+
+    def test_manual_cushion_is_not_reclaimed_during_silence(self):
+        e = self.eng
+        e.cfg.samplerate = 48000
+        e.cfg.output_cushion_ms = 150
+        e._io_frame, e.block_frame, e._out_cushion = 480, 3840, 7200
+        e.rvc = object()
+        e._running = True
+        e._zero_block = np.zeros(e.block_frame, np.float32)
+        e._in_ring = Mock()
+        e._out_ring = _AudioRingBuffer(4 * e.cfg.samplerate)
+        e._out_ring.write(np.zeros(e.block_frame + e._out_cushion, np.float32))
+        def consume(n):
+            self.assertEqual(e._out_ring.available, 3840 + 7200)
+            e._out_ring.read_exact(n)
+            if e._in_ring.read_exact.call_count == 100:
+                e._running = False
+            return e._zero_block
+        e._in_ring.read_exact.side_effect = consume
+        e._process_block = lambda x: x
+        e._run_blocks()
+        self.assertEqual(e._out_cushion, 7200)
+
+    def test_game_reserve_only_adjusts_quiet_audio_and_respects_bounds(self):
+        from collections import deque
+        sr, hop = 48000, 480
+        adjust = VoiceEngine._quiet_reserve_delta
+        for block in (2 * hop, 8 * hop, 25 * hop):
+            quiet = np.zeros(block, np.float32)
+            def delta(signal, duration, room, costs):
+                return adjust(signal, deque([room * hop] * 2, maxlen=2), duration * hop,
+                              hop, sr, block, costs, game_mode=True)
+            busy = [17 * hop, 18 * hop]
+            self.assertEqual(delta(quiet, 12, 1, busy), min(block, 4 * hop))
+            self.assertEqual(delta(quiet + .001, 12, 1, busy), 0)
+            self.assertEqual(delta(quiet, 20, 0, busy), 0)
+            self.assertEqual(delta(quiet, 17, 8, []), -hop)
+            self.assertEqual(delta(quiet, 12, 8, []), 0)
+            self.assertEqual(delta(quiet, 19, 0, busy), hop)
+
+    def test_gpu_priority_only_restores_its_own_change(self):
+        from rvc_engine import _WindowsGpuPriority
+        for initial, final, changes in ((2, 3, [3, 2]), (3, 3, []), (4, 4, []), (2, 4, [3])):
+            priority = _WindowsGpuPriority.__new__(_WindowsGpuPriority)
+            priority._previous = None
+            priority._read = Mock(side_effect=[initial, final])
+            changed = []
+            priority._write = changed.append
+            priority.enable()
+            priority.restore()
+            priority.restore()
+            self.assertEqual(changed, changes)
+
+    def test_game_worker_priority_cleanup_and_unsupported_driver(self):
+        from threading import Event
+        e = self.eng
+        e.rvc_config.device = "cuda:0"
+        e.cfg.game_mode = True
+        with patch("rvc_engine.sys.platform", "win32"), patch("rvc_engine._WindowsGpuPriority") as factory:
+            e._prepare_worker = Mock(side_effect=RuntimeError("warmup"))
+            e._run_blocks = Mock()
+            errors, ready = [], Event()
+            e._worker_loop(ready, errors)
+            self.assertTrue(ready.is_set())
+            self.assertEqual(str(errors[0]), "warmup")
+            factory.return_value.restore.assert_called_once()
+            self.assertFalse(e._game_gpu_priority)
+            e._run_blocks.assert_not_called()
+            factory.side_effect = OSError("unsupported")
+            e._prepare_worker = Mock()
+            errors, ready = [], Event()
+            e._worker_loop(ready, errors)
+            self.assertTrue(ready.is_set())
+            self.assertFalse(errors)
+            e._run_blocks.assert_called_once()
+            self.assertFalse(e._game_gpu_priority)
+            factory.reset_mock()
+            e.cfg.game_mode = False
+            e._worker_loop(Event(), [])
+            factory.assert_not_called()
+
+    def test_hardware_and_output_ring_underflows_are_distinguishable(self):
+        e = self.eng
+        e.cfg.samplerate = 48000
+        e.block_frame, e.zc = 4800, 480
+        e.start_stream()
+        try:
+            x = np.zeros((480, 1), np.float32)
+            out = np.empty_like(x)
+            e.audio_callback(x, out, 480, None, SimpleNamespace(output_underflow=True))
+            self.assertEqual(e.stats_snapshot()["output_underruns"], 0)
+            e._out_ring.clear()
+            for _ in range(3):
+                e.audio_callback(x, out, 480, None, None)
+            self.assertEqual(e.stats_snapshot()["underflows"], 2)
+            self.assertEqual(e.stats_snapshot()["output_underruns"], 1)
+            e.reset_stats()
+            self.assertEqual(e.stats_snapshot()["output_underruns"], 0)
+        finally:
+            e.stop_stream()
 
     def test_variable_hardware_callbacks_and_large_buffer_reserve(self):
         e = self.eng
@@ -404,6 +629,173 @@ class TestEngineAndCuda(unittest.TestCase):
         self.assertFalse(gated([.003, 0., 0., .05], 1.)[0].any())
         self.assertEqual(gated([.003, .05], 1.)[0, 0], 0.)
 
+    def test_speech_gate_quiet_room_onset_and_stationary_floor(self):
+        if VoiceEngine is None:
+            self.skipTest(_ENGINE_IMPORT_ERR)
+        eng = VoiceEngine.__new__(VoiceEngine)
+        eng.cfg = SimpleNamespace(threhold=-55)
+        eng.zc = 480
+        eng._gate_gain = 0.
+        bed = np.full(4800, .00055, dtype=np.float32)
+        for _ in range(10):
+            self.assertFalse(eng._apply_noise_gate(bed, 1.).any())
+        blank = np.zeros_like(bed)
+        for _ in range(5):
+            eng._apply_noise_gate(blank, 1.)
+        # 低底噪后的短送气恰好在块首。保留第一采样的连续性并迅速打开。
+        burst = bed.copy()
+        burst[480:] = 0.
+        y = eng._apply_noise_gate(burst, 1.)
+        self.assertEqual(y[0], 0.)
+        self.assertGreater(y[120], burst[120] * .7)
+        self.assertFalse(y[480:].any())
+        self.assertEqual(eng._gate_hold, 0)
+        for _ in range(6):
+            eng._apply_noise_gate(blank, 1.)
+        self.assertEqual(eng._gate_gain, 0.)
+        self.assertFalse(eng._apply_noise_gate(burst, 0.).any())
+        self.assertIsNone(eng._gate_floor)
+        eng._apply_slider("threhold", -60)
+        self.assertIs(eng._apply_noise_gate(burst, 1.), burst)
+        self.assertIsNone(eng._gate_floor)
+
+    def test_speech_agc_preserves_pauses_peaks_and_block_time(self):
+        if VoiceEngine is None:
+            self.skipTest(_ENGINE_IMPORT_ERR)
+
+        def engine():
+            eng = VoiceEngine.__new__(VoiceEngine)
+            eng.cfg = SimpleNamespace(samplerate=48000)
+            return eng
+
+        a, b = engine(), engine()
+        soft = np.full(4800, .025, np.float32)
+        a._apply_input_agc(soft, 1.)
+        for part in np.split(soft, 2):
+            b._apply_input_agc(part, 1.)
+        self.assertAlmostEqual(a._speech_rms, b._speech_rms)
+        before = (a._speech_rms, a._agc_gain)
+        self.assertFalse(a._apply_input_agc(soft * 0., 1.).any())
+        self.assertEqual(before, (a._speech_rms, a._agc_gain))
+        loud = soft * 30
+        limited = a._apply_input_agc(loud, 1.)
+        self.assertLess(a._agc_gain, before[1])
+        self.assertLessEqual(np.max(np.abs(limited)), .951)
+        self.assertTrue(np.all(loud == .75))
+        a._apply_input_agc(soft, 0.)
+        self.assertIsNone(a._speech_rms)
+        # 自然度关闭时保持原有的稳声响应。
+        legacy = engine()
+        legacy._apply_input_agc(soft, 0.)
+        self.assertAlmostEqual(legacy._agc_gain, 1 + .15 * (2.9 - 1))
+        self.assertLess(before[1], legacy._agc_gain)
+
+    def test_realtime_content_keeps_feature_grid_and_legacy_paths(self):
+        if VoiceEngine is None:
+            self.skipTest(_ENGINE_IMPORT_ERR)
+        from tools.fast_rtrvc import FastRVC
+        rvc = FastRVC.__new__(FastRVC)
+        rvc.model, rvc.is_half = object(), False
+
+        def extract(model, source, version, padding_mask):
+            self.assertIs(model, rvc.model)
+            self.assertIsNone(padding_mask)
+            # HuBERT 的卷积感受野 400 点，步长 320 点。
+            count = (source.size(1) - 400) // 320 + 1
+            return torch.arange(count, dtype=source.dtype).view(1, -1, 1)
+
+        with patch("tools.fast_rtrvc.extract_hubert_features", side_effect=extract) as mock:
+            for frames in (18, 19, 218, 219):
+                audio = torch.ones(frames * 160)
+                rvc.version, rvc.if_f0 = "v2", 1
+                content = rvc.realtime_content(audio, 1.)
+                source = mock.call_args.args[1].reshape(-1)
+                self.assertTrue(torch.equal(source[:audio.numel()], audio))
+                self.assertGreater(source.numel(), audio.numel())
+                self.assertFalse(source[audio.numel():].any())
+                self.assertEqual(content.size(1), (frames + 1) // 2)
+                self.assertEqual(content.repeat_interleave(2, 1)[:, :frames].size(1), frames)
+                self.assertTrue(torch.all(content[:, 1:] - content[:, :-1] == 1.))
+                for version, f0, speech in (("v2", 1, 0.), ("v1", 1, 1.), ("v2", 0, 1.)):
+                    rvc.version, rvc.if_f0 = version, f0
+                    legacy = rvc.realtime_content(audio, speech)
+                    self.assertEqual(mock.call_args.args[1].numel(), audio.numel())
+                    self.assertEqual(legacy[0, -1], legacy[0, -2])
+
+    def test_speech_history_keeps_audio_and_pitch_aligned_and_clears_warmup(self):
+        if VoiceEngine is None:
+            self.skipTest(_ENGINE_IMPORT_ERR)
+        from tools.fast_rtrvc import FastRVC
+        rvc = FastRVC.__new__(FastRVC)
+        rvc.version, rvc.if_f0 = "v2", 1
+        rvc.cache_pitch = torch.arange(300)
+        rvc.cache_pitchf = rvc.cache_pitch.float() + .5
+        rvc._phase_anchor = torch.zeros(1)
+        rvc.reset_speech_history()
+        audio = torch.zeros(219, 160)
+        audio[:80] = torch.arange(1, 81).view(-1, 1) / 100.
+        original = audio[:80].clone()
+        rvc._speech_history(audio.flatten(), 10, 200, 1.)
+        # 模拟滑动窗口原地覆盖，停顿前的远端历史不能被改写或进入待输出区。
+        audio[:80].zero_()
+        audio[80:] = .02
+        wav, (p, f) = rvc._speech_history(audio.flatten(), 10, 200, 1.)
+        torch.testing.assert_close(wav.view_as(audio)[:80], original)
+        torch.testing.assert_close(wav.view_as(audio)[80:], audio[80:])
+        torch.testing.assert_close(p, torch.arange(91, 171))
+        torch.testing.assert_close(f, p.float() + .5)
+        self.assertFalse(audio[:80].any())
+        # 恢复有声时同步推进 10 帧。不能把原窗口之外的历史写回实时基频。
+        audio[70:80] = .15
+        rvc.cache_pitch.add_(100)
+        rvc.cache_pitchf.add_(100)
+        wav, (p, f) = rvc._speech_history(audio.flatten(), 10, 200, 1.)
+        torch.testing.assert_close(wav.view_as(audio)[:70], original[10:])
+        torch.testing.assert_close(wav.view_as(audio)[70:], audio[70:])
+        torch.testing.assert_close(p[:70], torch.arange(101, 171))
+        torch.testing.assert_close(p[70:], torch.arange(261, 271))
+        torch.testing.assert_close(f, p.float() + .5)
+        torch.testing.assert_close(rvc.cache_pitch, torch.arange(100, 400))
+        wav, _ = rvc._speech_history(torch.zeros_like(wav), 10, 200, 1.)
+        self.assertFalse(wav.any())
+        rvc._speech_history(audio.flatten(), 10, 200, 1.)
+        rvc.reset_flow_noise()
+        self.assertIsNone(rvc._speech_prefix)
+        for shift, head, speech in ((10, 200, 0.), (10, 100, 1.), (60, 200, 1.)):
+            x = audio.flatten()
+            unmodified, prefix = rvc._speech_history(x, shift, head, speech)
+            self.assertIs(unmodified, x)
+            self.assertIsNone(prefix)
+            self.assertIsNone(rvc._speech_prefix)
+
+    def test_rmvpe_split_decode_and_pitch_slider(self):
+        if VoiceEngine is None:
+            self.skipTest(_ENGINE_IMPORT_ERR)
+        from tools.fast_rtrvc import FastRVC
+        rvc = FastRVC.__new__(FastRVC)
+        rvc.device = "cpu"
+        rvc.f0_conf_gate = rvc.f0_smooth = False
+        rvc.preserve_unvoiced = True
+        rvc.naturalness, rvc._f0_ema_semi = .4, None
+        rvc._active_rms_ema = None
+        f0 = np.array([0., 0., 180., 190., 205., 220., 235., 240., 0., 0.], np.float32)
+        rvc.model_rmvpe = SimpleNamespace(
+            device="cpu", extract_mel=lambda x, center: x,
+            mel2hidden=lambda mel: torch.ones((1, f0.size, 360)),
+            decode=lambda hidden, thred: f0.copy(),
+        )
+        samples = torch.full((160 * f0.size,), .08)
+        pitch, reference = rvc.get_f0_rmvpe(samples, 0.)
+        prediction = rvc._predict_rmvpe(samples)
+        self.assertEqual(prediction[0].shape, (f0.size, 360))
+        np.testing.assert_allclose(prediction[1], .08, atol=1e-6)
+        p, actual = rvc._decode_rmvpe(samples, 0., *prediction)
+        self.assertTrue(torch.equal(pitch, p))
+        torch.testing.assert_close(reference, actual)
+        p, shifted = rvc._decode_rmvpe(samples, 3., *prediction, center_rate=.025)
+        self.assertTrue(torch.all(p[reference == 0.] == 1))
+        torch.testing.assert_close(shifted, reference * 2 ** .25, rtol=1e-5, atol=1e-5)
+
     def test_speech_envelope_preserves_silence_and_slider_endpoints(self):
         if VoiceEngine is None:
             self.skipTest(_ENGINE_IMPORT_ERR)
@@ -420,6 +812,21 @@ class TestEngineAndCuda(unittest.TestCase):
         self.assertTrue(old[2] < new[2] < 1.)
         self.assertEqual(new[3], 1.)
         self.assertTrue(1. < new[4] < old[4])
+
+    def test_quiet_breath_stays_near_offline_level(self):
+        if VoiceEngine is None:
+            self.skipTest(_ENGINE_IMPORT_ERR)
+        env = VoiceEngine._speech_envelope
+        # 同一声学窗口内 40 倍的均方根幅值差，原有增强很容易放大吸气声。
+        mic = torch.tensor([.0001, .0032, .006, .012, .030, .064, .10])
+        model = torch.full_like(mic, .128)
+        offline = env(mic, model, .28, 0.)
+        voice = env(mic, model, .28, 1.)
+        self.assertTrue(torch.isfinite(voice).all())
+        self.assertTrue((voice[1:] > voice[:-1]).all())
+        self.assertTrue((voice >= offline).all())
+        self.assertLess(float((voice / offline).max()), 1.4)
+        self.assertLess(float((voice / offline)[0]), 1.03)
 
     def test_speech_overlap_endpoints_coherence_and_cuda_replay(self):
         if VoiceEngine is None:
@@ -456,6 +863,39 @@ class TestEngineAndCuda(unittest.TestCase):
             self.assertGreaterEqual(stats["replays"], 3)
         finally:
             clear_cuda_graph_cache(owner)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA unavailable")
+    def test_speech_graph_uses_live_slider_mic_and_pitch(self):
+        if VoiceEngine is None:
+            self.skipTest(_ENGINE_IMPORT_ERR)
+        self.assertTrue(configure_cuda_graph("cuda:0"))
+        eng = VoiceEngine.__new__(VoiceEngine)
+        eng.skip_head, eng.return_length = 30, 16
+        eng.rvc = SimpleNamespace(cache_pitchf=torch.zeros(49, device="cuda"))
+        eng.input_wav_res = torch.full((49 * 160,), .01, device="cuda")
+        t = torch.arange(1920, dtype=torch.float32, device="cuda")
+        eng.sola_buffer = .05 * torch.sin(t)
+        new = .05 * torch.cos(t)
+        w = eng.fade_in_window = t / 1919
+        eng.fade_out_window = 1 - w
+        wav = torch.ones(16 * 480, device="cuda")
+        try:
+            for strength, pitch, level in (
+                (1., 0., .01), (.3, 230., .01), (.6, 0., .12), (.4, 0., .01),
+            ):
+                eng.rvc.cache_pitchf.fill_(pitch)
+                eng.input_wav_res.fill_(level)
+                y = eng._mix_speech_overlap(new, 48000, strength)
+                ref = eng._speech_overlap(eng.sola_buffer, new, 1 - w, w, 13, strength)
+                torch.testing.assert_close(y, ref, atol=1e-6, rtol=1e-5)
+                out = eng._apply_breath_tamer(wav, strength)
+                expected = 1. if pitch or level > .085 else .335 + .225 * strength
+                self.assertAlmostEqual(float(out[4 * 480]), expected, places=5)
+            stats = get_cuda_graph_stats(eng)
+            self.assertEqual((stats["captures"], stats["failures"], stats["fallbacks"]), (2, 0, 0))
+            self.assertGreaterEqual(stats["replays"], 6)
+        finally:
+            clear_cuda_graph_cache(eng)
 
     def test_breath_tamer_keeps_fricatives_and_attenuates_breath(self):
         if VoiceEngine is None:
@@ -855,6 +1295,78 @@ class TestEngineAndCuda(unittest.TestCase):
         self.assertTrue(st.closed)
         self.assertIsNone(eng._worker_thread)
         self.assertFalse(eng._running)
+
+    def test_capture_error_ends_capture_and_restores_stream(self):
+        from tools import cuda_graph as cg
+        graph = Mock()
+        side = Mock()
+        fail = Mock(side_effect=ValueError("test capture error"))
+        x = torch.zeros(3)
+        with patch.object(cg.torch, "cuda") as cuda, patch.object(cg, "_capture_stream", return_value=side):
+            cuda.CUDAGraph.return_value = graph
+            with self.assertRaisesRegex(ValueError, "test capture error"):
+                cg._CapturedCall(fail, (x,), prewarmed=True)
+            cuda.synchronize.assert_called_once_with(x.device)
+            graph.capture_begin.assert_called_once_with(pool=None)
+            graph.capture_end.assert_called_once()
+            cuda.stream.return_value.__exit__.assert_called_once()
+            cuda.empty_cache.assert_not_called()
+            cuda.graph.assert_not_called()
+
+    def test_staged_warmup_restarts_for_new_shapes(self):
+        from tools import cuda_graph as cg
+        owner = SimpleNamespace()
+        steps = cg.stage_cuda_graph_warmup(None, owner)
+        cache = owner._rvc_cuda_graph_cache
+        x = torch.ones(2)
+        y = torch.ones(4)
+        def twice(t):
+            return t * 2
+        with patch.object(cg, "_warmup_step", side_effect=lambda fn, args: fn(*args)) as step, \
+                patch.object(cg, "_CapturedCall") as capture, patch.object(cache, "_get_pool_state", return_value=None):
+            capture.return_value.capture_ms = 1.0
+            capture.return_value.replay.side_effect = lambda args: twice(*args)
+            for t in [x, x] + [y] * (steps - 1):
+                torch.testing.assert_close(cache.run(("hot",), twice, (t,)), t * 2)
+            capture.assert_not_called()
+            self.assertEqual(step.call_count, steps + 1)
+            for t in [y, y * 3]:
+                torch.testing.assert_close(cache.run(("hot",), twice, (t,)), t * 2)
+            capture.assert_called_once()
+            self.assertTrue(capture.call_args.kwargs["prewarmed"])
+            self.assertEqual(cache.fallback_count, 0)
+            cg.stage_cuda_graph_warmup(owner)
+            self.assertIs(owner._rvc_cuda_graph_cache, cache)
+            cg.clear_cuda_graph_cache(owner)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA unavailable")
+    def test_hot_cuda_graph_replays_live_values_without_global_cleanup(self):
+        from tools import cuda_graph as cg
+        self.assertTrue(configure_cuda_graph("cuda:0"))
+        owner = SimpleNamespace()
+        steps = cg.stage_cuda_graph_warmup(owner)
+        try:
+            with patch.object(torch.cuda, "graph", wraps=torch.cuda.graph) as context, \
+                    patch.object(torch.cuda, "empty_cache", wraps=torch.cuda.empty_cache) as empty:
+                streams = [torch.cuda.Stream(device='cuda:0'), torch.cuda.Stream(device='cuda:0')]
+                results = []
+                for i in range(steps + 4):
+                    with torch.cuda.stream(streams[i % 2]):
+                        x = torch.full((2, 256), float(i), device="cuda:0")
+                        y = run_cuda_graph(owner, "hot", lambda z: z * 3.0 + 1.0, x)
+                        results.append((y, x * 3.0 + 1.0))
+                torch.cuda.synchronize('cuda:0')
+                for y, expected in results:
+                    torch.testing.assert_close(y, expected)
+                context.assert_not_called()
+                empty.assert_not_called()
+            stats = get_cuda_graph_stats(owner)
+            self.assertEqual(stats["captures"], 1)
+            self.assertEqual(stats["replays"], 5)
+            self.assertEqual(stats["failures"], 0)
+            self.assertEqual(stats["fallbacks"], 0)
+        finally:
+            clear_cuda_graph_cache(owner)
 
     def test_cuda_graph_shared_pool_and_cleanup(self):
         if not torch.cuda.is_available():

@@ -14,6 +14,7 @@ MAX_CACHE_ENV = "RVC_CUDA_GRAPH_MAX_CACHE"
 MAX_CAPTURES_ENV = "RVC_CUDA_GRAPH_MAX_CAPTURES"
 DEFAULT_MAX_CACHE = 8
 DEFAULT_MAX_CAPTURES = 16
+_WARMUP_STEPS = 3
 _probe_lock = threading.Lock()
 _probe_results = {}
 _initial_env = os.environ.get(ENV_NAME)
@@ -226,8 +227,20 @@ class _SharedPoolState:
         self.last_stream_id = None
 
 
+_capture_streams = {}
+
+
+def _capture_stream(device):
+    """在全局抓图锁内按设备复用非默认流，避免每次切换都新建流和 BLAS 工作区。"""
+    stream = _capture_streams.get(device)
+    if stream is None:
+        stream = torch.cuda.Stream(device=device)
+        _capture_streams[device] = stream
+    return stream
+
+
 class _CapturedCall:
-    def __init__(self, function, inputs, namespace="", pool_state=None):
+    def __init__(self, function, inputs, namespace="", pool_state=None, prewarmed=False):
         started = time.perf_counter()
         self.lock = threading.RLock()
         self._pool_state = pool_state
@@ -238,35 +251,33 @@ class _CapturedCall:
             static.copy_(value)
         device = self.inputs[0].device
         with torch.cuda.device(device):
-            current = torch.cuda.current_stream(device)
-            warmup = torch.cuda.Stream(device=device)
-            warmup.wait_stream(current)
-            with torch.cuda.stream(warmup), torch.no_grad():
-                for _ in range(3):
-                    output = function(*self.inputs)
-            current.wait_stream(warmup)
-            torch.cuda.synchronize(device)
-            self.graph = torch.cuda.CUDAGraph()
-            cap_stream = torch.cuda.Stream(device=device)
             p_lock = pool_state.lock if pool_state is not None else None
             if p_lock is not None:
                 p_lock.acquire()
             try:
                 with _capture_lock:
-                    g_ctx = (
-                        torch.cuda.graph(self.graph, pool=pool_state.pool, stream=cap_stream)
-                        if pool_state is not None
-                        else torch.cuda.graph(self.graph, stream=cap_stream)
-                    )
-                    with g_ctx, torch.no_grad():
-                        self.output = function(*self.inputs)
+                    current = torch.cuda.current_stream(device)
+                    cap_stream = _capture_stream(device)
+                    cap_stream.wait_stream(current)
+                    with torch.cuda.stream(cap_stream), torch.no_grad():
+                        if not prewarmed:
+                            for _ in range(_WARMUP_STEPS):
+                                function(*self.inputs)
+                        # torch.cuda.graph 的入口会强制全堆 GC 和清空显存缓存，
+                        # 阻塞音频回调。此处只同步设备，保留默认 global 安全检查。
+                        torch.cuda.synchronize(device)
+                        self.graph = torch.cuda.CUDAGraph()
+                        self.graph.capture_begin(pool=pool_state.pool if pool_state is not None else None)
+                        try:
+                            self.output = function(*self.inputs)
+                        finally:
+                            self.graph.capture_end()
             finally:
                 if p_lock is not None:
                     p_lock.release()
             self.done_event = torch.cuda.Event(blocking=False) if pool_state is None else None
         self.capture_ms = (time.perf_counter() - started) * 1000.0
         self._last_stream_id = None
-        del output
 
     def replay(self, inputs):
         ps = self._pool_state
@@ -326,8 +337,30 @@ class _CapturedCall:
                 ps.lock.release()
 
 
+def _warmup_step(function, inputs):
+    """预热一步。结果供下游重采样使用，归还前复制到调用者所在的流。"""
+    device = inputs[0].device
+    with _capture_lock, torch.cuda.device(device), torch.no_grad():
+        current = torch.cuda.current_stream(device)
+        side = _capture_stream(device)
+        side.wait_stream(current)
+        try:
+            with torch.cuda.stream(side):
+                output = function(*inputs)
+        finally:
+            current.wait_stream(side)
+        try:
+            return _clone_output(output)
+        finally:
+            # 复制完成前不能让侧流的分配器重用 output 的存储。
+            side.wait_stream(current)
+
+
 class _GraphCache:
-    def __init__(self):
+    def __init__(self, staged=False):
+        self._staged = staged
+        self._warm_signature = None
+        self._warm_count = 0
         self.entries = OrderedDict()
         self.failures = set()
         self.lock = threading.RLock()
@@ -388,6 +421,7 @@ class _GraphCache:
     def run(self, key, function, inputs):
         signature = key + tuple(_tensor_signature(value) for value in inputs)
         entry = None
+        prewarmed = False
         with self.lock:
             if signature in self.failures:
                 self.fallback_count += 1
@@ -395,6 +429,18 @@ class _GraphCache:
             entry = self.entries.get(signature)
             if entry is not None:
                 self.entries.move_to_end(signature)
+            elif self._staged:
+                # 仅新热切的模型使用。输入形状或解码参数变化时从头计数。
+                if signature != self._warm_signature:
+                    self._warm_signature = signature
+                    self._warm_count = 0
+                if self._warm_count < _WARMUP_STEPS:
+                    output = _warmup_step(function, inputs)
+                    self._warm_count += 1
+                    return output
+                self._staged = False
+                self._warm_signature = None
+                prewarmed = True
             elif self.capture_count >= self.max_captures:
                 # 超过常规抓图上限（如连续拖动声线滑杆）时默认走 eager；
                 # 但若同一参数稳定命中 >= 4 次且距上次抓图 >= 2s（未超硬上限 3×），允许为稳定形态补抓一张图。
@@ -415,7 +461,7 @@ class _GraphCache:
         if entry is None:
             try:
                 ps = self._get_pool_state(inputs[0].device)
-                entry = _CapturedCall(function, inputs, str(key), pool_state=ps)
+                entry = _CapturedCall(function, inputs, str(key), pool_state=ps, prewarmed=prewarmed)
             except Exception as exc:
                 with self.lock:
                     self.failures.add(signature)
@@ -458,6 +504,15 @@ class _GraphCache:
         with self.lock:
             self.replay_count += 1
         return output
+
+
+def stage_cuda_graph_warmup(*owners):
+    """只为尚无缓存的对象分摊首次预热，已有图和普通开流路径不变。"""
+    with _cache_attr_lock:
+        for owner in owners:
+            if owner is not None and getattr(owner, "_rvc_cuda_graph_cache", None) is None:
+                owner._rvc_cuda_graph_cache = _GraphCache(staged=True)
+    return _WARMUP_STEPS + 1
 
 
 def run_cuda_graph(owner, namespace, function, *inputs):

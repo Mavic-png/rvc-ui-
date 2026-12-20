@@ -813,6 +813,7 @@ class FastRVC(rvc_for_realtime.RVC):
         self.vocoder_fp32 = bool(want_vocoder_fp32)
         self.coherent_flow_noise = True
         self.naturalness = 0.0
+        self._speech_prefix = None
         self._f0_ema_semi = None
         self._conf_pitch_ref_semi = None
         self._conf_ref_stale_blocks = 0
@@ -1034,7 +1035,8 @@ class FastRVC(rvc_for_realtime.RVC):
             pitchf = torch.from_numpy(np.asarray(f0, dtype=np.float32))
         else:
             pitchf = f0
-        pitchf = pitchf.float().to(self.device).reshape(-1)
+        # 同一流中的 Mel 量化和解码会顺序读取。避免在此等 HuBERT 全部跑完。
+        pitchf = pitchf.float().to(self.device, non_blocking=True).reshape(-1)
         pitchf = torch.nan_to_num(pitchf, nan=0.0, posinf=0.0, neginf=0.0)
         f0_mel = 1127.0 * torch.log(1.0 + torch.clamp(pitchf, min=0.0) / 700.0)
         f0_mel_min = float(getattr(self, "f0_mel_min", 1127.0 * math.log(1.0 + 50.0 / 700.0)))
@@ -1048,7 +1050,7 @@ class FastRVC(rvc_for_realtime.RVC):
         coarse = torch.round(f0_mel.clamp(1.0, 255.0)).long()
         return coarse, pitchf
 
-    def _reshape_f0_natural(self, f0_shifted, f0_up_key):
+    def _reshape_f0_natural(self, f0_shifted, f0_up_key, center_rate=0.12):
         """0 延迟跨声线自然度重塑：温和展宽平直语调起伏 + 句尾软托底/软顶防中性恐怖谷露馅。"""
         amt = float(getattr(self, "naturalness", 0.0) or 0.0)
         if amt <= 0.005:
@@ -1058,14 +1060,17 @@ class FastRVC(rvc_for_realtime.RVC):
         if int(np.count_nonzero(voiced)) < 4:
             return out
         semi = 12.0 * np.log2(out[voiced])
-        med = float(np.median(semi))
+        # 历史中心放在输入音域。热调变调或共振峰时，目标音高立即跟随新值。
+        up = float(f0_up_key or 0.0)
+        med = float(np.median(semi)) - up
         # 单次快照避免与 UI 线程 change_naturalness(0) 置 None 发生竞态
         prev_ema = self._f0_ema_semi
         if prev_ema is None or abs(med - prev_ema) > 9.0:
             center = med
         else:
-            center = 0.88 * prev_ema + 0.12 * med
+            center = (1.0 - center_rate) * prev_ema + center_rate * med
         self._f0_ema_semi = center
+        center += up
 
         # 1) 轻柔语调起伏微展（严格保持原始自然旋律，不产生电音平直感）
         stretch = 1.0 + 0.12 * amt
@@ -1073,7 +1078,6 @@ class FastRVC(rvc_for_realtime.RVC):
         semi = center + 11.0 * np.tanh((delta * stretch) / 11.0)
 
         # 2) 严格单调（斜率恒 >= 0.58）超低音防气泡音保护：放行 180-235 Hz 正常女声句尾自然落音
-        up = float(f0_up_key or 0.0)
         if up >= 4.5:
             edge_semi = 12.0 * math.log2(175.0 + 10.0 * amt)
             lo = semi < edge_semi
@@ -1135,7 +1139,7 @@ class FastRVC(rvc_for_realtime.RVC):
             out[:n_f][quiet] = 0.0
         return out
 
-    def _finalize_f0(self, f0, f0_up_key):
+    def _finalize_f0(self, f0, f0_up_key, center_rate=0.12):
         if getattr(self, "preserve_unvoiced", True):
             f0 = self._bridge_short_unvoiced(f0, max_gap=3)
         else:
@@ -1143,10 +1147,14 @@ class FastRVC(rvc_for_realtime.RVC):
             if np.any(~uv):
                 f0[uv] = np.interp(np.where(uv)[0], np.where(~uv)[0], f0[~uv])
         f0 = f0 * pow(2, f0_up_key / 12)
-        f0 = self._reshape_f0_natural(f0, f0_up_key)
+        f0 = self._reshape_f0_natural(f0, f0_up_key, center_rate)
         return self.get_f0_post(f0)
 
     def get_f0_rmvpe(self, x, f0_up_key):
+        return self._decode_rmvpe(x, f0_up_key, *self._predict_rmvpe(x))
+
+    def _predict_rmvpe(self, x):
+        """先取回音高分布与帧能量，让后续 CPU 解码可与 HuBERT 并行。"""
         if not hasattr(self, "model_rmvpe"):
             self.model_rmvpe = create_rmvpe_model(
                 "assets/rmvpe/rmvpe.pt", is_half=self.is_half, device=self.device,
@@ -1173,8 +1181,11 @@ class FastRVC(rvc_for_realtime.RVC):
         else:
             hidden_np = np.asarray(hidden[0], dtype=np.float32)
         frm_np = frm_t.cpu().numpy() if frm_t is not None else None
+        return hidden_np, frm_np
+
+    def _decode_rmvpe(self, x, f0_up_key, hidden_np, frm_np, center_rate=0.12):
         max_prob = np.max(hidden_np, axis=1)
-        f0 = rmvpe.decode(hidden_np, thred=0.03)
+        f0 = self.model_rmvpe.decode(hidden_np, thred=0.03)
         voiced_raw = f0 > 0.0
         self.last_f0_conf = max_prob
         self.last_f0_conf_mean = (
@@ -1186,7 +1197,7 @@ class FastRVC(rvc_for_realtime.RVC):
         if getattr(self, "preserve_unvoiced", True):
             f0 = self._release_quiet_tail_f0(f0, x, frm_precomputed=frm_np)
         self.last_f0_gated_frames = gated
-        return self._finalize_f0(f0, f0_up_key)
+        return self._finalize_f0(f0, f0_up_key, center_rate)
 
     def _build_noise_ring(self, inter_ch):
         """一次性生成带尾部环绕镜像的 GPU 高斯白噪表（零逐块 CPU RNG 与 H2D 拷贝，兼容 CUDA Graph）。"""
@@ -1196,6 +1207,7 @@ class FastRVC(rvc_for_realtime.RVC):
 
     def reset_flow_noise(self):
         """刷新 Flow 隐变量环形白噪表与动态统计状态（避免预热正弦波污染首句声线）。"""
+        self.reset_speech_history()
         self._f0_ema_semi = None
         self._warp_offset = 0
         self._phase_anchor.zero_()
@@ -1267,9 +1279,62 @@ class FastRVC(rvc_for_realtime.RVC):
             pitchf = torch.from_numpy(np.asarray(pitchf, dtype=np.float32)).to(self.device)
         return coarse, pitchf
 
+    def reset_speech_history(self):
+        self._speech_prefix = None
+
+    def _speech_history(self, input_wav, shift, skip_head, speech):
+        """只在远端历史中跳过连续静音。近端、待输出区和真实前瞻均按原时钟推进。"""
+        # 以 10 ms 为单位。至少留足 1.2 秒未改动的历史给音高分析和解码器。
+        size, quiet_frames = 80, 48
+        if (speech <= 0.0 or self.version != "v2" or self.if_f0 != 1
+                or skip_head < size + 120 or shift > quiet_frames):
+            self.reset_speech_history()
+            return input_wav, None
+
+        # 此时音高缓存尚未左移。对应同一段历史的音高从原位置往后取 shift 帧。
+        start = shift - input_wav.numel() // 160
+        left = input_wav[:size * 160].view(size, 160)
+        current = (left, self.cache_pitch[start:start + size], self.cache_pitchf[start:start + size])
+        previous = self._speech_prefix
+        if previous is None:
+            # 不保留指向滑动窗口的视图。
+            self._speech_prefix = tuple(x.clone() for x in current)
+            return input_wav, None
+
+        # 仅当远端末尾持续安静时才暂停滚动。整窗已静音就丢弃上句话。
+        # 两个条件留在设备上，避免为了判断停顿而同步 GPU。
+        quiet = left[-quiet_frames:].float().square().mean() < 0.002**2
+        silent = input_wav.float().square().mean() < 0.001**2
+
+        def advance(old, now):
+            shifted = torch.cat((old[shift:], now[-shift:]))
+            return torch.where(silent, now, torch.where(quiet, old, shifted))
+
+        self._speech_prefix = tuple(advance(a, b) for a, b in zip(previous, current))
+        audio, pitch, pitchf = self._speech_prefix
+        source = torch.cat((audio.flatten(), input_wav[size * 160:]))
+        return source, (pitch, pitchf)
+
+    @torch.no_grad()
+    def realtime_content(self, input_wav, speech):
+        """给对话的 HuBERT 右端留静音区，只返回真实窗口的 20 ms 特征。"""
+        samples = input_wav.shape[0]
+        source = input_wav.view(1, -1)
+        source = source.half() if self.is_half else source.float()
+        # 最后几帧靠近 Transformer 的窗口边界，在下一块重算时差异最大。
+        # 补零只作用于特征提取，不等新采样，不改变 F0、检索或解码的时基。
+        padded = speech > 0.0 and self.version == "v2" and self.if_f0 == 1
+        if padded:
+            source = F.pad(source, (0, 20 * 160))
+        feats = extract_hubert_features(self.model, source, self.version, padding_mask=None)
+        if padded:
+            return feats[:, :(samples + 319) // 320, :]
+        return torch.cat((feats, feats[:, -1:, :]), 1)
+
     @torch.no_grad()
     def infer(
         self, input_wav, block_frame_16k, skip_head, return_length, f0method, lookahead_16k=0,
+        speech=0.0,
     ):
         self.infer_count += 1
         p_len = input_wav.shape[0] // 160
@@ -1285,14 +1350,9 @@ class FastRVC(rvc_for_realtime.RVC):
         warp = self.if_f0 == 1 and self.net_g._rvc_can_warp and formant_shift != 0
         upp_res = max(1, round(factor * upp) if warp else int(factor * upp))
 
-        with torch.no_grad():
-            feats = input_wav.half().view(1, -1) if self.is_half else input_wav.float().view(1, -1)
-            # 直接传 padding_mask=None 跳过上游 infer/hubert.py:79 的 torch.any().item() 隐性 GPU->CPU 同步
-            feats = extract_hubert_features(self.model, feats, self.version, padding_mask=None)
-            feats = torch.cat((feats, feats[:, -1:, :]), 1)
-
         cache_pitch = None
         cache_pitchf = None
+        prediction = None
         if self.if_f0 == 1:
             f0_extractor_frame = int(block_frame_16k) + int(max(0, lookahead_16k)) + 1600
             if f0method == "rmvpe":
@@ -1302,17 +1362,40 @@ class FastRVC(rvc_for_realtime.RVC):
                 # 短块下为 FCPE Conformer 保底提供 >=400ms (6400 点) 历史上下文，稳住叠词与连续音节音准
                 f0_extractor_frame = max(6400, f0_extractor_frame)
             f0_extractor_frame = min(int(input_wav.shape[0]), f0_extractor_frame)
-            pitch, pitchf = self._dispatch_get_f0(
-                input_wav[-f0_extractor_frame:], f0_up_key - formant_shift, f0method,
-            )
+            f0_input = input_wav[-f0_extractor_frame:]
+            if f0method == "rmvpe":
+                prediction = self._predict_rmvpe(f0_input)
+
+        # 同一 CUDA 流异步提交 HuBERT，随后在 CPU 解码上面已取回的分布。
+        # 不另建流、线程或排队的音频块。
+        source, prefix = self._speech_history(input_wav, shift, skip_head, speech)
+        feats = self.realtime_content(source, speech)
+        if self.if_f0 == 1:
+            if prediction is not None:
+                # 相邻 RMVPE 窗口大量重叠。约 4 秒的声区中心只控制语调展宽的
+                # 参考点，逐帧音高、轻重音与清浊边界本身不做低通。
+                rate = min(0.12, -math.expm1(-0.01 * shift / 4.0))
+                pitch, pitchf = self._decode_rmvpe(
+                    f0_input, f0_up_key - formant_shift, *prediction,
+                    center_rate=0.12 + speech * (rate - 0.12),
+                )
+            else:
+                pitch, pitchf = self._dispatch_get_f0(f0_input, f0_up_key - formant_shift, f0method)
             self.cache_pitch[:-shift] = self.cache_pitch[shift:].clone()
             self.cache_pitchf[:-shift] = self.cache_pitchf[shift:].clone()
             n_write = pitch.shape[0] - 4
             if n_write > 0:
                 self.cache_pitch[-n_write:] = pitch[3:-1]
                 self.cache_pitchf[-n_write:] = pitchf[3:-1]
-            cache_pitch = self.cache_pitch[None, -p_len:]
-            cache_pitchf = self.cache_pitchf[None, -p_len:] * (factor if warp else return_length2 / return_length)
+            cache_pitch = self.cache_pitch[-p_len:]
+            cache_pitchf = self.cache_pitchf[-p_len:]
+            if prefix is not None:
+                # 仅替换送入编码器的远端副本，实际帧缓存仍用于气声、检索与拼接。
+                coarse, continuous = prefix
+                cache_pitch = torch.cat((coarse, cache_pitch[coarse.numel():]))
+                cache_pitchf = torch.cat((continuous, cache_pitchf[continuous.numel():]))
+            cache_pitch = cache_pitch[None]
+            cache_pitchf = cache_pitchf[None] * (factor if warp else return_length2 / return_length)
 
         use_protect = bool(
             self.if_f0 == 1
@@ -1358,7 +1441,8 @@ class FastRVC(rvc_for_realtime.RVC):
             # 在清浊交界用 5 帧渐变，保留连续清辅音和换气的完整噪声分量。
             voiced = (cache_pitchf[:, flow_head:] > 0).float().unsqueeze(1)
             strength = F.avg_pool1d(voiced, 5, stride=1, padding=2, count_include_pad=False)
-            noise_z.mul_(1.0 - 0.35 * strength)
+            # 对话仅在持续浊音内进一步减轻沙粒感。清辅音仍保留完整激励。
+            noise_z.mul_(1.0 - (0.35 + 0.23 * speech) * strength)
         lpad_v = min(4, sh_v - flow_head)
         rpad_v = min(4, max(0, p_len - (sh_v + rl_v)))
         dec_len_v = lpad_v + rl_v + rpad_v

@@ -159,7 +159,7 @@ LOGS_DIR = os.path.join(RVC_DIR, "logs")
 os.makedirs(WEIGHTS_DIR, exist_ok=True)
 os.makedirs(LOGS_DIR, exist_ok=True)
 SETTINGS_PATH = os.path.join(APP_DIR, "rvc_studio_qt_settings.json")
-BUFFER_KEYS = {"block_time", "crossfade_length", "extra_time", "lookahead_time"}
+BUFFER_KEYS = {"block_time", "crossfade_length", "extra_time", "lookahead_time", "output_cushion_ms"}
 LAYOUT_MODES = ("classic", "modern")
 
 
@@ -2665,10 +2665,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.2.1")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.2.2")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.2.1"
+    APP_VERSION = "v3.2.2"
 
 
 _ORPHAN_STUDIO_WORKERS = []
@@ -5018,6 +5018,35 @@ class Studio(QMainWindow):
         t_la = self.slider_tile("lookahead_time", "前瞻上下文 (音质)", 0, 10, 4, lambda v: str(v * 10), " ms")
         t_la.setToolTip("右边界前瞻上下文：0 ms 最低延迟，30–60 ms 让 HuBERT/RMVPE/HiFiGAN 获得完整未来语境，显著提升咬字与连贯度")
         gb.addWidget(t_la, 1, 1)
+
+        self.chk_game_mode = QCheckBox("游戏模式")
+        self.chk_game_mode.setToolTip(
+            "Windows + CUDA 下尝试提高 RVC 进程的 GPU 调度优先级，停止音频后恢复。\n"
+            "自动输出缓冲从 120 ms 起，适合游戏抢占显卡时使用。会增加延迟，可能影响游戏帧率。"
+        )
+        game = QVBoxLayout()
+        game.setSpacing(4)
+        game.addWidget(self.chk_game_mode, 0, Qt.AlignLeft)
+        tip = QLabel("显卡繁忙时优先处理语音，减少断音")
+        tip.setObjectName("helper")
+        tip.setWordWrap(True)
+        tip.setMinimumHeight(26)
+        game.addWidget(tip)
+        gb.addLayout(game, 2, 0)
+        self.chk_manual_cushion = QCheckBox("手动输出缓冲")
+        self.chk_manual_cushion.setToolTip(
+            "勾选后按指定毫秒数固定输出余量，优先于游戏模式的自动缓冲。建议先试 100 ms。\n"
+            "通常至少保留 30 ms，长历史清唱至少 50 ms。ASIO 驱动余量另外计算。数值越大，延迟越高。"
+        )
+        reserve = self.slider_tile("output_cushion_ms", self.chk_manual_cushion, 20, 200, 100, str, " ms")
+        self.lbl_auto_cushion = QLabel()
+        self.lbl_auto_cushion.setObjectName("helper")
+        self.lbl_auto_cushion.setMinimumHeight(26)
+        reserve.layout().addWidget(self.lbl_auto_cushion)
+        gb.addWidget(reserve, 2, 1)
+        self._sync_output_cushion()
+        self.chk_game_mode.toggled.connect(self._on_output_mode_changed)
+        self.chk_manual_cushion.toggled.connect(self._on_output_mode_changed)
         l_buf.addLayout(gb)
 
         self.lbl_restart = QLabel("缓冲参数已修改，重启音频后生效")
@@ -5044,6 +5073,7 @@ class Studio(QMainWindow):
         self.gpu_combo.currentIndexChanged.connect(self._on_infer_device_changed)
         lbl_gpu_tip = QLabel("双显卡可指定副卡推理 · 自动适配 CUDA Graph 与 FP32")
         lbl_gpu_tip.setObjectName("helper")
+        lbl_gpu_tip.setWordWrap(True)
         gpu_row.addWidget(lbl_gpu)
         gpu_row.addWidget(self.gpu_combo, 1)
         if self._modern:
@@ -5066,6 +5096,7 @@ class Studio(QMainWindow):
         self.precision_combo.currentIndexChanged.connect(self._on_precision_changed)
         lbl_prec_tip = QLabel("FP16 可明显降低显卡占用与显存 · 16系/CPU 自动回退 FP32")
         lbl_prec_tip.setObjectName("helper")
+        lbl_prec_tip.setWordWrap(True)
         prec_row.addWidget(lbl_prec)
         prec_row.addWidget(self.precision_combo, 1)
         if self._modern:
@@ -5085,6 +5116,7 @@ class Studio(QMainWindow):
         self.chk_cuda_graph.toggled.connect(self._on_cuda_graph_toggled)
         lbl_cg_tip = QLabel("如遇显卡黑屏 / TDR 复位可关闭（发生 CUDA 崩溃后会自动关闭）")
         lbl_cg_tip.setObjectName("helper")
+        lbl_cg_tip.setWordWrap(True)
         cg_row.addWidget(self.chk_cuda_graph)
         if not self._modern:
             cg_row.addWidget(lbl_cg_tip)
@@ -5114,6 +5146,11 @@ class Studio(QMainWindow):
             setattr(self, attr, vlab)
             mg.addWidget(tile, idx // 4, idx % 4)
         l_stat.addLayout(mg)
+        self.lbl_output_status = QLabel()
+        self.lbl_output_status.setObjectName("helper")
+        self.lbl_output_status.setWordWrap(True)
+        self.lbl_output_status.hide()
+        l_stat.addWidget(self.lbl_output_status)
         lay.addWidget(c_stat)
 
         c_log, l_log = card("运行日志")
@@ -5134,8 +5171,11 @@ class Studio(QMainWindow):
         lay.setSpacing(4)
         top = QHBoxLayout()
         top.setSpacing(6)
-        lab = QLabel(label)
-        lab.setObjectName("fieldLabel")
+        if isinstance(label, str):
+            lab = QLabel(label)
+            lab.setObjectName("fieldLabel")
+        else:
+            lab = label
         s = DesignSlider(lo, hi, val, bipolar=bipolar, flush=getattr(self, "_modern", False))
         s.valueChanged.connect(lambda v, k=key: self._on_slider(k, v))
         value = QLineEdit(fmt(val) + suffix)
@@ -5961,6 +6001,21 @@ class Studio(QMainWindow):
         else:
             self.lbl_preset.setText("调整后自动保存")
 
+    def _sync_output_cushion(self):
+        manual = self.chk_manual_cushion.isChecked()
+        game = self.chk_game_mode.isChecked()
+        self.sliders["output_cushion_ms"].setVisible(manual)
+        self.value_edits["output_cushion_ms"].setVisible(manual)
+        self.lbl_auto_cushion.setVisible(not manual)
+        self.lbl_auto_cushion.setText("自动 · 120–200 ms，优先稳定" if game else "自动 · 通常 35–80 ms")
+
+    def _on_output_mode_changed(self):
+        self._sync_output_cushion()
+        self._schedule_save_settings()
+        if self.running or self._starting:
+            self.lbl_restart.setText("缓冲参数已修改，重启音频后生效")
+            self.lbl_restart.setVisible(True)
+
     def _sync_latency_preset(self):
         if not hasattr(self, "_lat_presets"):
             return
@@ -6058,10 +6113,7 @@ class Studio(QMainWindow):
             return
         if key in BUFFER_KEYS:
             self._sync_latency_preset()
-            self._schedule_save_settings()
-            if self.running:
-                self.lbl_restart.setText("缓冲参数已修改，重启音频后生效")
-                self.lbl_restart.setVisible(True)
+            self._on_output_mode_changed()
             return
         if key == "index_rate":
             self._latest_index_rate = raw / 100.0
@@ -6664,6 +6716,7 @@ class Studio(QMainWindow):
             self.chip_status.setText(status_text or "● 运行中")
             set_widget_prop(self.chip_status, "state", "active")
         else:
+            self.lbl_output_status.hide()
             self.chip_status.setText(status_text or "● 待机")
             set_widget_prop(self.chip_status, "state", "standby")
             if self.muted:
@@ -6870,6 +6923,8 @@ class Studio(QMainWindow):
         self._raw_fx_rack_backup = data.get("fx_rack") if isinstance(data.get("fx_rack"), dict) else None
         self._preset_guard = True
         try:
+            self.chk_game_mode.setChecked(data.get("game_mode") is True)
+            self.chk_manual_cushion.setChecked(data.get("manual_output_cushion") is True)
             for key, value in (data.get("sliders") or {}).items():
                 if key in self.sliders:
                     try:
@@ -6934,6 +6989,8 @@ class Studio(QMainWindow):
             "infer_device": getattr(self, "_infer_device_pref", "auto"),
             "precision_mode": getattr(self, "_precision_pref", "auto"),
             "cuda_graph_enabled": bool(getattr(self, "_cuda_graph_pref", True)),
+            "game_mode": self.chk_game_mode.isChecked(),
+            "manual_output_cushion": self.chk_manual_cushion.isChecked(),
             "sliders": {k: s.value() for k, s in self.sliders.items()},
             "model_presets": self.model_presets,
             "named_presets": self.named_presets,
@@ -7005,6 +7062,8 @@ class Studio(QMainWindow):
             "crossfade_length": self.sliders["crossfade_length"].value() / 100.0,
             "extra_time": self.sliders["extra_time"].value() / 100.0,
             "lookahead_time": self.sliders["lookahead_time"].value() / 100.0 if "lookahead_time" in self.sliders else 0.04,
+            "game_mode": self.chk_game_mode.isChecked(),
+            "output_cushion_ms": self.sliders["output_cushion_ms"].value() if self.chk_manual_cushion.isChecked() else 0,
             "pm": self.rb_pm.isChecked(),
             "rmvpe": self.rb_rmvpe.isChecked(),
             "fcpe": self.rb_fcpe.isChecked(),
@@ -7228,6 +7287,15 @@ class Studio(QMainWindow):
                 self.stat_cb_p95.setText("%.1f ms" % st.get("cb_p95_ms", 0.0))
                 self.stat_cb_p99.setText("%.1f ms" % st.get("cb_p99_ms", 0.0))
                 self.stat_overrun.setText("%d / %d" % (ov, uf))
+                if "output_cushion_ms" in st:
+                    mode = ""
+                    if st.get("game_mode"):
+                        mode = "游戏模式 · GPU 优先调度" if st.get("game_gpu_priority") else "游戏模式 · 常规调度"
+                    ring = int(st.get("output_underruns", 0))
+                    summary = "输出缓冲 %d ms  ·  应用欠载 %d 次  ·  设备欠载 %d 次" % (
+                        st["output_cushion_ms"], ring, max(0, uf - ring))
+                    self.lbl_output_status.setText(mode + "  ·  " + summary if mode else summary)
+                    self.lbl_output_status.show()
                 if hasattr(self, "stat_index"):
                     fp = "FP32 · " if st.get("vocoder_fp32") else "FP16 · "
                     self.stat_index.setText(
