@@ -26,6 +26,7 @@ import torch.nn.functional as F
 from torchaudio.transforms import Resample
 
 from tools.cuda_graph import run_cuda_graph
+from tools.voice_profile import SharedProfile, encode_linked_speech, load_profile
 
 
 def _load_rvc_for_realtime():
@@ -157,6 +158,50 @@ def extract_hubert_features(model, source, version, padding_mask=None):
         output_layer=9 if version == "v1" else 12,
     )
     return model.final_proj(logits[0]) if version == "v1" else logits[0]
+
+
+def _speech_onsets(source, amount):
+    """给内容编码器保留元音前的弱送气和鼻音，不改送给音高及音量分析的输入。"""
+    # 保持同一个 16 kHz 时间轴。增益只交给 HuBERT，原始帧不做原位写入。
+    x = source.float().unsqueeze(1)
+
+    def mean(t, width):
+        return F.avg_pool1d(t, width, 1, width // 2, count_include_pad=False)
+
+    def unit(t):
+        return t.clamp(0., 1.)
+
+    # 5 ms 格点，比较当前字头与附近的元音。所有计算只看已经收到的样本。
+    low = mean(mean(x, 9), 7)
+    parts = torch.cat((x, low, x - low), 1)
+    power = F.avg_pool1d(parts.square(), 160, 80, 40, count_include_pad=False)
+    level, body, noise = (10. * torch.log10(power + 1.e-11)).split(1, dim=1)
+    level = level.clamp_min(-85.)
+    smooth = mean(level, 3)
+    near = F.max_pool1d(smooth, 31, 1, 15)
+    weak = unit((near - level - 4.) / 12.)
+    # 平滑声底不激活。轻声处保留短时能量的上升，避免把整个气口当作辅音。
+    rise = smooth - F.pad(smooth, (4, 0), mode="replicate")[..., :-4]
+    change = noise - mean(noise.clamp_min(-85.), 13)
+    burst = unit((change + .3) / 6.) * unit((noise - body + 27.) / 17.)
+    voiced = unit((body - noise - 1.) / 11.)
+    audible = unit((level + 69.) / 16.) * unit((near + 48.) / 16.)
+    attack = F.max_pool1d(unit((rise - 2.) / 13.), 7, 1, 3)
+    # 最大约 10 dB，仅出现在比局部元音弱至少 16 dB 的起音处。
+    gain = audible * weak * (1.8 * voiced + 5. * attack + 3. * burst)
+    db = F.interpolate(mean(gain, 5), size=x.size(-1), mode="linear", align_corners=False)
+    return (x * torch.exp(db * (amount * (math.log(10.) / 20.)))).squeeze(1).to(source.dtype)
+
+
+def extract_voice_features(rvc, source, profile, *, realtime):
+    """实时和离线共用音色配置，一个窗口只调用一次内容编码器。"""
+    if profile is None:
+        return extract_hubert_features(rvc.model, source, rvc.version, padding_mask=None)
+    if isinstance(profile, SharedProfile):
+        return profile.encode(source, rvc.model, rvc.version, extract_hubert_features)
+    if realtime:
+        return run_cuda_graph(profile, "speech-encoder", profile.encode, source)
+    return profile.encode(source)
 
 
 _TORCH_LOAD_LOCK = threading.RLock()
@@ -813,6 +858,7 @@ class FastRVC(rvc_for_realtime.RVC):
         self.vocoder_fp32 = bool(want_vocoder_fp32)
         self.coherent_flow_noise = True
         self.naturalness = 0.0
+        self.linked_speech = False
         self._speech_prefix = None
         self._f0_ema_semi = None
         self._conf_pitch_ref_semi = None
@@ -843,6 +889,7 @@ class FastRVC(rvc_for_realtime.RVC):
         self._warp_offset = 0
         self._phase_anchor = torch.zeros((1, 1), device=self.device, dtype=torch.float32)
         self._plen_cache = {}
+        self.speech_profile = load_profile(pth_path, self)
 
         rate = float(index_rate or 0.0)
         if rate != 0.0 and index_path and os.path.isfile(index_path):
@@ -1148,7 +1195,18 @@ class FastRVC(rvc_for_realtime.RVC):
                 f0[uv] = np.interp(np.where(uv)[0], np.where(~uv)[0], f0[~uv])
         f0 = f0 * pow(2, f0_up_key / 12)
         f0 = self._reshape_f0_natural(f0, f0_up_key, center_rate)
+        profile = self.active_speech_profile()
+        if profile is not None:
+            continuous = profile.continuous(self, f0, float(f0_up_key))
+            if continuous is not f0:
+                return self.get_f0_post(f0)[0], self.get_f0_post(continuous)[1]
         return self.get_f0_post(f0)
+
+    def active_speech_profile(self):
+        # 外部检索库按通用 HuBERT 特征建索引。启用检索时保留通用路径。
+        if getattr(self, "index_rate", 0.) > 0.:
+            return None
+        return getattr(self, "speech_profile", None)
 
     def get_f0_rmvpe(self, x, f0_up_key):
         return self._decode_rmvpe(x, f0_up_key, *self._predict_rmvpe(x))
@@ -1323,10 +1381,24 @@ class FastRVC(rvc_for_realtime.RVC):
         source = source.half() if self.is_half else source.float()
         # 最后几帧靠近 Transformer 的窗口边界，在下一块重算时差异最大。
         # 补零只作用于特征提取，不等新采样，不改变 F0、检索或解码的时基。
-        padded = speech > 0.0 and self.version == "v2" and self.if_f0 == 1
+        profile = self.active_speech_profile()
+        dialogue = speech > 0.0 and self.version == "v2" and self.if_f0 == 1
+        padded = dialogue
+        if isinstance(profile, SharedProfile) and profile.pad is not None:
+            padded = profile.pad > 0
+        # 仅在实时对话中增强弱起音，独立于音色配置的尾部补零选项。
+        if dialogue:
+            strength = source.new_full((1,), speech, dtype=torch.float32) if source.is_cuda else speech
+            source = run_cuda_graph(self.model, "speech-onsets", _speech_onsets, source, strength)
         if padded:
             source = F.pad(source, (0, 20 * 160))
-        feats = extract_hubert_features(self.model, source, self.version, padding_mask=None)
+        if (dialogue and getattr(self, "linked_speech", False)
+                and (profile is None or isinstance(profile, SharedProfile))
+                and source.device.type in ("cuda", "cpu")
+                and source.size(1) >= 480 and source.size(1) % 160 == 0):
+            feats = encode_linked_speech(source, self.model, self.version, extract_hubert_features, profile)
+        else:
+            feats = extract_voice_features(self, source, profile, realtime=True)
         if padded:
             return feats[:, :(samples + 319) // 320, :]
         return torch.cat((feats, feats[:, -1:, :]), 1)
@@ -1532,4 +1604,9 @@ class FastRVC(rvc_for_realtime.RVC):
             out_1d = F.pad(out_1d, (0, expected_len - out_1d.shape[0]))
         elif out_1d.shape[0] > expected_len:
             out_1d = out_1d[:expected_len]
+        profile = self.active_speech_profile()
+        if profile is not None:
+            dry = input_wav[sh_v * 160:(sh_v + rl_v) * 160].float()
+            if dry.numel() == rl_v * 160 and out_1d.numel() == rl_v * 400:
+                out_1d = run_cuda_graph(profile, "speech-bands", profile.bands, dry, out_1d.float())
         return out_1d

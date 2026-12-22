@@ -2646,6 +2646,7 @@ class EngineWorker(QThread):
     log = Signal(str)
     ready = Signal()
     failed = Signal(str)
+    device_failed = Signal(str)
 
     def __init__(self, engine, values, parent=None):
         super().__init__(parent)
@@ -2660,15 +2661,24 @@ class EngineWorker(QThread):
             self.engine.start_vc()
             self.ready.emit()
         except Exception as exc:  # noqa: BLE001
-            self.failed.emit("%s: %s" % (type(exc).__name__, exc))
+            from tools.audio_backend import device_error_message
+            message = device_error_message(
+                exc, self.values.get("sg_hostapi"), self.values.get("sg_input_device"),
+                self.values.get("sg_output_device"),
+            )
+            if message:
+                LOGGER.exception("音频设备启动失败")
+                self.device_failed.emit(message)
+            else:
+                self.failed.emit("%s: %s" % (type(exc).__name__, exc))
 
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.2.2")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.2.3")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.2.2"
+    APP_VERSION = "v3.2.3"
 
 
 _ORPHAN_STUDIO_WORKERS = []
@@ -2819,6 +2829,7 @@ class Studio(QMainWindow):
         self._calib_cached_audio = None
         self._all_models = []
         self._active_route = None
+        self._device_retry_used = False
         self.theme = "light"
         self._current_model = ""
         self._preset_guard = False
@@ -4690,20 +4701,29 @@ class Studio(QMainWindow):
         self.lbl_asio.setText(hint)
         self.lbl_asio.setToolTip(backend.ASIO_ERROR or hint)
 
-    def refresh_devices(self, scan_models=True):
+    def _device_warning(self, message):
+        self.lbl_sr.setText("采样率: — Hz")
+        self.lbl_sr_health.setObjectName("amberHint")
+        self.lbl_sr_health.setText(message)
+        self.lbl_sr_health.style().unpolish(self.lbl_sr_health)
+        self.lbl_sr_health.style().polish(self.lbl_sr_health)
+
+    def refresh_devices(self, scan_models=True, reinit=True):
         if self._starting:
             return
         from tools import audio_backend as backend
 
-        if not self.running and (not self._starting) and self.engine is not None:
-            try:
-                if hasattr(self.engine, "stop_audition_playback"):
-                    self.engine.stop_audition_playback()
-                self.engine.update_devices(hostapi_name=self.host_combo.currentText() or None)
-            except Exception:
-                pass
-        names = [api["name"] for api in backend.sd.query_hostapis()]
         cur = self.host_combo.currentText()
+        try:
+            if reinit and not self.running and self.engine is not None:
+                self.engine.update_devices()
+            names = [api["name"] for api in backend.sd.query_hostapis()]
+        except (backend.sd.PortAudioError, ValueError) as exc:
+            self._device_warning("读取声卡失败，请检查系统音频服务和设备连接后重载设备列表。")
+            self.append_log("读取音频设备失败：%s" % exc)
+            if scan_models:
+                self._fill_models()
+            return False
         if backend.ASIO_SAFE:
             names = [name for name in names if name.strip().upper() != "ASIO"]
         self._asio_available = any(name.strip().upper() == "ASIO" for name in names)
@@ -4713,6 +4733,8 @@ class Studio(QMainWindow):
         self._update_asio_hint()
         self.host_combo.blockSignals(True)
         self.host_combo.clear()
+        if cur and cur not in names:
+            names.append(cur)
         self.host_combo.addItems(names)
         wasapi = next((i for i in range(self.host_combo.count())
                        if "WASAPI" in self.host_combo.itemText(i).upper()), -1)
@@ -4725,9 +4747,10 @@ class Studio(QMainWindow):
         elif mme >= 0:
             self.host_combo.setCurrentIndex(mme)
         self.host_combo.blockSignals(False)
-        self._fill_devices()
+        ok = self._fill_devices()
         if scan_models:
             self._fill_models()
+        return ok
 
     def _is_asio_host(self):
         return self.host_combo.currentText().strip().upper() == "ASIO"
@@ -4790,17 +4813,31 @@ class Studio(QMainWindow):
                 and self.in_combo.currentText() == self.out_combo.currentText()
                 and self.asio_in_combo.currentIndex() >= 0 and self.asio_out_combo.currentIndex() >= 0)
 
+    @staticmethod
+    def _restore_route_item(combo, name):
+        # 未连接时保留原名，保存配置和再次启动都不能悄悄改成列表第一项。
+        if name and combo.findText(name) < 0:
+            combo.addItem(name)
+            combo.model().item(combo.count() - 1).setEnabled(False)
+        if name:
+            combo.setCurrentText(name)
+
     def _fill_devices(self):
         from tools.audio_backend import sd
 
-        apis = sd.query_hostapis()
         host = self.host_combo.currentText()
-        api = next((a for a in apis if a["name"] == host), None)
+        same_host = getattr(self, "_listed_host", None) == host
+        try:
+            apis = sd.query_hostapis()
+            devs = sd.query_devices()
+        except sd.PortAudioError as exc:
+            self._device_warning("设备列表暂时不可用，请检查驱动后重载设备列表。")
+            self.append_log("查询设备失败：%s" % exc)
+            return False
+        self._listed_host = host
+        api = next((a for a in apis if a["name"] == host), {"devices": []})
         if self._is_asio_host() and not self._asio_available:
             api = {"name": "ASIO", "devices": []}
-        if api is None:
-            return
-        devs = sd.query_devices()
         asio = self._is_asio_host()
         self.asio_channels.setVisible(asio)
         self.out_combo.setEnabled(not asio)
@@ -4821,8 +4858,8 @@ class Studio(QMainWindow):
             try:
                 combo.clear()
                 combo.addItems(items)
-                if cur in items:
-                    combo.setCurrentText(cur)
+                if cur and (same_host or cur in items):
+                    self._restore_route_item(combo, cur)
                 else:
                     hit = None
                     for pref in prefers:
@@ -4906,6 +4943,7 @@ class Studio(QMainWindow):
             sr = int(api.get("default_samplerate", 0) or 0)
         self.lbl_sr.setText("采样率: %s Hz" % (sr or "—"))
         self._update_sr_health()
+        return True
 
     def _open_win_sound_panel(self):
         try:
@@ -4925,13 +4963,31 @@ class Studio(QMainWindow):
             in_name = self.in_combo.currentText()
             out_name = self.out_combo.currentText()
             in_sr = out_sr = 0
+            inputs, outputs = [], []
             if api is not None:
                 for di in api.get("devices", []):
                     d = devs[di]
-                    if d["name"] == in_name and d.get("max_input_channels", 0) > 0 and not in_sr:
+                    if d["name"] == in_name and d.get("max_input_channels", 0) > 0:
+                        inputs.append(d)
                         in_sr = int(d.get("default_samplerate", 0) or 0)
-                    if d["name"] == out_name and d.get("max_output_channels", 0) > 0 and not out_sr:
+                    if d["name"] == out_name and d.get("max_output_channels", 0) > 0:
+                        outputs.append(d)
                         out_sr = int(d.get("default_samplerate", 0) or 0)
+            if not self._is_asio_host():
+                if api is None:
+                    self._device_warning("未找到音频接口「%s」，请检查声卡驱动或重新选择。" % (host or "未选择"))
+                    return
+                issues = []
+                for role, name, matched in (("输入", in_name, inputs), ("输出", out_name, outputs)):
+                    if not name:
+                        issues.append("未选择%s设备" % role)
+                    elif not matched:
+                        issues.append("%s设备「%s」未连接" % (role, name))
+                    elif len(matched) > 1:
+                        issues.append("%s设备「%s」重名，请在系统中改名" % (role, name))
+                if issues:
+                    self._device_warning("，".join(issues) + "。请重载设备列表或重新选择。")
+                    return
             if self._is_asio_host():
                 self.lbl_sr.setText("采样率: %s Hz" % (in_sr or "—"))
                 ready = self._asio_route_ready()
@@ -4945,21 +5001,21 @@ class Studio(QMainWindow):
                 if in_sr != out_sr:
                     self.lbl_sr_health.setObjectName("amberHint")
                     self.lbl_sr_health.setText(
-                        "⚠ 采样率不一致：输入 %d Hz ≠ 输出 %d Hz，直连虚拟声卡易出电流声；建议右侧打开系统声音面板统一设为 48000 Hz"
+                        "输入 %d Hz，输出 %d Hz。启动时会自动查找共同采样率，也可在系统声音面板统一为 48000 Hz。"
                         % (in_sr, out_sr)
                     )
                 else:
                     self.lbl_sr_health.setObjectName("greenHint")
                     self.lbl_sr_health.setText(
-                        "✓ 采样率一致：输入与输出均为 %d Hz（无重采样电流声风险）" % in_sr
+                        "✓ 采样率一致，输入与输出均为 %d Hz" % in_sr
                     )
             else:
                 self.lbl_sr_health.setObjectName("hint")
                 self.lbl_sr_health.setText("采样率体检：请先选择有效的输入与输出设备")
             self.lbl_sr_health.style().unpolish(self.lbl_sr_health)
             self.lbl_sr_health.style().polish(self.lbl_sr_health)
-        except Exception:
-            pass
+        except (sd.PortAudioError, IndexError, ValueError, TypeError):
+            self._device_warning("无法读取音频设备状态，请重载设备列表。")
 
     def _metric_tile(self, title, val="—"):
         box = QFrame()
@@ -5465,6 +5521,22 @@ class Studio(QMainWindow):
         t_prot.setToolTip("离线同源清辅音/气口保护：开索引检索时保护 s/sh/f/t/k 与呼吸声不发糊，0.33 为推荐值，0.50 关闭")
         g1.addWidget(t_prot, 1, 4, 1, 2)
         l1.addLayout(g1)
+
+        linked_row = QHBoxLayout()
+        linked_row.setSpacing(12)
+        self.chk_linked_speech = QCheckBox("连读增强（实验）")
+        self.chk_linked_speech.setToolTip(
+            "停止变声后切换。用于带音高的 v2 模型，需开启真人自然度。\n"
+            "仅调整实时对话的内容特征，不改变音调、前瞻和输出缓冲。\n"
+            "支持 CPU 和 CUDA。清唱 C、原声、离线转换和独立内容编码器不使用此功能。"
+        )
+        self.chk_linked_speech.toggled.connect(self._schedule_save_settings)
+        linked_row.addWidget(self.chk_linked_speech)
+        linked_hint = QLabel("用于快速连读，部分音色可能读错字。停止变声后可切换。")
+        linked_hint.setObjectName("sectionHint")
+        linked_hint.setWordWrap(True)
+        linked_row.addWidget(linked_hint, 1)
+        l1.addLayout(linked_row)
         lay.addWidget(c1)
 
         if self._modern:
@@ -5921,6 +5993,7 @@ class Studio(QMainWindow):
     def _on_singing_c_toggled(self, enabled):
         # 这是跨模型的会话开关。覆盖由引擎处理，不改动原有参数和预设。
         self.lbl_singing_c.setVisible(enabled)
+        self.chk_linked_speech.setEnabled(not enabled and not self.running and not self._starting)
         if self.engine is not None:
             self.engine.singing_c_enabled = enabled
 
@@ -6707,6 +6780,7 @@ class Studio(QMainWindow):
 
     def _apply_run_ui(self, running, status_text=None):
         self.chk_singing_c.setEnabled(not running and not self._starting)
+        self.chk_linked_speech.setEnabled(not running and not self._starting and not self.chk_singing_c.isChecked())
         self.btn_start.setEnabled(self.engine is not None)
         self.btn_start.setText("■  停止变声" if running else "▶  开始变声")
         self.btn_start.setObjectName("primaryRunning" if running else "primary")
@@ -6844,12 +6918,13 @@ class Studio(QMainWindow):
         saved_asio = data.get("input") if host.upper() == "ASIO" else ""
         self._asio_last_device = str(saved_asio or data.get("asio_last_device") or "")
         prev_host = self.host_combo.currentText()
-        set_combo(self.host_combo, host, False)
+        self._restore_route_item(self.host_combo, host)
         if self.host_combo.currentText() == prev_host and self._is_asio_host():
             self._fill_devices()
         if not self._is_asio_host():
-            set_combo(self.in_combo, data.get("input"), True)
-            set_combo(self.out_combo, data.get("output"), True)
+            self._restore_route_item(self.in_combo, data.get("input"))
+            self._restore_route_item(self.out_combo, data.get("output"))
+            self._update_sr_health()
         if hasattr(self, "monitor_combo"):
             self.monitor_combo.blockSignals(True)
             self._set_monitor_device(data.get("monitor_device"))
@@ -6886,6 +6961,7 @@ class Studio(QMainWindow):
         self.chk_in_nr.setChecked(bool(data.get("input_nr", False)))
         self.chk_out_nr.setChecked(bool(data.get("output_nr", False)))
         self.chk_wasapi.setChecked(bool(data.get("wasapi_exclusive", False)))
+        self.chk_linked_speech.setChecked(data.get("linked_speech") is True)
         if hasattr(self, "chk_auto_gain"):
             self.chk_auto_gain.setChecked(bool(data.get("auto_gain", True)))
         act = str(data.get("close_action") or "ask")
@@ -6977,6 +7053,7 @@ class Studio(QMainWindow):
             "input_nr": self.chk_in_nr.isChecked(),
             "output_nr": self.chk_out_nr.isChecked(),
             "wasapi_exclusive": self.chk_wasapi.isChecked(),
+            "linked_speech": self.chk_linked_speech.isChecked(),
             "auto_gain": self.chk_auto_gain.isChecked() if hasattr(self, "chk_auto_gain") else True,
             "close_action": self._close_action,
             "auto_start": self.chk_auto_start.isChecked() if hasattr(self, "chk_auto_start") else False,
@@ -7044,6 +7121,7 @@ class Studio(QMainWindow):
             "index_path": self._abs_index(),
             "sg_hostapi": self.host_combo.currentText(),
             "sg_wasapi_exclusive": self.chk_wasapi.isChecked() and not asio,
+            "linked_speech": self.chk_linked_speech.isChecked() and not self.chk_singing_c.isChecked(),
             "sg_input_device": self.in_combo.currentText(),
             "sg_output_device": self.out_combo.currentText(),
             "asio_input_channel": mic if mic is not None else -1,
@@ -7076,7 +7154,7 @@ class Studio(QMainWindow):
         })
         return v
 
-    def start_engine(self):
+    def start_engine(self, *, recovering=False):
         if self.running or self._starting:
             return
         if self.engine is None:
@@ -7107,6 +7185,7 @@ class Studio(QMainWindow):
         eng.set_gain(self.sliders["input_gain"].value() / 100.0,
                      self.sliders["output_gain"].value() / 100.0)
         self._sync_live_monitor_to_engine()
+        self._device_retry_used = recovering
         self._active_route = (
             values["sg_hostapi"],
             values["sg_input_device"],
@@ -7122,12 +7201,14 @@ class Studio(QMainWindow):
         self.btn_start.setText("正在启动…")
         self._starting = True
         self.chk_singing_c.setEnabled(False)
+        self.chk_linked_speech.setEnabled(False)
         # 工作线程会重建 PortAudio 设备表，期间不能从 UI 并发枚举或打开监听。
         self._routing_card.setEnabled(False)
         w = EngineWorker(eng, values, parent=self)
         w.log.connect(self.append_log)
         w.ready.connect(self._on_ready)
         w.failed.connect(self._on_failed)
+        w.device_failed.connect(self._on_device_failed)
         w.finished.connect(lambda w=w: self._reap_worker(w))
         self._live_workers.append(w)
         self.worker = w
@@ -7137,8 +7218,15 @@ class Studio(QMainWindow):
         self._starting = False
         self._routing_card.setEnabled(True)
         self.running = True
-        if self._active_route and self._active_route[0].strip().upper() == "ASIO":
-            self.lbl_sr.setText("实际采样率: %d Hz" % self.engine.cfg.samplerate)
+        if self._active_route and self._active_route[0].strip().upper() != "ASIO":
+            self.refresh_devices(scan_models=False, reinit=False)
+        self.lbl_sr.setText("实际采样率: %d Hz" % self.engine.cfg.samplerate)
+        recovery = getattr(self.engine, "device_recovery", "")
+        if self._device_retry_used:
+            recovery = "音频中断后已重新连接原设备" + ("，" + recovery if recovery else "")
+        if recovery:
+            self.lbl_sr_health.setText("✓ " + recovery)
+            self.append_log(recovery)
         self._last_scope_seq = -1
         self._in_rms_q = []
         self._out_rms_q = []
@@ -7148,14 +7236,20 @@ class Studio(QMainWindow):
         self.wave_timer.start()
         self._poll_status()
 
-    def _on_failed(self, message):
+    def _on_device_failed(self, message):
+        self._on_failed(message, device=True)
+
+    def _on_failed(self, message, *, device=False):
         self._starting = False
         self._routing_card.setEnabled(True)
         self.running = False
         self._active_route = None
         self._apply_run_ui(False, "● 启动失败")
         self.append_log("启动失败：%s" % message)
-        QMessageBox.warning(self, "启动失败", message)
+        if device:
+            self.refresh_devices(scan_models=False, reinit=False)
+            self._switch_page(2)
+        QMessageBox.warning(self, "音频设备启动失败" if device else "启动失败", message)
 
     def stop_engine(self):
         if self.engine is not None:
@@ -7197,71 +7291,41 @@ class Studio(QMainWindow):
         self._apply_run_ui(False, "● 待机")
 
     def _check_devices(self):
-        if not self.running or self.engine is None:
+        route = self._active_route
+        if not self.running or self.engine is None or not route or getattr(self.engine, "_faulted", False):
             return
-        route = getattr(self, "_active_route", None)
-        if not route:
-            return
-        host_name, in_dev, out_dev = route
+        from tools.audio_backend import sd, device_error_code
+        host, mic, output = route
         try:
-            st = getattr(self.engine, "stream", None)
-            if st is None or not getattr(st, "active", True):
-                msg = "音频流已意外中断（可能因音频设备断开或被独占）"
-                self.append_log(msg)
-                try:
-                    LOGGER.warning(msg)
-                except Exception:
-                    pass
-                self.lbl_restart.setText("音频设备已断开，请重新选择设备后启动")
-                self.lbl_restart.setVisible(True)
-                self.stop_engine()
-                self._apply_run_ui(False, "● 设备已断开")
-                self.refresh_devices()
+            stream = self.engine.stream
+            if stream is not None and stream.active:
+                api = next((a for a in sd.query_hostapis() if a["name"] == host), None)
+                devices = sd.query_devices()
+                available = [devices[i] for i in api["devices"]] if api else []
+                if (any(d["name"] == mic and d["max_input_channels"] > 0 for d in available)
+                        and any(d["name"] == output and d["max_output_channels"] > 0 for d in available)):
+                    return
+        except (sd.PortAudioError, IndexError) as exc:
+            LOGGER.warning("读取声卡状态失败：%s", exc)
+            if device_error_code(exc) not in (-9996, -9988, -9985):
                 return
-            from tools.audio_backend import sd
-            apis = sd.query_hostapis()
-            api = next((a for a in apis if a.get("name") == host_name), None)
-            if api is None:
-                return
-            devs = sd.query_devices()
-            input_names = set()
-            output_names = set()
-            for di in api.get("devices", []):
-                if di < 0 or di >= len(devs):
-                    continue
-                device = devs[di]
-                if int(device.get("max_input_channels", 0) or 0) > 0:
-                    input_names.add(device["name"])
-                if int(device.get("max_output_channels", 0) or 0) > 0:
-                    output_names.add(device["name"])
 
-            def _present(target, pool):
-                if target in pool:
-                    return True
-                return any(n.startswith(target) or target.startswith(n) for n in pool)
-
-            missing = []
-            if in_dev and not _present(in_dev, input_names):
-                missing.append("输入：" + in_dev)
-            if out_dev and not _present(out_dev, output_names):
-                missing.append("输出：" + out_dev)
-            if missing:
-                msg = "音频设备已断开（%s）" % "，".join(missing)
-                self.append_log(msg)
-                try:
-                    LOGGER.warning(msg)
-                except Exception:
-                    pass
-                self.lbl_restart.setText("音频设备已断开，请重新选择设备后启动")
-                self.lbl_restart.setVisible(True)
-                self.stop_engine()
-                self._apply_run_ui(False, "● 设备已断开")
-                self.refresh_devices()
-        except Exception as exc:  # noqa: BLE001
-            try:
-                LOGGER.warning("device check failed: %s", exc)
-            except Exception:
-                pass
+        # 沿用原有的设备定时器。每次用户启动只允许一次即时重连，禁止后台轮询开麦。
+        self.append_log("音频流已中断，正在检查原设备。")
+        self.stop_engine()
+        refreshed = self.refresh_devices(scan_models=False)
+        selected = (self.host_combo.currentText(), self.in_combo.currentText(), self.out_combo.currentText())
+        if (refreshed and not self._device_retry_used and selected == route and not self._is_asio_host()
+                and all(combo.currentIndex() >= 0 and combo.model().item(combo.currentIndex()).isEnabled()
+                        and sum(combo.itemText(i) == combo.currentText() for i in range(combo.count())) == 1
+                        for combo in (self.in_combo, self.out_combo))):
+            self.append_log("检测到原设备，尝试重新连接。")
+            self.start_engine(recovering=True)
+            return
+        self._apply_run_ui(False, "● 设备已断开")
+        self.lbl_restart.setText("音频已中断，请在音频设备页检查连接后重新启动")
+        self.lbl_restart.setVisible(True)
+        self.append_log(self.lbl_restart.text())
 
     def _poll_status(self):
         if self.engine is None:

@@ -43,6 +43,164 @@ from tools.cuda_graph import (
 
 
 @unittest.skipIf(VoiceEngine is None, _ENGINE_IMPORT_ERR)
+class TestDeviceRecovery(unittest.TestCase):
+    def setUp(self):
+        import rvc_engine
+        from tools.audio_backend import sd, device_error_message
+
+        self.message = device_error_message
+        self.error = sd.PortAudioError
+        self.devices = [
+            dict(name="Mic", max_input_channels=1, max_output_channels=0, default_samplerate=48000),
+            dict(name="Cable", max_input_channels=0, max_output_channels=2, default_samplerate=44100),
+            dict(name="Other", max_input_channels=2, max_output_channels=2, default_samplerate=44100),
+        ]
+        self.host = "Windows WASAPI"
+        self.sd = Mock()
+        self.sd.PortAudioError = self.error
+        self.sd.default.device = [2, 2]
+        self.sd.query_hostapis.return_value = [dict(name=self.host, devices=[0, 1, 2])]
+        self.sd.query_devices.side_effect = lambda device=None: (
+            self.devices if device is None else self.devices[device])
+        patcher = patch.object(rvc_engine, "sd", self.sd)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        with patch.object(rvc_engine, "Config", return_value=SimpleNamespace(device="cpu")):
+            self.eng = e = VoiceEngine()
+        self.addCleanup(e.stop_stream)
+        e.cfg.sg_hostapi = self.host
+        e.cfg.sr_type = "sr_device"
+        e.update_devices(self.host, reinit=False)
+        e.set_devices("Mic", "Cable")
+        e._worker_loop = lambda ready, errors: ready.set()
+        e.zc, e.block_frame = 441, 4410
+        e._prepare_processing = Mock(side_effect=lambda: setattr(e, "zc", e.cfg.samplerate // 100))
+
+    def test_invalid_device_rebinds_same_pair_after_reordering(self):
+        err = self.error("Invalid device", -9996)
+        self.sd.Stream.side_effect = [err, Mock()]
+        self.sd._initialize.side_effect = self.devices.reverse
+        self.eng._start_standard_audio()
+        calls = [c.kwargs for c in self.sd.Stream.call_args_list]
+        self.assertEqual([c["device"] for c in calls], [(0, 1), (2, 1)])
+        self.assertEqual(calls[-1]["blocksize"], 441)
+        self.assertEqual(calls[-1]["latency"], "low")
+        self.assertEqual(self.sd.default.device, [2, 2])
+        self.assertIn("重新匹配", self.eng.device_recovery)
+        self.eng._prepare_processing.assert_called_once()
+
+    def test_permanent_failure_is_bounded_and_actionable(self):
+        self.sd.Stream.side_effect = self.error("Invalid device", -9996)
+        with self.assertRaises(self.error) as caught:
+            self.eng._start_standard_audio()
+        self.assertEqual(self.sd.Stream.call_count, 2)
+        self.sd._initialize.assert_called_once()
+        self.assertIsNone(self.eng.stream)
+        msg = self.message(caught.exception, self.host, "Mic", "Cable")
+        for text in ("-9996", self.host, "Mic", "Cable", "重载设备列表"):
+            self.assertIn(text, msg)
+        self.assertNotIn("Invalid device", msg)
+
+    def test_missing_device_while_refreshing_never_substitutes_default(self):
+        self.sd.check_input_settings.side_effect = self.error("Invalid device", -9996)
+        self.sd._initialize.side_effect = lambda: self.devices[0].update(name="Mic 2")
+        with self.assertRaisesRegex(ValueError, "输入设备") as caught:
+            self.eng._start_standard_audio()
+        self.assertIn("-9996", self.message(caught.exception, self.host, "Mic", "Cable"))
+        self.sd.Stream.assert_not_called()
+
+    def test_empty_prefix_duplicate_and_missing_host_are_rejected(self):
+        e = self.eng
+        for name in ("", "Mi", "Mic Pro"):
+            with self.assertRaisesRegex(ValueError, "输入设备"):
+                e.set_devices(name, "Cable")
+        self.devices[2]["name"] = "Cable"
+        e.update_devices(self.host, reinit=False)
+        with self.assertRaisesRegex(ValueError, "多个输出设备"):
+            e.set_devices("Mic", "Cable")
+        with self.assertRaisesRegex(ValueError, "接口"):
+            e.update_devices("MME", reinit=False)
+        self.sd.Stream.assert_not_called()
+
+    def test_exclusive_failure_at_start_closes_stream_and_keeps_preference(self):
+        self.eng.cfg.sg_wasapi_exclusive = True
+        first, second = Mock(), Mock()
+        first.start.side_effect = self.error("Host error", -9999)
+        self.sd.Stream.side_effect = [first, second]
+        self.eng._start_standard_audio()
+        first.close.assert_called_once()
+        second.start.assert_called_once()
+        calls = [c.kwargs for c in self.sd.Stream.call_args_list]
+        self.assertEqual([c["device"] for c in calls], [(0, 1), (0, 1)])
+        self.assertIsNotNone(calls[0]["extra_settings"])
+        self.assertIsNone(calls[1]["extra_settings"])
+        self.assertTrue(self.eng.cfg.sg_wasapi_exclusive)
+        self.assertIn("共享", self.eng.device_recovery)
+
+    def test_sample_rate_rejected_at_open_rebuilds_correct_processing(self):
+        self.sd.Stream.side_effect = [self.error("rate", -9997), Mock()]
+        self.eng._start_standard_audio()
+        calls = [c.kwargs for c in self.sd.Stream.call_args_list]
+        self.assertEqual([c["samplerate"] for c in calls], [44100, 48000])
+        self.assertEqual(calls[-1]["blocksize"], 480)
+        self.assertEqual(self.eng.stat_sr, 48000)
+        self.assertEqual(self.eng._prepare_processing.call_count, 2)
+        self.assertIn("48000", self.eng.device_recovery)
+
+    def test_output_busy_during_probe_identifies_output(self):
+        self.sd.check_output_settings.side_effect = self.error("busy", -9985)
+        with self.assertRaisesRegex(ValueError, "输出") as caught:
+            self.eng._start_standard_audio()
+        msg = self.message(caught.exception, self.host, "Mic", "Cable")
+        self.assertIn("-9985", msg)
+        self.assertEqual(self.sd.check_output_settings.call_count, 2)
+        self.sd.Stream.assert_not_called()
+
+    def test_surround_fallback_keeps_device(self):
+        self.devices[1]["max_output_channels"] = 8
+        def open_stream(**kwargs):
+            if kwargs["channels"] != (1, 8):
+                raise self.error("channels", -9998)
+            return Mock()
+        self.sd.Stream.side_effect = open_stream
+        self.eng._start_standard_audio()
+        self.assertEqual(self.eng.cfg.channels, (1, 8))
+        self.assertEqual(self.sd.Stream.call_args.kwargs["device"], (0, 1))
+        self.sd._initialize.assert_not_called()
+
+    def test_invalid_model_rate_probes_defaults_before_processing(self):
+        self.eng.cfg.sr_type = "sr_model"
+        self.eng.rvc = SimpleNamespace(tgt_sr=40000)
+        def probe(**kwargs):
+            if kwargs["samplerate"] != 48000:
+                raise self.error("invalid sample rate", -9997)
+        self.sd.check_input_settings.side_effect = probe
+        self.eng._start_standard_audio()
+        self.assertEqual(self.eng.cfg.samplerate, 48000)
+        self.eng._prepare_processing.assert_called_once()
+        self.sd.Stream.assert_called_once()
+        self.assertIn("40000", self.eng.device_recovery)
+
+    def test_no_supported_formats_does_not_open_stream(self):
+        self.sd.check_output_settings.side_effect = self.error("invalid sample rate", -9997)
+        with self.assertRaises(self.error) as caught:
+            self.eng._start_standard_audio()
+        self.assertIn("共同采样率", self.message(caught.exception, self.host, "Mic", "Cable"))
+        self.eng._prepare_processing.assert_not_called()
+        self.sd.Stream.assert_not_called()
+
+    def test_model_fault_is_not_an_audio_error(self):
+        exc = RuntimeError("CUDA out of memory")
+        self.eng.cfg.sg_wasapi_exclusive = True
+        self.eng._prepare_processing.side_effect = exc
+        with self.assertRaisesRegex(RuntimeError, "CUDA"):
+            self.eng._start_standard_audio()
+        self.assertIsNone(self.message(exc, self.host, "Mic", "Cable"))
+        self.sd.Stream.assert_not_called()
+        self.sd._initialize.assert_not_called()
+
+
+@unittest.skipIf(VoiceEngine is None, _ENGINE_IMPORT_ERR)
 class TestAsioEngine(unittest.TestCase):
     def setUp(self):
         import rvc_engine
@@ -250,6 +408,40 @@ class TestAsioEngine(unittest.TestCase):
         self.assertEqual(e._mon_ring.available, 2 * hop)
         self.assertEqual(e._mon_start_reads, 0)
 
+    def test_shared_wasapi_monitor_reserves_one_existing_hop_for_early_start_only(self):
+        e = self.eng
+        e.cfg.sg_hostapi = "Windows WASAPI"
+        e.cfg.samplerate = 44100
+        e._running = True
+        hop = 441
+        out = np.empty((hop, 2), np.float32)
+        silence = np.zeros(hop, np.float32)
+        for age, writes, count in ((.003, 5, 4), (.008, 5, 3), (.003, 7, 4), (.008, 7, 3)):
+            with self.subTest(age=age, writes=writes):
+                self.assertTrue(e.start_live_monitor())
+                try:
+                    self.assertIsNone(e._mon_initial_write)
+                    with patch("rvc_engine.time.perf_counter", return_value=100.):
+                        for _ in range(writes):
+                            e._push_live_monitor(silence)
+                    ring = e._mon_ring
+                    self.assertEqual(ring.available, (8 if writes == 5 else 4) * hop)
+                    with patch("rvc_engine.time.perf_counter", return_value=100. + age):
+                        for _ in range(3):
+                            e._monitor_callback(out, hop, None, None)
+                            self.assertFalse(out.any())
+                            self.assertFalse(e._mon_underrun)
+                    self.assertEqual(ring.available, (count - 3) * hop)
+                    if count == 4:
+                        e._monitor_callback(out, hop, None, None)
+                        self.assertFalse(e._mon_underrun)
+                    e._push_live_monitor(np.full(hop, .25, np.float32))
+                    e._monitor_callback(out, hop, None, None)
+                    self.assertFalse(e._mon_underrun)
+                    np.testing.assert_array_equal(out, .25)
+                finally:
+                    e.stop_live_monitor()
+
     def test_monitor_44100_to_48000_variable_asio_buffers(self):
         e = self.eng
         e.cfg.samplerate = 44100
@@ -331,6 +523,75 @@ class TestAsioEngine(unittest.TestCase):
                     self.assertFalse(status["game_gpu_priority"])
                 finally:
                     e.stop_stream()
+
+    def test_collect_after_model_load_only_before_stream_and_respect_disabled_gc(self):
+        e = self.eng
+        e.cfg.samplerate = self.stream.samplerate = 48000
+        e.block_frame, e.zc = 2880, 480
+        e.rvc_config = SimpleNamespace(device="cpu")
+        for mode, model, enabled, expected in (("vc", object(), True, True), ("vc", object(), False, False),
+                                               ("vc", None, True, False), ("im", object(), True, False)):
+            e.rvc, e.function = model, mode
+            events = []
+            self.stream.start.side_effect = lambda: events.append("stream")
+            with patch("rvc_engine.gc") as collector:
+                collector.isenabled.return_value = enabled
+                collector.collect.side_effect = lambda generation: events.append(generation)
+                e.start_stream()
+                try:
+                    self.assertEqual(events, [2, "stream"] if expected else ["stream"])
+                    collector.disable.assert_not_called()
+                    collector.enable.assert_not_called()
+                    collector.set_threshold.assert_not_called()
+                finally:
+                    e.stop_stream()
+
+    def test_hot_model_prepares_content_separately_without_audio_or_pitch_updates(self):
+        from rvc_engine import _ModelWarmup
+        e = self.eng
+        previous = e.rvc = SimpleNamespace(net_g=SimpleNamespace())
+        candidate = SimpleNamespace(net_g=SimpleNamespace(), infer=Mock(return_value=torch.ones(12)),
+                                    realtime_content=Mock(return_value=torch.ones(1, 2, 3)))
+        e._running, e._io_frame = True, 480
+        e.input_wav_res = torch.zeros(640)
+        e.block_frame_16k, e.lookahead_frame_16k = 960, 960
+        e.skip_head, e.return_length, e.naturalness = 200, 12, .64
+        job = e._model_warmup = _ModelWarmup(candidate, None)
+        steps = job.remaining
+        ring = SimpleNamespace(available=480)
+        e._advance_model_warmup(ring)
+        self.assertEqual(steps, job.remaining)
+        candidate.realtime_content.assert_not_called()
+        ring.available = 4320
+        e._advance_model_warmup(ring)
+        candidate.realtime_content.assert_called_once_with(e.input_wav_res, 1.)
+        candidate.infer.assert_not_called()
+        self.assertEqual(job.remaining, steps - 1)
+        self.assertFalse(job.finished.is_set())
+        for _ in range(steps - 1):
+            e._advance_model_warmup(ring)
+        self.assertTrue(job.finished.is_set())
+        self.assertEqual(candidate.realtime_content.call_count, 1)
+        self.assertEqual(candidate.infer.call_count, steps - 1)
+        self.assertIs(e.rvc, previous)
+        self.assertEqual(ring.available, 4320)
+
+    def test_hot_content_failure_never_runs_decoder(self):
+        from rvc_engine import _ModelWarmup
+        e = self.eng
+        previous = e.rvc = SimpleNamespace(net_g=SimpleNamespace())
+        candidate = SimpleNamespace(net_g=SimpleNamespace(), infer=Mock(),
+                                    realtime_content=Mock(side_effect=RuntimeError("content failed")))
+        e._running, e._io_frame = True, 480
+        e.input_wav_res = torch.zeros(640)
+        job = e._model_warmup = _ModelWarmup(candidate, None)
+        e._advance_model_warmup(SimpleNamespace(available=4320))
+        self.assertIsInstance(job.error, RuntimeError)
+        self.assertTrue(job.finished.is_set())
+        candidate.infer.assert_not_called()
+        self.assertIsNone(e._model_warmup)
+        self.assertIs(e.rvc, previous)
+        self.assertTrue(e._running)
 
     def test_hot_model_only_prepares_when_output_is_ready(self):
         from rvc_engine import _ModelWarmup
@@ -795,6 +1056,189 @@ class TestEngineAndCuda(unittest.TestCase):
         p, shifted = rvc._decode_rmvpe(samples, 3., *prediction, center_rate=.025)
         self.assertTrue(torch.all(p[reference == 0.] == 1))
         torch.testing.assert_close(shifted, reference * 2 ** .25, rtol=1e-5, atol=1e-5)
+
+    def test_speech_onsets_recover_quiet_lead_without_an_extra_encoder_pass(self):
+        if VoiceEngine is None:
+            self.skipTest(_ENGINE_IMPORT_ERR)
+        from tools.fast_rtrvc import FastRVC, _speech_onsets
+        r = FastRVC.__new__(FastRVC)
+        r.model, r.is_half, r.version, r.if_f0 = object(), False, "v2", 1
+        t = torch.arange(32 * 160) / 16000
+        lead = .006 * torch.sin(2. * torch.pi * 2400. * t)
+        vowel = .12 * torch.sin(2. * torch.pi * 200. * t)
+        x = torch.where(t < .10, 0., torch.where(t < .14, lead, vowel))
+        original = x.clone()
+        for dtype in (torch.float32, torch.float16):
+            audio = x[None].to(dtype)
+            self.assertTrue(torch.equal(_speech_onsets(audio, 0.), audio))
+            y = _speech_onsets(audio, 1.)
+            self.assertEqual(y.dtype, dtype)
+            self.assertEqual(y.shape, audio.shape)
+            self.assertTrue(torch.isfinite(y).all())
+            self.assertGreater(float(y[0, 1600:2200].float().norm() / lead[1600:2200].norm()), 1.1)
+            self.assertTrue(torch.equal(y[:, :1200], audio[:, :1200]))
+            self.assertTrue(torch.equal(y[:, -1600:], audio[:, -1600:]))
+        with patch("tools.fast_rtrvc.extract_hubert_features", return_value=torch.ones(1, 25, 4)) as model:
+            r.realtime_content(x, 1.)
+            model.assert_called_once()
+            actual = model.call_args.args[1]
+            self.assertTrue(torch.equal(actual[0, :x.numel()], _speech_onsets(x[None], 1.)[0]))
+            self.assertTrue(torch.equal(x, original))
+            model.reset_mock()
+            r.realtime_content(x, 0.)
+            model.assert_called_once()
+            self.assertTrue(torch.equal(model.call_args.args[1][0], original))
+
+    def test_aspirate_reduces_only_excess_friction_without_leaking_input(self):
+        if VoiceEngine is None:
+            self.skipTest(_ENGINE_IMPORT_ERR)
+
+        def signal(sr, base, low, high):
+            t = torch.arange(12 * sr // 100) / sr
+            return (low * torch.sin(2. * torch.pi * base * t)
+                    + high * torch.sin(2. * torch.pi * 3000. * t))
+
+        dry = signal(16000, 200, .04, .04)
+        wet = signal(48000, 250, .01, .08)
+        keep = signal(16000, 200, .01, .08)
+        a = VoiceEngine._speech_detail(dry, wet, 480, 1.)
+        b = VoiceEngine._speech_detail(keep, wet, 480, 1.)
+        # 取整周期，比较合成基音与送气之比。原声反相不应改变输出。
+        def contrast(x):
+            spectrum = torch.fft.rfft(x[960:-960]).abs()
+            return float(spectrum[240] / spectrum[20])
+
+        self.assertLess(contrast(a), contrast(wet) * .75)
+        self.assertGreater(contrast(b), contrast(a) * 1.2)
+        self.assertTrue(torch.equal(a, VoiceEngine._speech_detail(-dry, wet, 480, 1.)))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA unavailable")
+    def test_onset_graph_reuses_encoder_cache_and_updates_input(self):
+        if VoiceEngine is None:
+            self.skipTest(_ENGINE_IMPORT_ERR)
+        from tools.fast_rtrvc import FastRVC, _speech_onsets
+        self.assertTrue(configure_cuda_graph("cuda:0"))
+        r = FastRVC.__new__(FastRVC)
+        r.model, r.is_half, r.version, r.if_f0 = SimpleNamespace(), False, "v2", 1
+        try:
+            with patch("tools.fast_rtrvc.extract_hubert_features", return_value=torch.ones(1, 25, 4)) as model:
+                for amount in (1., .08, .46, .83):
+                    x = torch.randn(32 * 160, device="cuda") * .02
+                    x[1500:2200] *= .12
+                    r.realtime_content(x, amount)
+                    actual = model.call_args.args[1][0, :x.numel()]
+                    torch.testing.assert_close(actual, _speech_onsets(x[None], amount)[0], rtol=.0002, atol=.00002)
+                self.assertEqual(model.call_count, 4)
+            info = get_cuda_graph_stats(r.model)
+            self.assertEqual((info["captures"], info["failures"], info["fallbacks"]), (1, 0, 0))
+            self.assertGreaterEqual(info["replays"], 3)
+        finally:
+            clear_cuda_graph_cache(r.model)
+
+    def test_detail_recovers_short_dips_and_releases_without_retiming(self):
+        if VoiceEngine is None:
+            self.skipTest(_ENGINE_IMPORT_ERR)
+
+        def shaped(rate, gain):
+            t = torch.arange(rate * 12 // 100) / rate
+            # 不使用相同的载波，避免把输入与合成音的相位相关当成响度变化。
+            wave = torch.cos(2 * torch.pi * (200 if rate == 16000 else 250) * t)
+            gate = torch.where((t >= .04) & (t < .08), gain, 1.)
+            return .08 * wave * gate
+
+        for dry_gain, wet_gain in ((.32, .13), (.13, .32)):
+            dry, wet = shaped(16000, dry_gain), shaped(48000, wet_gain)
+            original = wet.clone()
+            y = VoiceEngine._speech_detail(dry, wet, 480, 1.)
+            self.assertTrue(torch.equal(original, wet))
+            self.assertEqual(y.shape, wet.shape)
+            self.assertTrue(torch.equal(y.sign(), wet.sign()))
+            ratio = y[2400:3360].norm() / wet[2400:3360].norm()
+            self.assertTrue(1.1 < ratio < 1.54 if dry_gain > wet_gain else .71 < ratio < .94)
+            self.assertLess(abs(float(y[:720].norm() / wet[:720].norm()) - 1.), .06)
+
+    def test_detail_respects_bypass_silence_and_non_integer_five_ms(self):
+        if VoiceEngine is None:
+            self.skipTest(_ENGINE_IMPORT_ERR)
+        rng = torch.Generator().manual_seed(73)
+        for n in (3, 12, 21):
+            dry = torch.randn(n * 160, generator=rng) * .05
+            before = dry.clone()
+            for zc in (160, 240, 320, 400, 441, 480, 960):
+                wet = torch.randn(n * zc, generator=rng) * .05
+                mute = torch.zeros_like(wet)
+                fn = VoiceEngine._speech_detail
+                self.assertTrue(torch.equal(fn(dry, wet, zc, 0.), wet))
+                self.assertTrue(torch.equal(fn(dry, mute, zc, 1.), mute))
+                self.assertTrue(torch.equal(fn(dry * 0., wet, zc, 1.), wet))
+                y = fn(dry, wet, zc, 1.)
+                self.assertTrue(torch.isfinite(y).all())
+                self.assertEqual(y.shape, wet.shape)
+                self.assertTrue(torch.equal(dry, before))
+
+    def test_detail_uses_same_inference_interval_without_extra_lookahead(self):
+        if VoiceEngine is None:
+            self.skipTest(_ENGINE_IMPORT_ERR)
+        e = VoiceEngine.__new__(VoiceEngine)
+        e.skip_head, e.return_length, e.zc = 19, 12, 480
+        x = torch.randn(160 * 12) * .04
+        y = torch.randn(480 * 12) * .04
+        e.input_wav_res = torch.cat((torch.ones(19 * 160), x))
+        expected = e._speech_detail(x, y, 480, .68)
+        self.assertTrue(torch.equal(e._apply_speech_detail(y, .68), expected))
+        e.input_wav_res = torch.cat((torch.zeros(19 * 160), x, torch.ones(3 * 160)))
+        self.assertTrue(torch.equal(e._apply_speech_detail(y, .68), expected))
+        e.input_wav_res = e.input_wav_res[:30 * 160]
+        self.assertIs(e._apply_speech_detail(y, 1.), y)
+        bad = y[:-1]
+        self.assertIs(e._apply_speech_detail(bad, 1.), bad)
+
+    def test_detail_limits_sibilance_without_changing_a_steady_vowel(self):
+        if VoiceEngine is None:
+            self.skipTest(_ENGINE_IMPORT_ERR)
+        def tone(sr, base, top):
+            t = torch.arange(12 * sr // 100) / sr
+            return .025 * torch.sin(2 * torch.pi * base * t) + top * torch.sin(2 * torch.pi * 6000 * t)
+        d, w = tone(16000, 200, 0.), tone(48000, 250, 0.)
+        stable = VoiceEngine._speech_detail(d, w, 480, 1.)
+        self.assertLess(float((stable - w).norm() / w.norm()), .012)
+        d, w = tone(16000, 200, .018), tone(48000, 250, .09)
+        fixed = VoiceEngine._speech_detail(d, w, 480, 1.)
+        self.assertLess(float(fixed.norm() / w.norm()), 1.)
+        self.assertGreater(float(fixed.norm() / w.norm()), .70)
+
+    def test_local_overlap_does_not_compensate_single_sided_onsets(self):
+        if VoiceEngine is None:
+            self.skipTest(_ENGINE_IMPORT_ERR)
+        t = torch.arange(1920) / 48000
+        a = .04 * torch.cos(2 * torch.pi * 6000 * t)
+        b = .04 * torch.cos(2 * torch.pi * 8000 * t)
+        w = torch.linspace(0., 1., t.numel())
+        b[:960] = 0.
+        out = VoiceEngine._speech_overlap(a, b, 1. - w, w, 13, 1.)
+        self.assertTrue(torch.equal(out[:600], (a * (1. - w))[:600]))
+        self.assertTrue(torch.equal(out[[0, -1]], torch.stack([a[0], b[-1]])))
+        self.assertTrue(torch.isfinite(out).all())
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA unavailable")
+    def test_detail_graph_replays_current_audio_and_strength(self):
+        if VoiceEngine is None:
+            self.skipTest(_ENGINE_IMPORT_ERR)
+        self.assertTrue(configure_cuda_graph("cuda:0"))
+        e = VoiceEngine.__new__(VoiceEngine)
+        e.skip_head, e.return_length, e.zc = 6, 12, 480
+        try:
+            for strength in (1., 0., .23, .79, .95):
+                e.input_wav_res = torch.randn(21 * 160, device="cuda") * .04
+                y = torch.randn(12 * 480, device="cuda") * .03
+                out = e._apply_speech_detail(y, strength)
+                expected = e._speech_detail(e.input_wav_res[6*160:18*160], y, 480, strength)
+                torch.testing.assert_close(out, expected, rtol=.0002, atol=.00002)
+            info = get_cuda_graph_stats(e)
+            self.assertEqual((info["captures"], info["failures"], info["fallbacks"]), (1, 0, 0))
+            self.assertGreaterEqual(info["replays"], 4)
+        finally:
+            clear_cuda_graph_cache(e)
 
     def test_speech_envelope_preserves_silence_and_slider_endpoints(self):
         if VoiceEngine is None:

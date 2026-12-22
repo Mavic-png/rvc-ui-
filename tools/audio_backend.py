@@ -11,10 +11,51 @@ def asio_rates(preferred, default):
     return tuple(dict.fromkeys((int(preferred), int(default), 48000, 44100)))
 
 
+class AudioDeviceError(ValueError):
+    """可以在音频设备页直接解决的异常。"""
+
+
+def device_error_code(exc):
+    """按 PortAudio 数字错误码判断，也保留驱动包装异常的原因。"""
+    err = exc
+    for _ in range(4):
+        if err is None:
+            break
+        if len(err.args) > 1:
+            code = err.args[1]
+            if isinstance(code, int) and -10000 <= code <= -9900:
+                return code
+        err = err.__cause__
+    return None
+
+
+def device_error_message(exc, host, mic, output):
+    code = device_error_code(exc)
+    if isinstance(exc, AudioDeviceError):
+        reason = str(exc)
+    elif code is not None or isinstance(exc, sd.PortAudioError):
+        reason = {
+            -10000: "音频服务未初始化。请重载设备列表，仍失败时重启程序。",
+            -9999: "系统音频驱动返回异常。请检查麦克风权限、独占占用和声卡驱动。",
+            -9998: "设备不支持当前声道组合。请检查声卡通道设置，或改用单声道、立体声。",
+            -9997: "输入与输出没有可用的共同采样率。请在系统声音面板或声卡驱动中将两端设为 48000 Hz 或 44100 Hz。",
+            -9996: "音频设备已失效或编号发生变化。请检查设备连接、是否已启用，以及虚拟声卡是否已启动。",
+            -9994: "设备不支持当前音频格式。请检查声卡格式和共享模式设置。",
+            -9993: "输入和输出无法配对。请在同一音频接口下重新选择两端设备。",
+            -9985: "设备暂时不可用。请关闭独占声卡的其他程序，检查麦克风权限及虚拟声卡状态。",
+        }.get(code, "无法打开音频流。请检查设备连接、驱动、麦克风权限和其他程序的占用。")
+    else:
+        return None
+    if code is not None:
+        reason += "（错误码 %d）" % code
+    return "%s\n\n接口  %s\n输入  %s\n输出  %s\n\n请在设备页点击「重载设备列表」，确认选择后重新启动变声。" % (
+        reason, host or "未选择", mic or "未选择", output or "未选择",
+    )
+
+
 def invalid_sample_rate(exc):
     # PortAudio paInvalidSampleRate。设备忙、断线、通道错误均不重试。
-    return any(err is not None and len(err.args) > 1 and err.args[1] == -9997
-               for err in (exc, exc.__cause__))
+    return device_error_code(exc) == -9997
 
 
 def _read_preferences(path):

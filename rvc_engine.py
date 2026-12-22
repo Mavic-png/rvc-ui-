@@ -5,6 +5,7 @@
 只负责音频：模型加载、设备枚举、音频回调、参数下发。
 界面通过 start/stop/status/set_param/list_devices 调用；日志通过 on_log 回调抛出。
 """
+import gc
 import json
 import logging
 import math
@@ -17,7 +18,7 @@ import time
 import traceback
 
 import numpy as np
-from tools.audio_backend import asio_rates, invalid_sample_rate, sd
+from tools.audio_backend import AudioDeviceError, asio_rates, device_error_code, invalid_sample_rate, sd
 import torch
 import torch.nn.functional as F
 import torchaudio.transforms as tat
@@ -120,6 +121,7 @@ class EngineConfig:
         self.f0method = "rmvpe"
         self.sg_hostapi = ""
         self.sg_wasapi_exclusive = False
+        self.linked_speech = False
         self.sg_input_device = ""
         self.sg_output_device = ""
         self.asio_input_channel = 0
@@ -417,7 +419,10 @@ class _ModelWarmup:
     def __init__(self, model, resampler):
         self.model = model
         self.resampler = resampler
-        self.remaining = stage_cuda_graph_warmup(model.net_g, resampler)
+        # 切换 v1/v2、编码器或特征窗口时，首次提取内容可能还要抓一张新图。
+        # 单独用一个旧模型的块末处理，避免和新声码器的首次预热挤在一起。
+        self.pending_content = callable(getattr(model, "realtime_content", None))
+        self.remaining = stage_cuda_graph_warmup(model.net_g, resampler) + int(self.pending_content)
         self.finished = threading.Event()
         self.error = None
 
@@ -443,6 +448,11 @@ class VoiceEngine:
         self.delay_time = 0.0
         self.stream = None
         self._asio_stream_settings = None
+        self._io_devices = None
+        self._input_rate = None
+        self._wasapi_settings = None
+        self.device_recovery = ""
+        self._probe_error = None
         self.rvc = None
         self.tg = None
         self.ai_denoiser = None
@@ -521,6 +531,7 @@ class VoiceEngine:
         self._mon_stream = None
         self._mon_ring = None
         self._mon_start_reads = 0
+        self._mon_initial_write = None
         self._mon_sr = 48000
         self._mon_src_sr = 48000
         self._mon_cb_buf = np.empty(8192, dtype=np.float32)
@@ -586,7 +597,11 @@ class VoiceEngine:
         self._sola_has_energy = False
         self._zero_block = None
         # 首次初始化不强行 sd._terminate()，避免与主线程 PortAudio 设备查询发生跨线程竞态
-        self.update_devices(reinit=False)
+        try:
+            self.update_devices(reinit=False)
+        except sd.PortAudioError as exc:
+            # 允许声卡服务晚于程序启动，用户仍可在设备页重载。
+            self._log("读取音频设备失败，请重载设备列表：%s", exc)
 
     # ---------- 日志 ----------
     def on_log(self, callback):
@@ -1357,12 +1372,13 @@ class VoiceEngine:
                     # 避免低采样率上采样后，一次写入就覆盖仍未消费的数据。
                     max_push = (self._cb_out_buf.size * mon_sr + src_sr - 1) // src_sr
                     ring = _AudioRingBuffer(max(int(0.4 * mon_sr), max_push + 10 * mon_block))
-                    # 共享 WASAPI 可能连取两帧才进入正常节拍，也可能迟到数十毫秒。
-                    # 给前者多留一个回调，后者只在启动期收回排队的数字静音。
+                    # 共享 WASAPI 可能在启动时连取三帧，也可能迟到数十毫秒。
+                    # 只在启动期收回排队的数字静音，保留真实音频。
                     shared_pair = (
                         api_name == "Windows WASAPI" and self.cfg.sg_hostapi == "Windows WASAPI"
                         and not self.cfg.sg_wasapi_exclusive
                     )
+                    self._mon_initial_write = None
                     self._mon_start_reads = 8 if shared_pair else 0
                     prefill = 3 * mon_block if shared_pair else max(mon_block, int(0.02 * mon_sr))
                     ring.write(np.zeros(prefill, dtype=np.float32))
@@ -1445,7 +1461,13 @@ class VoiceEngine:
         # 小缓冲沿用 90/35 ms 阈值，不额外填充静音或延长监听延迟。
         max_keep = max(1024, int(0.090 * dst_sr), sig.size + int(0.050 * dst_sr))
         target_keep = max(512, int(0.035 * dst_sr), sig.size + int(0.020 * dst_sr))
+        initial = getattr(self, "_mon_start_reads", 0) == 8 and sig.size == dst_sr // 100
+        if initial:
+            # 首读前若已触发追帧，至少保留四个完整回调，交由首读判断静音余量。
+            target_keep = max(target_keep, 4 * sig.size)
         ring.write_and_trim(sig, max_keep, target_keep, xfade_len=64)
+        if initial:
+            self._mon_initial_write = time.perf_counter()
 
     def _monitor_callback(self, outdata, frames, times, status):
         """独立实时监听 10 ms 回调：读取监听缓冲、平滑音量与防咔哒淡入淡出。"""
@@ -1459,8 +1481,16 @@ class VoiceEngine:
                 return
             buf = self._mon_cb_buf[:frames]
             if self._mon_start_reads:
+                hop = max(64, self._mon_sr // 100)
+                limit = 3 * hop
+                # 刚写完就连取三次时，下一次写入可能晚于监听的第四次读取。
+                # 仅首读位于前半个回调周期时少丢一帧已有静音，不额外写入或等待。
+                last = getattr(self, "_mon_initial_write", None)
+                if self._mon_start_reads == 8 and frames == hop and last is not None:
+                    if 0. <= time.perf_counter() - last < .5 * hop / self._mon_sr:
+                        limit += hop
                 self._mon_start_reads -= 1
-                got = ring.read_into(buf, 3 * max(64, self._mon_sr // 100))
+                got = ring.read_into(buf, limit)
             else:
                 got = ring.read_into(buf)
             if got < frames:
@@ -2025,15 +2055,16 @@ class VoiceEngine:
             return False
         self.cfg.sg_hostapi = values["sg_hostapi"]
         self.cfg.sg_wasapi_exclusive = values["sg_wasapi_exclusive"]
+        self.cfg.linked_speech = values.get("linked_speech") is True
         if _is_asio(self.cfg.sg_hostapi):
             self.cfg.asio_input_channel = values.get("asio_input_channel", 0)
             self.cfg.asio_output_channel = values.get("asio_output_channel", 0)
             self.cfg.asio_output_stereo = values.get("asio_output_stereo", True)
+        self.device_recovery = ""
+        if not self.cfg.sg_hostapi:
+            raise AudioDeviceError("未选择音频接口，请先选择 Windows WASAPI 或其他可用接口。")
         self.update_devices(hostapi_name=self.cfg.sg_hostapi)
         self.set_devices(values["sg_input_device"], values["sg_output_device"])
-        # self.device_latency = values["device_latency"]
-        self.cfg.sg_input_device = values["sg_input_device"]
-        self.cfg.sg_output_device = values["sg_output_device"]
         self.cfg.pth_path = values["pth_path"]
         self.cfg.index_path = values["index_path"]
         self.cfg.sr_type = ["sr_model", "sr_device"][
@@ -2238,6 +2269,7 @@ class VoiceEngine:
         if keep_rvc is not None:
             for obj in (
                 getattr(keep_rvc, "model", None),
+                getattr(keep_rvc, "speech_profile", None),
                 getattr(keep_rvc, "model_rmvpe", None),
                 getattr(getattr(keep_rvc, "model_rmvpe", None), "model", None),
                 getattr(getattr(keep_rvc, "model_rmvpe", None), "mel_extractor", None),
@@ -2249,6 +2281,7 @@ class VoiceEngine:
                     keep_ids.add(id(obj))
         targets = (
             getattr(rvc, "model", None),
+            getattr(rvc, "speech_profile", None),
             getattr(rvc, "model_rmvpe", None),
             getattr(getattr(rvc, "model_rmvpe", None), "model", None),
             getattr(getattr(rvc, "model_rmvpe", None), "mel_extractor", None),
@@ -2313,6 +2346,11 @@ class VoiceEngine:
                 return
             try:
                 speech = min(1.0, 2.5 * self.naturalness) if self._singing_tone is None else 0.0
+                if job.pending_content:
+                    job.model.realtime_content(self.input_wav_res, speech)
+                    job.pending_content = False
+                    job.remaining -= 1
+                    return
                 y = job.model.infer(
                     self.input_wav_res, self.block_frame_16k, self.skip_head,
                     self.return_length, self.cfg.f0method,
@@ -2349,6 +2387,7 @@ class VoiceEngine:
                 use_pitch, use_formant, pth_path, index_path, use_rate,
                 self.rvc_config, cur_rvc,
             )
+            new_rvc.linked_speech = self.cfg.linked_speech
             if hasattr(new_rvc, "change_protect"):
                 new_rvc.change_protect(getattr(self.cfg, "protect", 0.33))
             if hasattr(new_rvc, "change_naturalness"):
@@ -2416,6 +2455,14 @@ class VoiceEngine:
         return True
 
 
+    def _release_resamplers(self):
+        if getattr(self, "resampler", None) is not None:
+            clear_cuda_graph_cache(self.resampler)
+            self.resampler = None
+        if getattr(self, "resampler2", None) is not None:
+            clear_cuda_graph_cache(self.resampler2)
+            self.resampler2 = None
+
     def start_vc(self):
         if self.stream is not None:
             self.stop_stream()
@@ -2429,12 +2476,7 @@ class VoiceEngine:
         old_rvc = getattr(self, "rvc", None)
         old_dev = str(getattr(old_rvc, "device", "")) if old_rvc is not None else ""
         same_dev = bool(old_rvc is not None and old_dev == str(self.rvc_config.device))
-        if getattr(self, "resampler", None) is not None:
-            clear_cuda_graph_cache(self.resampler)
-            self.resampler = None
-        if getattr(self, "resampler2", None) is not None:
-            clear_cuda_graph_cache(self.resampler2)
-            self.resampler2 = None
+        self._release_resamplers()
         if old_rvc is not None and not same_dev:
             self._release_old_rvc(old_rvc)
             self.rvc = None
@@ -2467,6 +2509,7 @@ class VoiceEngine:
             self.rvc_config,
             old_rvc if same_dev else None,
         )
+        new_rvc.linked_speech = self.cfg.linked_speech
         self._release_old_rvc(old_rvc, new_rvc)
         self.rvc = new_rvc
         if hasattr(self.rvc, "change_protect"):
@@ -2489,13 +2532,9 @@ class VoiceEngine:
             float(getattr(self.cfg, "protect", 0.33)),
             int(round(float(getattr(self.cfg, "lookahead_time", 0.04)) * 1000)),
         )
-        dev_sr = self.get_device_samplerate()
-        want_sr = (
-            self.rvc.tgt_sr
-            if self.cfg.sr_type == "sr_model"
-            else dev_sr
-        )
         if _is_asio(self.cfg.sg_hostapi):
+            dev_sr = self.get_device_samplerate()
+            want_sr = self.rvc.tgt_sr if self.cfg.sr_type == "sr_model" else dev_sr
             # check_* 成功也不代表驱动愿意按标称值开流。先取得未启动的流，
             # 再按实际采样率一次性创建重采样器、推理缓冲和 CUDA Graph。
             prepared = self._open_asio_for_rates(want_sr, dev_sr)
@@ -2512,20 +2551,73 @@ class VoiceEngine:
                     self._asio_stream_settings = None
                 raise
             return
-        wasapi_ex = (
-            sd.WasapiSettings(exclusive=True)
-            if ("WASAPI" in self.cfg.sg_hostapi and self.cfg.sg_wasapi_exclusive)
-            else None
-        )
-        picked_ch = self._pick_channels_for_sr(want_sr, extra_settings=wasapi_ex)
-        if picked_ch is None and int(want_sr) != int(dev_sr):
-            self._log("采样率 %s 不被设备支持，回退到 %s", want_sr, dev_sr)
-            want_sr = dev_sr
-            picked_ch = self._pick_channels_for_sr(want_sr, extra_settings=wasapi_ex)
-        self.cfg.channels = picked_ch if picked_ch is not None else self.get_device_channels()
-        self.cfg.samplerate = int(want_sr)
-        self._prepare_processing()
-        self.start_stream()
+        self._start_standard_audio()
+
+    def _start_standard_audio(self):
+        """仅在启动时协商。一次重枚举、一次独占降级，都必须使用原设备对。"""
+        exclusive = "WASAPI" in self.cfg.sg_hostapi and self.cfg.sg_wasapi_exclusive
+        prepared_sr = None
+        rescanned = False
+        changes = []
+        self.device_recovery = ""
+        while True:
+            try:
+                self._wasapi_settings = sd.WasapiSettings(exclusive=True) if exclusive else None
+                default = self.get_device_samplerate()
+                requested = int(self.rvc.tgt_sr) if self.cfg.sr_type == "sr_model" else default
+                last_error = None
+                for sr, channels in self._device_formats(requested, default):
+                    self.cfg.channels = channels
+                    # 同采样率恢复沿用前一次构建的推理缓冲，不重复预热 GPU。
+                    if prepared_sr != sr:
+                        if prepared_sr is not None:
+                            self._release_resamplers()
+                        self.cfg.samplerate = sr
+                        self._prepare_processing()
+                        prepared_sr = sr
+                    try:
+                        self.start_stream()
+                        break
+                    except Exception as exc:
+                        if not invalid_sample_rate(exc):
+                            raise
+                        last_error = exc
+                else:
+                    if last_error or self._probe_error:
+                        raise last_error or self._probe_error
+                    raise AudioDeviceError("输入和输出没有共同支持的音频格式，请检查两端的采样率和声道。")
+            except Exception as exc:
+                code = device_error_code(exc)
+                if code in (-9996, -9985) and not rescanned:
+                    rescanned = True
+                    self._log("设备不可用（%d），重新查找原输入和输出", code)
+                    try:
+                        self.update_devices(self.cfg.sg_hostapi)
+                        self.set_devices(self.cfg.sg_input_device, self.cfg.sg_output_device)
+                    except AudioDeviceError as missing:
+                        raise missing from exc
+                    changes.append("已重新匹配原设备")
+                    continue
+                if exclusive and code in (-9999, -9998, -9997, -9996, -9994, -9993, -9985, -9984):
+                    exclusive = False
+                    self._log("WASAPI 独占失败（%d），尝试同一设备的共享模式", code)
+                    changes.append("本次改用 WASAPI 共享模式")
+                    continue
+                raise
+            if self.cfg.samplerate != requested:
+                changes.append("采样率由 %d Hz 调整至 %d Hz" % (requested, self.cfg.samplerate))
+            self.device_recovery = "，".join(changes)
+            if changes:
+                self._log("音频设备已自动恢复：%s", self.device_recovery)
+            return
+
+    def _device_formats(self, requested, default):
+        # 分开检查输入和输出可能漏掉全双工限制，开流返回 -9997 时还要尝试下一档。
+        for sr in dict.fromkeys((requested, default, self._input_rate, 48000, 44100)):
+            if sr and sr >= 8000:
+                channels = self._pick_channels_for_sr(sr, extra_settings=self._wasapi_settings)
+                if channels is not None:
+                    yield sr, channels
 
     def _history_seconds(self):
         """清唱只扩大已采集的左侧上下文。短块和资源有限的设备沿用原值。"""
@@ -2804,6 +2896,8 @@ class VoiceEngine:
                     lambda audio: self.resampler2(audio),
                     inferred,
                 )
+            if self._singing_tone is None:
+                self._apply_speech_detail(inferred, 1.)
             if self.cfg.O_noise_reduce:
                 self.tg(inferred.unsqueeze(0), self.output_buffer.unsqueeze(0))
             if self._singing_tone is None and self.rvc.if_f0 == 1:
@@ -2866,11 +2960,7 @@ class VoiceEngine:
         self._scope_in_ring.clear()
         self._scope_out_ring.clear()
 
-        if "WASAPI" in self.cfg.sg_hostapi and self.cfg.sg_wasapi_exclusive:
-            extra_settings = sd.WasapiSettings(exclusive=True)
-        else:
-            extra_settings = None
-        stream, active_ch = prepared or self._open_audio_stream(sr, io_frame, extra_settings)
+        stream, active_ch = prepared or self._open_audio_stream(sr, io_frame, self._wasapi_settings)
         self.cfg.channels = active_ch
         self.stream = stream
         self._faulted = False
@@ -2883,6 +2973,10 @@ class VoiceEngine:
         )
         self._worker_thread = worker
         try:
+            # 大模型加载产生的短生命周期对象可能在第一句话触发全代回收。
+            # 在声卡和推理线程启动前完成一次，保持运行时的自动回收策略不变。
+            if self.function == "vc" and self.rvc is not None and gc.isenabled():
+                gc.collect(2)
             worker.start()
             ready.wait()
             if errors:
@@ -3313,6 +3407,88 @@ class VoiceEngine:
         return torch.pow(ratio, exponent)
 
     @staticmethod
+    def _speech_detail(dry, wet, zc, amount):
+        """比较已对齐的短时包络，恢复弱音和送气的变化。只修正合成信号。"""
+        def smooth(x, size):
+            return F.avg_pool1d(x, size, stride=1, padding=size // 2, count_include_pad=False)
+
+        def unit(x):
+            return x.clamp(0., 1.)
+
+        def levels(wave, step):
+            # 相同的时间尺度适配 16 kHz 内容流和声卡采样率。对称滤波不移动字头。
+            x = wave.reshape(1, 1, -1)
+            width = 2 * max(1, (7 * step - 1) // 320) + 1
+            low = smooth(x, width)
+            wide = smooth(x, 2 * max(1, (3 * step - 1) // 320) + 1)
+            # 二次平滑仅用于估算和调整送气比例，降低高频泄漏。
+            core = smooth(low, width)
+            parts = torch.cat((x, low, wide - low, x - wide, core, x - core), dim=1)
+            hop = max(1, step // 2)
+            power = F.avg_pool1d(parts.square(), hop * 3, hop, hop, count_include_pad=False)
+            return 10. * torch.log10(power + 1.e-11), parts
+
+        a, _ = levels(dry, 160)
+        b, bands = levels(wet, zc)
+        if b.size(-1) != a.size(-1):
+            b = F.interpolate(b, size=a.size(-1), mode="linear", align_corners=False)
+        level, low, mid, high, core_in, hiss = a.split(1, dim=1)
+        output, _, _, treble, base, noise_out = b.split(1, dim=1)
+        valid = unit((level + 59.) / 15.) * unit((output + 65.) / 16.)
+        speech = unit((low - high + 3.) / 15.)
+        # 只对比本块附近的相对轻重，忽略话筒电平及模型整体增益。
+        peak = F.max_pool1d(smooth(level.clamp_min(-75.), 5), 19, 1, 9)
+        quiet = unit((peak - level - 3.) / 12.) * unit((level - peak + 27.) / 8.)
+        weight = valid * unit((level - peak + 19.) / 13.) * (.26 + .74 * speech)
+        diff = (a[:, :3] - b[:, :3]).clamp(-32., 32.)
+        # 约 115 ms 的局部基准，遇到短块或停顿时按有效语音比例减弱。
+        density = smooth(weight, 23)
+        reference = smooth(weight * diff[:, :1], 23) / density.clamp_min(.095)
+        offset = (diff[:, :1] - reference) * unit(density * 4.)
+        motion = smooth(diff, 3) - smooth(diff, 13)
+        edge, _, consonant = motion.split(1, dim=1)
+        recover = quiet * speech * (1.1 * offset.clamp(0., 6.) + .72 * offset.clamp(-5., 0.))
+        recover = recover + .55 * edge.clamp(-5., 5.) * (.2 + .8 * speech)
+        # 快速送气只补短时缺口。两路都有持续摩擦声时，限制中高频，保护原有气声。
+        noise = unit((high - low + 15.) / 13.) * unit((treble - output + 15.) / 12.)
+        hold = smooth(noise, 7)
+        attack = unit((mid - smooth(mid.clamp_min(-75.), 11) - .3) / 5.)
+        detail = .8 * (consonant - edge).clamp(-2.5, 3.5) * attack * (1. - hold)
+        hot = (treble - output - high + level - 2.).clamp(0., 6.)
+        soften = -.38 * hot * noise * (.3 + .7 * hold)
+        # 用原声送气和低频的比例校验模型的摩擦声，避免把短送气听成持续的擦音。
+        raw = hiss - core_in
+        ratio = noise_out - base
+        burst = unit((ratio + 7.) / 11.) * unit((raw + 18.) / 17.) * unit((hiss + 62.) / 14.)
+        burst = burst * unit((mid - high + 11.) / 10.)
+        excess = (ratio - raw - 2.).clamp(0., 12.) * burst
+        restore = .32 * excess * unit((base + 61.) / 14.)
+        cut = -.42 * excess
+        gain = torch.cat((recover, detail, soften, restore, cut), dim=1)
+        db = smooth(valid * gain, 5)
+        # 保持原有气声，仅过强的摩擦声允许多衰减约 1.4 dB。
+        db = torch.cat((db[:, :3].clamp(-2.8, 3.6), db[:, 3:].clamp(-4.2, 3.6)), dim=1)
+        factor = torch.exp(db * (amount * (math.log(10.) / 20.))) - 1.
+        factor = F.interpolate(factor, size=wet.numel(), mode="linear", align_corners=False)
+        body, middle, air, lower, upper = factor[0].unbind(0)
+        colored = wet + middle * bands[0, 2] + air * bands[0, 3]
+        return (colored + lower * bands[0, 4] + upper * bands[0, 5]) * (1. + body)
+
+    def _apply_speech_detail(self, wet, strength):
+        # 分析区与 RVC 输出使用同一组 10 ms 帧，尾部不索取新的样本。
+        n = self.return_length
+        start = self.skip_head * 160
+        dry = self.input_wav_res[start:start + n * 160]
+        if n < 2 or dry.numel() != n * 160 or wet.numel() != n * self.zc:
+            return wet
+        amount = wet.new_full((1,), strength) if wet.is_cuda else strength
+        return run_cuda_graph(
+            self, "speech-detail-%s" % self.zc,
+            lambda d, w, s: self._speech_detail(d, w, self.zc, s),
+            dry, wet, amount,
+        )
+
+    @staticmethod
     def _speech_overlap(previous, current, fade_out, fade_in, kernel, speech):
         """仅补偿不相关高频在交叉淡化中心的能量损失，不重复叠加基音。"""
         pair = torch.stack((previous, current))
@@ -3320,11 +3496,15 @@ class VoiceEngine:
             pair[None], kernel, stride=1, padding=kernel // 2, count_include_pad=False
         )[0]
         a, b = high[0], high[1]
-        aa, bb = torch.dot(a, a), torch.dot(b, b)
+        # 用约 8 ms 的局部能量和互相关估计拼接损失。强元音不再掩盖同一窗内的弱字。
+        hop = max(1, (kernel - 1) * 4)
+        stats = torch.stack((a * a, b * b, a * b))
+        stats = F.avg_pool1d(stats[None], 8 * hop + 1, hop, 4 * hop, count_include_pad=False)
+        aa, bb, ab = F.interpolate(stats, size=a.numel(), mode="linear", align_corners=True)[0].unbind(0)
         energy = aa + bb
-        rho = (2.0 * torch.dot(a, b) / energy.clamp_min(1e-12)).clamp(0.0, 1.0)
-        # 一侧是停顿或瞬态时不补。最多约 +3 dB，淡化两端严格为零。
-        total = energy + 2e-7 * previous.numel()
+        rho = (2.0 * ab / energy.clamp_min(1e-12)).clamp(0.0, 1.0)
+        # 单侧起音或近静音不补。淡化窗的两个端点仍然逐样本保持不变。
+        total = energy + 2e-7
         balance = (4.0 * aa * bb / (total * total)).clamp(0.0, 1.0)
         # 新块有更多上下文，只在两侧能量接近时提早过渡。单边起音沿用原窗。
         advance = speech * balance * fade_in * fade_out
@@ -3631,6 +3811,9 @@ class VoiceEngine:
                 rms2, size=n_rms + 1, mode="linear", align_corners=True
             )[0, 0, :-1]
             infer_wav = infer_wav * self._speech_envelope(rms1, rms2, mix, speech)
+            if speech > 0. and mix > 0.:
+                strength = speech * min(1., 5. * mix, 5. * (1. - mix))
+                infer_wav = self._apply_speech_detail(infer_wav, strength)
         # 句尾持续气口柔化，保护短促的正常字词清辅音。
         if (
             cur_fn == "vc"
@@ -3722,51 +3905,45 @@ class VoiceEngine:
         self.stop_audition_playback()
         self._running = False
         self._asio_stream_settings = None
+        self._io_devices = self._input_rate = None
+        self.hostapis = []
+        self.input_devices, self.output_devices = [], []
+        self.input_devices_indices, self.output_devices_indices = [], []
         if reinit:
-            sd._terminate()
+            if getattr(sd, "_initialized", 1) != 0:
+                sd._terminate()
             sd._initialize()
         devices = sd.query_devices()
         hostapis = sd.query_hostapis()
-        for hostapi in hostapis:
-            for device_idx in hostapi["devices"]:
-                devices[device_idx]["hostapi_name"] = hostapi["name"]
-        self.hostapis = [hostapi["name"] for hostapi in hostapis]
+        self.hostapis = [api["name"] for api in hostapis]
         if _is_asio(hostapi_name):
             hostapi_name = next((h for h in self.hostapis if _is_asio(h)), None)
             if not hostapi_name:
-                raise ValueError("未找到 ASIO 音频接口，请确认驱动和 PortAudio 的 ASIO 支持。")
-        if hostapi_name not in self.hostapis:
-            hostapi_name = self.hostapis[0]
-        self.input_devices = [
-            d["name"]
-            for d in devices
-            if d["max_input_channels"] > 0 and d["hostapi_name"] == hostapi_name
-        ]
-        self.output_devices = [
-            d["name"]
-            for d in devices
-            if d["max_output_channels"] > 0 and d["hostapi_name"] == hostapi_name
-        ]
-        self.input_devices_indices = [
-            d["index"] if "index" in d else d["name"]
-            for d in devices
-            if d["max_input_channels"] > 0 and d["hostapi_name"] == hostapi_name
-        ]
-        self.output_devices_indices = [
-            d["index"] if "index" in d else d["name"]
-            for d in devices
-            if d["max_output_channels"] > 0 and d["hostapi_name"] == hostapi_name
-        ]
+                raise AudioDeviceError("未找到 ASIO 音频接口，请确认驱动和 PortAudio 的 ASIO 支持。")
+        if hostapi_name and hostapi_name not in self.hostapis:
+            raise AudioDeviceError("找不到上次的音频接口「%s」，请检查驱动或重新选择接口。" % hostapi_name)
+        if not hostapis:
+            return
+        api = next((a for a in hostapis if a["name"] == hostapi_name), hostapis[0])
+        # 使用本次枚举的全局编号，避免旧版 sounddevice 按名称跨接口搜索。
+        for idx in api["devices"]:
+            d = devices[idx]
+            if d["max_input_channels"] > 0:
+                self.input_devices.append(d["name"])
+                self.input_devices_indices.append(idx)
+            if d["max_output_channels"] > 0:
+                self.output_devices.append(d["name"])
+                self.output_devices_indices.append(idx)
 
     @staticmethod
     def _match_device(name, devices, indices, role):
-        if name in devices:
-            return indices[devices.index(name)], name
-        # 兼容 MME 31 字符截断名切到 WASAPI 全名时的前缀匹配
-        for idx, dev_name in zip(indices, devices):
-            if dev_name.startswith(name) or name.startswith(dev_name):
-                return idx, dev_name
-        raise ValueError("当前音频接口下未找到%s设备：%s（请重新选择设备）" % (role, name))
+        if not name or not name.strip():
+            raise AudioDeviceError("尚未选择%s设备，请检查设备连接并重新选择。" % role)
+        if name not in devices:
+            raise AudioDeviceError("找不到原%s设备「%s」，请检查连接或重新选择。" % (role, name))
+        if devices.count(name) != 1:
+            raise AudioDeviceError("多个%s设备名为「%s」。请在系统声音面板中为设备设置不同名称。" % (role, name))
+        return indices[devices.index(name)], name
 
     def set_devices(self, input_device, output_device):
         """设置输入/输出设备"""
@@ -3786,10 +3963,12 @@ class VoiceEngine:
         out_idx, out_name = self._match_device(
             output_device, self.output_devices, self.output_devices_indices, "输出"
         )
-        sd.default.device[0] = in_idx
-        sd.default.device[1] = out_idx
-        self._log("输入设备：%s:%s", str(sd.default.device[0]), in_name)
-        self._log("输出设备：%s:%s", str(sd.default.device[1]), out_name)
+        self.cfg.sg_input_device = in_name
+        self.cfg.sg_output_device = out_name
+        self._io_devices = (in_idx, out_idx)
+        self._input_rate = self._default_rate(sd.query_devices(device=in_idx))
+        self._log("输入设备：%s:%s", in_idx, in_name)
+        self._log("输出设备：%s:%s", out_idx, out_name)
 
 
     def _asio_route(self):
@@ -3847,6 +4026,14 @@ class VoiceEngine:
         self._asio_stream_settings = (key, options)
         return options
 
+    @staticmethod
+    def _default_rate(info):
+        try:
+            sr = float(info.get("default_samplerate") or 0)
+        except (TypeError, ValueError):
+            return None
+        return int(sr) if math.isfinite(sr) and sr >= 8000 else None
+
     def get_device_samplerate(self):
         if _is_asio(self.cfg.sg_hostapi):
             _, info, _, _ = self._asio_route()
@@ -3854,27 +4041,25 @@ class VoiceEngine:
             if not math.isfinite(sr) or sr < 8000 or not sr.is_integer():
                 raise ValueError("ASIO 设备未提供有效采样率，请先在驱动控制面板设置采样率。")
             return int(sr)
-        return int(
-            sd.query_devices(device=sd.default.device[1])["default_samplerate"]
-        )
+        return self._default_rate(sd.query_devices(device=self._io_devices[1])) or self._input_rate or 48000
 
 
     def get_device_channels(self):
         if _is_asio(self.cfg.sg_hostapi):
             _, _, inputs, outputs = self._asio_route()
             return len(inputs), len(outputs)
-        in_max = max(1, int(sd.query_devices(device=sd.default.device[0])["max_input_channels"]))
-        out_max = max(1, int(sd.query_devices(device=sd.default.device[1])["max_output_channels"]))
+        in_max = max(1, int(sd.query_devices(device=self._io_devices[0])["max_input_channels"]))
+        out_max = max(1, int(sd.query_devices(device=self._io_devices[1])["max_output_channels"]))
         return (min(in_max, 2), min(out_max, 2))
 
     def _channel_candidates(self, preferred=None):
         """生成按优先级去重的 (输入声道, 输出声道) 候选列表，兼容 7.1/5.1 环绕耳机与多通道声卡。"""
         try:
-            in_max = max(1, int(sd.query_devices(device=sd.default.device[0])["max_input_channels"]))
+            in_max = max(1, int(sd.query_devices(device=self._io_devices[0])["max_input_channels"]))
         except Exception:
             in_max = 2
         try:
-            out_max = max(1, int(sd.query_devices(device=sd.default.device[1])["max_output_channels"]))
+            out_max = max(1, int(sd.query_devices(device=self._io_devices[1])["max_output_channels"]))
         except Exception:
             out_max = 2
         raw = []
@@ -3903,19 +4088,28 @@ class VoiceEngine:
         if _is_asio(self.cfg.sg_hostapi):
             options = self._asio_options(sr)
             return options["channels"] if options is not None else None
+        self._probe_error = None
         for ic, oc in self._channel_candidates():
+            role = "输入"
             try:
                 sd.check_input_settings(
-                    device=sd.default.device[0], channels=ic,
+                    device=self._io_devices[0], channels=ic,
                     samplerate=int(sr), dtype="float32", extra_settings=extra_settings,
                 )
+                role = "输出"
                 sd.check_output_settings(
-                    device=sd.default.device[1], channels=oc,
+                    device=self._io_devices[1], channels=oc,
                     samplerate=int(sr), dtype="float32", extra_settings=extra_settings,
                 )
                 return (ic, oc)
-            except Exception:
-                continue
+            except Exception as exc:
+                code = device_error_code(exc)
+                if code in (-9996, -9985):
+                    raise AudioDeviceError("%s设备已失效或被占用，请检查连接和独占设置。" % role) from exc
+                if code not in (-9998, -9997, -9994) and not isinstance(exc, ValueError):
+                    raise
+                if code is not None:
+                    self._probe_error = exc.with_traceback(None)
         return None
 
     def _open_asio_for_rates(self, preferred, default):
@@ -3955,11 +4149,14 @@ class VoiceEngine:
                 self._asio_stream_settings = None
                 raise RuntimeError("ASIO 驱动返回的采样率与请求值不一致，请在驱动控制面板调整采样率。")
             return stream, options["channels"]
+        if self._io_devices is None:
+            raise AudioDeviceError("请先选择输入和输出设备，再启动变声。")
         cands = self._channel_candidates(preferred=getattr(self.cfg, "channels", None))
         last_exc = None
         for ic, oc in cands:
             for lat in ("low", None):
                 kwargs = {
+                    "device": self._io_devices,
                     "callback": self.audio_callback,
                     "blocksize": io_frame,
                     "samplerate": sr,
@@ -3972,6 +4169,8 @@ class VoiceEngine:
                 try:
                     return sd.Stream(**kwargs), (ic, oc)
                 except Exception as exc:  # noqa: BLE001
+                    if device_error_code(exc) not in (-9998, -9999, -9984):
+                        raise
                     last_exc = exc
         raise last_exc or RuntimeError("无法打开音频流")
 

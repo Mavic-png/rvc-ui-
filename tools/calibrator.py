@@ -799,7 +799,7 @@ class FastBatchConverter:
 
     def __init__(self, rvc, user_wav_16k, pad_sec=0.25, use_index=True,
                  need_wav_in_tgt=True, resamplers_cache=None, rvc_dir=""):
-        from tools.fast_rtrvc import extract_hubert_features
+        from tools.fast_rtrvc import extract_voice_features
 
         self.rvc = rvc
         self.device = rvc.device
@@ -819,7 +819,10 @@ class FastBatchConverter:
         wav_t = torch.from_numpy(padded).to(self.device)
         with torch.no_grad():
             inp = wav_t.half().view(1, -1) if rvc.is_half else wav_t.float().view(1, -1)
-            feats = extract_hubert_features(rvc.model, inp, rvc.version, padding_mask=None)
+            self.speech_profile = None
+            if not use_index or getattr(rvc, "_index_bundle", None) is None:
+                self.speech_profile = getattr(rvc, "speech_profile", None)
+            feats = extract_voice_features(rvc, inp, self.speech_profile, realtime=False)
             feats = torch.cat((feats, feats[:, -1:, :]), 1)
             self.feats_base = feats  # (1, T_hub, C)
             self.feats_base_up = feats.repeat_interleave(2, dim=1)[:, : self.p_len, :]
@@ -942,12 +945,17 @@ class FastBatchConverter:
 
             if getattr(rvc, "if_f0", 1) == 1:
                 f0_shift = self.f0_padded * pow(2.0, (float(pitch) - float(formant)) / 12.0)
+                continuous = None
                 if nat > 0.005 and hasattr(rvc, "_reshape_f0_natural"):
                     old_nat, old_ema = getattr(rvc, "naturalness", 0.0), getattr(rvc, "_f0_ema_semi", None)
                     rvc.naturalness = nat
                     rvc._f0_ema_semi = f0_ema_ref[0] if (f0_ema_ref is not None) else None
                     try:
                         f0_shift = rvc._reshape_f0_natural(f0_shift, float(pitch) - float(formant))
+                        if self.speech_profile is not None:
+                            continuous = self.speech_profile.continuous(
+                                rvc, f0_shift, float(pitch) - float(formant),
+                            )
                         if f0_ema_ref is not None:
                             f0_ema_ref[0] = rvc._f0_ema_semi
                     finally:
@@ -964,6 +972,8 @@ class FastBatchConverter:
                     np.rint((f0_mel[pos] - m_min) * 254.0 / (m_max - m_min) + 1.0), 1, 255
                 ).astype(np.int64)
                 pitch_t = torch.from_numpy(f0_coarse).to(self.device).unsqueeze(0)
+                if continuous is not None:
+                    f0_shift = continuous
                 pitchf_t = torch.from_numpy(f0_shift * (rl2 / float(p_len))).to(self.device, dtype=torch.float32).unsqueeze(0)
                 if use_idx and float(protect) < 0.5:
                     f0_up = self.feats_base_up
@@ -1002,6 +1012,14 @@ class FastBatchConverter:
         s = self.trim_start_tgt
         e = s + self.trim_len_tgt
         wav = wav[s:e] if wav.size >= e else wav[min(s, wav.size):]
+        if self.speech_profile is not None:
+            frames = min(self.raw_16k.size // 160, wav.size // 400)
+            if frames:
+                # 尾部不足 10 ms 时原样保留。配置不改变离线文件长度。
+                dry = torch.as_tensor(self.raw_16k[:frames * 160], device=self.device)
+                wet = torch.as_tensor(wav[:frames * 400], device=self.device)
+                wav = wav.copy()
+                wav[:frames * 400] = self.speech_profile.bands(dry, wet).cpu().numpy()
         if rms_mix_rate is not None or deess > 0.005 or eq_high_db > 0.05:
             wav = apply_post_dsp(
                 wav, self.tgt_sr, self.wav_in_tgt,
