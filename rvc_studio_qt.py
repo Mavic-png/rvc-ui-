@@ -2675,10 +2675,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.2.3")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.2.4")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.2.3"
+    APP_VERSION = "v3.2.4"
 
 
 _ORPHAN_STUDIO_WORKERS = []
@@ -4432,7 +4432,7 @@ class Studio(QMainWindow):
         btn_mmsys.setObjectName("ghost")
         btn_mmsys.setStyleSheet("padding: 3px 9px; font-size: 11px;")
         btn_mmsys.setCursor(Qt.PointingHandCursor)
-        btn_mmsys.setToolTip("打开 Windows 声音控制面板（mmsys.cpl），统一麦克风与虚拟声卡采样率为 48000 Hz 可消除电流声")
+        btn_mmsys.setToolTip("分别查看「录制」和「播放」设备的默认格式。蓝牙耳麦的录音采样率可能固定，修改后请重载设备列表。")
         btn_mmsys.clicked.connect(self._open_win_sound_panel)
         srl.addWidget(self.lbl_sr_health, 1)
         srl.addWidget(btn_mmsys)
@@ -4685,7 +4685,7 @@ class Studio(QMainWindow):
         fixed = (backend.ASIO_EXTERNAL or built_in) and not backend.ASIO_SAFE
         self.chk_asio.setVisible(sys.platform == "win32" and not fixed)
         if fixed:
-            hint = "当前环境已启用 ASIO" if self._asio_available else "环境已请求 ASIO，当前音频库未提供此接口"
+            hint = "当前环境支持 ASIO，实际接口以「设备类型」为准" if self._asio_available else "环境已请求 ASIO，当前音频库未提供此接口"
         elif self.chk_asio.isChecked() != backend.ASIO_ENABLED:
             hint = "请从托盘退出并重启客户端，更改才会生效"
         elif backend.ASIO_SAFE:
@@ -4997,13 +4997,17 @@ class Studio(QMainWindow):
                     if ready else "请先选择支持双向音频的 ASIO 设备和有效的输入、输出通道。"
                 )
             elif in_sr > 0 and out_sr > 0:
-                self.lbl_sr.setText("采样率: %d / %d Hz" % (in_sr, out_sr))
+                self.lbl_sr.setText("设备默认 %d / %d Hz" % (in_sr, out_sr))
                 if in_sr != out_sr:
                     self.lbl_sr_health.setObjectName("amberHint")
-                    self.lbl_sr_health.setText(
-                        "输入 %d Hz，输出 %d Hz。启动时会自动查找共同采样率，也可在系统声音面板统一为 48000 Hz。"
-                        % (in_sr, out_sr)
-                    )
+                    hint = "输入默认 %d Hz，输出默认 %d Hz。" % (in_sr, out_sr)
+                    if in_sr <= 16000:
+                        hint += "若使用蓝牙耳麦，通话时录音端的采样率可能固定。"
+                    if "WASAPI" in host:
+                        hint += "启动时先查找共同采样率，必要时尝试共享模式自动转换。"
+                    else:
+                        hint += "启动时会查找共同采样率。若无法启动，可改用 Windows WASAPI 共享模式。"
+                    self.lbl_sr_health.setText(hint)
                 else:
                     self.lbl_sr_health.setObjectName("greenHint")
                     self.lbl_sr_health.setText(
@@ -7225,7 +7229,10 @@ class Studio(QMainWindow):
         if self._device_retry_used:
             recovery = "音频中断后已重新连接原设备" + ("，" + recovery if recovery else "")
         if recovery:
+            self.lbl_sr_health.setObjectName("greenHint")
             self.lbl_sr_health.setText("✓ " + recovery)
+            self.lbl_sr_health.style().unpolish(self.lbl_sr_health)
+            self.lbl_sr_health.style().polish(self.lbl_sr_health)
             self.append_log(recovery)
         self._last_scope_seq = -1
         self._in_rms_q = []

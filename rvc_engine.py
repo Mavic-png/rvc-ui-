@@ -2554,19 +2554,26 @@ class VoiceEngine:
         self._start_standard_audio()
 
     def _start_standard_audio(self):
-        """仅在启动时协商。一次重枚举、一次独占降级，都必须使用原设备对。"""
-        exclusive = "WASAPI" in self.cfg.sg_hostapi and self.cfg.sg_wasapi_exclusive
+        """只在开流时协商，保留设备对、独占偏好和正常路径的回调周期。"""
+        wasapi = "WASAPI" in self.cfg.sg_hostapi
+        exclusive = wasapi and self.cfg.sg_wasapi_exclusive
+        converter = None
         prepared_sr = None
         rescanned = False
         changes = []
         self.device_recovery = ""
         while True:
             try:
-                self._wasapi_settings = sd.WasapiSettings(exclusive=True) if exclusive else None
+                self._wasapi_settings = sd.WasapiSettings(exclusive=True) if exclusive else converter
                 default = self.get_device_samplerate()
                 requested = int(self.rvc.tgt_sr) if self.cfg.sr_type == "sr_model" else default
                 last_error = None
-                for sr, channels in self._device_formats(requested, default):
+                # 只有原生全双工失败才启用系统转换。以输出端为准，避免把
+                # 48 kHz 虚拟麦的整个推理/播放链路降到蓝牙麦的 16 kHz。
+                rates = (default,) if converter is not None else (
+                    requested, default, self._input_rate, 48000, 44100
+                )
+                for sr, channels in self._device_formats(rates):
                     self.cfg.channels = channels
                     # 同采样率恢复沿用前一次构建的推理缓冲，不重复预热 GPU。
                     if prepared_sr != sr:
@@ -2590,6 +2597,7 @@ class VoiceEngine:
                 code = device_error_code(exc)
                 if code in (-9996, -9985) and not rescanned:
                     rescanned = True
+                    converter = None
                     self._log("设备不可用（%d），重新查找原输入和输出", code)
                     try:
                         self.update_devices(self.cfg.sg_hostapi)
@@ -2601,9 +2609,25 @@ class VoiceEngine:
                 if exclusive and code in (-9999, -9998, -9997, -9996, -9994, -9993, -9985, -9984):
                     exclusive = False
                     self._log("WASAPI 独占失败（%d），尝试同一设备的共享模式", code)
-                    changes.append("本次改用 WASAPI 共享模式")
+                    continue
+                if wasapi and code == -9997 and converter is None:
+                    try:
+                        converter = sd.WasapiSettings(auto_convert=True)
+                    except (AttributeError, TypeError):
+                        raise AudioDeviceError(
+                            "设备没有共同采样率，当前音频库不支持 WASAPI 自动转换。"
+                            "可在「设备类型」改用 MME，重新选择原设备，或改用电脑麦克风。"
+                        ) from exc
+                    self._log("输入和输出没有共同采样率（-9997），尝试 WASAPI 共享模式自动转换")
                     continue
                 raise
+            if converter is not None:
+                changes.append(
+                    "WASAPI 共享模式已启用采样率转换（输入默认 %s Hz，音频流 %d Hz）"
+                    % (self._input_rate or "未知", self.cfg.samplerate)
+                )
+            elif wasapi and self.cfg.sg_wasapi_exclusive and not exclusive:
+                changes.append("本次改用 WASAPI 共享模式")
             if self.cfg.samplerate != requested:
                 changes.append("采样率由 %d Hz 调整至 %d Hz" % (requested, self.cfg.samplerate))
             self.device_recovery = "，".join(changes)
@@ -2611,9 +2635,10 @@ class VoiceEngine:
                 self._log("音频设备已自动恢复：%s", self.device_recovery)
             return
 
-    def _device_formats(self, requested, default):
+    def _device_formats(self, rates):
         # 分开检查输入和输出可能漏掉全双工限制，开流返回 -9997 时还要尝试下一档。
-        for sr in dict.fromkeys((requested, default, self._input_rate, 48000, 44100)):
+        self._probe_error = None
+        for sr in dict.fromkeys(rates):
             if sr and sr >= 8000:
                 channels = self._pick_channels_for_sr(sr, extra_settings=self._wasapi_settings)
                 if channels is not None:
@@ -4088,7 +4113,6 @@ class VoiceEngine:
         if _is_asio(self.cfg.sg_hostapi):
             options = self._asio_options(sr)
             return options["channels"] if options is not None else None
-        self._probe_error = None
         for ic, oc in self._channel_candidates():
             role = "输入"
             try:
@@ -4108,7 +4132,8 @@ class VoiceEngine:
                     raise AudioDeviceError("%s设备已失效或被占用，请检查连接和独占设置。" % role) from exc
                 if code not in (-9998, -9997, -9994) and not isinstance(exc, ValueError):
                     raise
-                if code is not None:
+                # 后续单声道探测的 -9998 不应掩盖前面有效声道组合的采样率错误。
+                if code is not None and not invalid_sample_rate(self._probe_error):
                     self._probe_error = exc.with_traceback(None)
         return None
 

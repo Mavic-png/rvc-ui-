@@ -189,6 +189,135 @@ class TestDeviceRecovery(unittest.TestCase):
         self.eng._prepare_processing.assert_not_called()
         self.sd.Stream.assert_not_called()
 
+    def _fixed_rates(self, mic=16000, cable=48000):
+        self.devices[0]["default_samplerate"] = mic
+        self.devices[1]["default_samplerate"] = cable
+        self.eng.set_devices("Mic", "Cable")
+        converter = object()
+        self.sd.WasapiSettings.side_effect = lambda **kw: converter if kw.get("auto_convert") else object()
+
+        def probe(device, channels, samplerate, extra_settings, **kwargs):
+            if device == 1 and channels != 2:
+                raise self.error("channels", -9998)
+            if extra_settings is not converter and samplerate != (mic, cable)[device]:
+                raise self.error("rate", -9997)
+        self.sd.check_input_settings.side_effect = probe
+        self.sd.check_output_settings.side_effect = probe
+        return converter
+
+    def test_fixed_headset_and_cable_use_shared_conversion_only_after_native_rates(self):
+        conv = self._fixed_rates()
+        e = self.eng
+        e.cfg.sr_type = "sr_model"
+        e.rvc = SimpleNamespace(tgt_sr=40000)
+        e._start_standard_audio()
+        self.sd.WasapiSettings.assert_called_once_with(auto_convert=True)
+        probes = [c.kwargs for c in self.sd.check_input_settings.call_args_list]
+        self.assertEqual({c["samplerate"] for c in probes if c["extra_settings"] is None},
+                         {40000, 48000, 16000, 44100})
+        self.assertIs(probes[-1]["extra_settings"], conv)
+        self.assertIs(self.sd.check_output_settings.call_args.kwargs["extra_settings"], conv)
+        self.sd.Stream.assert_called_once()
+        stream = self.sd.Stream.call_args.kwargs
+        self.assertIs(stream["extra_settings"], conv)
+        self.assertEqual((stream["device"], stream["channels"]), ((0, 1), (1, 2)))
+        self.assertEqual((stream["samplerate"], stream["blocksize"], e.stat_sr), (48000, 480, 48000))
+        self.assertEqual(e.cfg.sr_type, "sr_model")
+        for word in ("转换", "16000", "48000"):
+            self.assertIn(word, e.device_recovery)
+        e._prepare_processing.assert_called_once()
+        self.sd._initialize.assert_not_called()
+        self.assertEqual(self.sd.default.device, [2, 2])
+
+    def test_shared_conversion_is_scoped_to_one_start_and_preserves_exclusive_preference(self):
+        conv = self._fixed_rates(8000, 44100)
+        e = self.eng
+        e.cfg.sg_wasapi_exclusive = True
+        e._start_standard_audio()
+        self.assertEqual([c.kwargs for c in self.sd.WasapiSettings.call_args_list],
+                         [{"exclusive": True}, {"auto_convert": True}])
+        self.assertIs(self.sd.Stream.call_args.kwargs["extra_settings"], conv)
+        self.assertEqual((e.stat_sr, e._io_frame), (44100, 441))
+        self.assertTrue(e.cfg.sg_wasapi_exclusive)
+        e.stop_stream()
+        self.sd.check_input_settings.side_effect = None
+        self.sd.check_output_settings.side_effect = None
+        e._start_standard_audio()
+        self.sd.WasapiSettings.assert_called_with(exclusive=True)
+        self.assertIsNot(self.sd.Stream.call_args.kwargs["extra_settings"], conv)
+        self.assertEqual(e.device_recovery, "")
+
+    def test_rate_rejected_only_by_duplex_stream_reuses_preparation(self):
+        e = self.eng
+        self.devices[0]["default_samplerate"] = 44100
+        e.set_devices("Mic", "Cable")
+        conv = self.sd.WasapiSettings.return_value
+        def probe(**kw):
+            if kw["samplerate"] != 44100:
+                raise self.error("rate", -9997)
+        self.sd.check_output_settings.side_effect = probe
+        self.sd.Stream.side_effect = [self.error("rate", -9997), Mock()]
+        e._start_standard_audio()
+        self.assertEqual([c.kwargs["extra_settings"] for c in self.sd.Stream.call_args_list], [None, conv])
+        e._prepare_processing.assert_called_once()
+        self.assertIn("转换", e.device_recovery)
+
+    def test_rescan_during_conversion_rechecks_native_formats_and_original_names(self):
+        conv = self._fixed_rates()
+        def reconnect():
+            self.devices[0]["default_samplerate"] = 48000
+            self.devices.reverse()
+            self.sd.check_input_settings.side_effect = None
+            self.sd.check_output_settings.side_effect = None
+        self.sd._initialize.side_effect = reconnect
+        self.sd.Stream.side_effect = [self.error("disconnected", -9996), Mock()]
+        self.eng._start_standard_audio()
+        opens = [c.kwargs for c in self.sd.Stream.call_args_list]
+        self.assertEqual([(c["device"], c["extra_settings"]) for c in opens],
+                         [((0, 1), conv), ((2, 1), None)])
+        self.sd._initialize.assert_called_once()
+        self.eng._prepare_processing.assert_called_once()
+        self.assertNotIn("转换", self.eng.device_recovery)
+
+    def test_unsupported_shared_conversion_is_bounded_and_not_reported_as_success(self):
+        self._fixed_rates()
+        self.sd.Stream.side_effect = self.error("rate", -9997)
+        with self.assertRaises(self.error) as caught:
+            self.eng._start_standard_audio()
+        self.sd.Stream.assert_called_once()
+        self.assertIsNone(self.eng.stream)
+        self.assertFalse(self.eng._running)
+        self.assertEqual(self.eng.device_recovery, "")
+        msg = self.message(caught.exception, self.host, "Mic", "Cable")
+        for text in ("-9997", "16000", "蓝牙", "MME"):
+            self.assertIn(text, msg)
+
+    def test_old_sounddevice_shows_recovery_hint_instead_of_keyword_error(self):
+        self._fixed_rates()
+        self.sd.WasapiSettings.side_effect = TypeError("unexpected keyword argument 'auto_convert'")
+        with self.assertRaisesRegex(ValueError, "自动转换") as caught:
+            self.eng._start_standard_audio()
+        self.assertIn("-9997", self.message(caught.exception, self.host, "Mic", "Cable"))
+        self.sd.Stream.assert_not_called()
+
+    def test_mme_does_not_receive_wasapi_flags(self):
+        self._fixed_rates()
+        self.eng.cfg.sg_hostapi = "MME"
+        with self.assertRaises(self.error) as caught:
+            self.eng._start_standard_audio()
+        self.sd.WasapiSettings.assert_not_called()
+        self.sd.Stream.assert_not_called()
+        self.assertIn("Windows WASAPI", self.message(caught.exception, "MME", "Mic", "Cable"))
+        msg = self.message(caught.exception, "ASIO", "Driver", "Driver")
+        self.assertIn("驱动面板", msg)
+        self.assertNotIn("蓝牙", msg)
+
+    def test_native_rates_win_even_when_defaults_differ(self):
+        self.eng._start_standard_audio()
+        self.sd.WasapiSettings.assert_not_called()
+        self.assertIsNone(self.sd.Stream.call_args.kwargs["extra_settings"])
+        self.assertEqual(self.eng.device_recovery, "")
+
     def test_model_fault_is_not_an_audio_error(self):
         exc = RuntimeError("CUDA out of memory")
         self.eng.cfg.sg_wasapi_exclusive = True
