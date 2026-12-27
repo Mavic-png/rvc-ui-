@@ -2712,10 +2712,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.2.4")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.2.5")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.2.4"
+    APP_VERSION = "v3.2.5"
 
 
 _ORPHAN_STUDIO_WORKERS = []
@@ -5562,8 +5562,10 @@ class Studio(QMainWindow):
             "轻度去齿音、柔化高频，不加混响。沿用当前模型、音调和降噪设置。\n"
             "仅本次会话有效，不写入预设或模型配置。重启客户端后默认关闭。"
         )
-        c1._head_layout.addWidget(self.chk_clarity)
-        c1._head_layout.addWidget(self.chk_singing_c)
+        # 保留已有预设及信号绑定，隐藏两项旧控件，不占用标题栏布局。
+        for option in (self.chk_clarity, self.chk_singing_c):
+            option.setParent(c1)
+            option.hide()
         c1._head_layout.addWidget(dialogue)
         c1._head_layout.addWidget(QLabel("音高算法"))
         c1._head_layout.addWidget(f0_bar)
@@ -5599,7 +5601,7 @@ class Studio(QMainWindow):
         self.chk_linked_speech.setToolTip(
             "停止变声后切换。用于带音高的 v2 模型，需开启真人自然度。\n"
             "仅调整实时对话的内容特征，不改变音调、前瞻和输出缓冲。\n"
-            "支持 CPU 和 CUDA。清唱 C、原声、离线转换和独立内容编码器不使用此功能。"
+            "支持 CPU 和 CUDA。仅处理实时对话，原声、离线转换和独立内容编码器保持原样。"
         )
         self.chk_linked_speech.toggled.connect(self._schedule_save_settings)
         linked_row.addWidget(self.chk_linked_speech)
@@ -5985,7 +5987,7 @@ class Studio(QMainWindow):
             undo.setEnabled(ready)
             undo.triggered.connect(self._undo_named_preset)
         save = menu.addAction("另存为…")
-        save.setToolTip("保存当前 9 个声线参数和清晰咬字 B，可跨模型使用")
+        save.setToolTip("保存当前声线参数，可跨模型使用")
         save.triggered.connect(self._save_named_preset)
         if self.named_presets:
             manage = _style_popup_menu(menu.addMenu("管理预设"))
@@ -6063,7 +6065,7 @@ class Studio(QMainWindow):
 
     def _on_singing_c_toggled(self, enabled):
         # 这是跨模型的会话开关。覆盖由引擎处理，不改动原有参数和预设。
-        self.lbl_singing_c.setVisible(enabled)
+        self.lbl_singing_c.setVisible(enabled and not self.chk_singing_c.isHidden())
         self.chk_linked_speech.setEnabled(not enabled and not self.running and not self._starting)
         if self.engine is not None:
             self.engine.singing_c_enabled = enabled

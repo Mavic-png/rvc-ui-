@@ -15,6 +15,7 @@ import os
 import posixpath
 import re
 import shutil
+import stat
 import tempfile
 import time
 import urllib.error
@@ -23,7 +24,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 
-APP_VERSION = "v3.2.4"
+APP_VERSION = "v3.2.5"
 GITHUB_OWNER = "Mavic-png"
 GITHUB_REPO = "rvc-ui-"
 RELEASES_API = "https://api.github.com/repos/%s/%s/releases?per_page=30" % (GITHUB_OWNER, GITHUB_REPO)
@@ -67,6 +68,7 @@ _FORBIDDEN_EXACT = frozenset({
 })
 REQUIRED_CORE_FILES = ("rvc_studio_qt.py", "rvc_engine.py")
 MAX_BACKUPS = 5
+_BACKUP_FORMAT = "rvc-studio-updater/v1"
 MAX_HTTP_BYTES = 8 * 1024 * 1024
 MAX_ZIP_BYTES = 128 * 1024 * 1024
 MAX_UNZIP_BYTES = 256 * 1024 * 1024
@@ -463,37 +465,112 @@ def _iter_existing_managed(install_dir, extra_files=None, extra_prefixes=None):
     return sorted(set(found))
 
 
+def _plain_backup_entry(path, *, directory):
+    """拒绝符号链接、Windows 联接点及其他重解析点，检查时不跟随链接。"""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return False
+    return stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
+
+
+def _backup_basename(created, version):
+    safe_ver = re.sub(r"[^0-9A-Za-z._-]", "_", str(version or "unknown"))
+    return "%s_%s" % (created.strftime("%Y%m%d_%H%M%S"), safe_ver)
+
+
+def _auto_backup_key(backups_root, name):
+    """仅认可新版更新器创建且目录内容仍与清单完全一致的备份。旧备份只供恢复。"""
+    if not re.fullmatch(r"[0-9]{8}_[0-9]{6}_[0-9A-Za-z._-]+", name):
+        return None
+    bdir = os.path.join(backups_root, name)
+    meta_path = os.path.join(bdir, "meta.json")
+    if not (_plain_backup_entry(bdir, directory=True)
+            and _plain_backup_entry(meta_path, directory=False)):
+        return None
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            raw = f.read(1024 * 1024 + 1)
+        if len(raw) > 1024 * 1024:
+            return None
+        meta = json.loads(raw)
+        if (not isinstance(meta, dict) or meta.get("format") != _BACKUP_FORMAT
+                or meta.get("name") != name or not isinstance(meta.get("version"), str)
+                or not isinstance(meta.get("target_version"), str)):
+            return None
+        created = datetime.datetime.strptime(meta["created_at"], "%Y-%m-%d %H:%M:%S")
+        base = _backup_basename(created, meta["version"])
+        match = re.fullmatch(re.escape(base) + r"(?:_([1-9][0-9]*))?", name)
+        files = meta.get("files")
+        if (not match or not isinstance(files, list)
+                or not all(isinstance(rel, str) and _is_safe_relpath(rel) == rel
+                           and is_managed_relpath(rel) for rel in files)
+                or not set(REQUIRED_CORE_FILES).issubset(files) or len(set(files)) != len(files)):
+            return None
+
+        # 只进入清单中列明的父目录。额外的文件、空目录或目录联接均使整份备份免于清理。
+        remaining = set(files) | {"meta.json"}
+        pending = [""]
+        while pending:
+            parent = pending.pop()
+            path = os.path.join(bdir, *parent.split("/"))
+            for child in os.listdir(path):
+                rel = posixpath.join(parent, child)
+                entry = os.path.join(path, child)
+                if rel in remaining and _plain_backup_entry(entry, directory=False):
+                    remaining.remove(rel)
+                elif (any(p.startswith(rel + "/") for p in remaining)
+                      and _plain_backup_entry(entry, directory=True)):
+                    pending.append(rel)
+                else:
+                    return None
+        if remaining:
+            return None
+        return created, int(match.group(1) or 0)
+    except (OSError, KeyError, TypeError, ValueError, RecursionError):
+        return None
+
+
 def _prune_backups(backups_root, keep=MAX_BACKUPS, protect_name=None):
-    """仅裁剪含 meta.json 的更新器自动备份，绝不误删用户自建目录，且始终保护刚创建的备份。"""
-    if not os.path.isdir(backups_root):
+    """保护本次备份并计入保留数量。无法确认来源或完整性的目录不参与计数和清理。"""
+    if keep < 0 or not _plain_backup_entry(backups_root, directory=True):
         return
-    dirs = [
-        d for d in os.listdir(backups_root)
-        if os.path.isdir(os.path.join(backups_root, d))
-        and os.path.isfile(os.path.join(backups_root, d, "meta.json"))
-    ]
-    dirs.sort(reverse=True)
-    for old in dirs[keep:]:
-        if protect_name and old == protect_name:
-            continue
-        shutil.rmtree(os.path.join(backups_root, old), ignore_errors=True)
+    try:
+        names = os.listdir(backups_root)
+    except OSError:
+        return
+    candidates = []
+    for name in names:
+        key = _auto_backup_key(backups_root, name)
+        if key is not None:
+            candidates.append((name == protect_name, key, name))
+    candidates.sort(reverse=True)
+    for protected, key, name in candidates[keep:]:
+        if (not protected and _plain_backup_entry(backups_root, directory=True)
+                and _auto_backup_key(backups_root, name) == key):
+            shutil.rmtree(os.path.join(backups_root, name), ignore_errors=True)
 
 
 def create_backup(install_dir, current_version=APP_VERSION, target_version="", extra_files=None, extra_prefixes=None):
     """把当前受控文件备份到 <install_dir>/backups/<ts>_<ver>/ 并自动保留最近 5 份。"""
     backups_root = os.path.join(install_dir, "backups")
     os.makedirs(backups_root, exist_ok=True)
-    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    safe_ver = re.sub(r"[^0-9A-Za-z._-]", "_", str(current_version or "unknown"))
-    base_name = "%s_%s" % (ts, safe_ver)
+    if not _plain_backup_entry(backups_root, directory=True):
+        raise RuntimeError("备份目录不是普通目录，已取消备份")
+    created = datetime.datetime.now()
+    base_name = _backup_basename(created, current_version)
     name = base_name
-    bdir = os.path.join(backups_root, name)
     suffix = 1
-    while os.path.exists(bdir):
-        name = "%s_%d" % (base_name, suffix)
+    while True:
         bdir = os.path.join(backups_root, name)
-        suffix += 1
-    os.makedirs(bdir, exist_ok=True)
+        try:
+            os.mkdir(bdir)
+            break
+        except FileExistsError:
+            name = "%s_%d" % (base_name, suffix)
+            suffix += 1
     files = _iter_existing_managed(install_dir, extra_files=extra_files, extra_prefixes=extra_prefixes)
     for rel in files:
         src = os.path.join(install_dir, *rel.split("/"))
@@ -501,10 +578,11 @@ def create_backup(install_dir, current_version=APP_VERSION, target_version="", e
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         shutil.copy2(src, dst)
     meta = {
+        "format": _BACKUP_FORMAT,
         "name": name,
         "version": str(current_version or ""),
         "target_version": str(target_version or ""),
-        "created_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "created_at": created.strftime("%Y-%m-%d %H:%M:%S"),
         "files": files,
     }
     meta_path = os.path.join(bdir, "meta.json")

@@ -13,6 +13,7 @@ import math
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -159,6 +160,44 @@ def load_audio_mono(path, target_sr=48000, rvc_dir=""):
         except Exception as exc:
             last_err = str(exc)
     raise RuntimeError("无法解码音频文件（支持 WAV/FLAC/MP3/OGG/M4A）：%s" % (last_err or path))
+
+
+def save_offline_wav(directory, stem, samples, sr, subtype, reserved):
+    """先写完整 WAV，再以不覆盖已有文件的方式发布。reserved 包含本批输入和已用路径。"""
+    with tempfile.NamedTemporaryFile(dir=directory, suffix=".tmp", delete=False) as tmp:
+        temp_path = tmp.name
+    try:
+        sf.write(temp_path, samples, int(sr), format="WAV", subtype=subtype)
+        seq = 1
+        while True:
+            suffix = "" if seq == 1 else "_%d" % seq
+            path = os.path.join(directory, stem + suffix + ".wav")
+            key = os.path.normcase(os.path.abspath(path))
+            seq += 1
+            if key in reserved or os.path.lexists(path):
+                continue
+            try:
+                # 即使检查后有另一个任务抢先写入，也不会替换它的文件。
+                if os.name == "nt":
+                    os.rename(temp_path, path)
+                    temp_path = None
+                else:
+                    os.link(temp_path, path)
+            except FileExistsError:
+                continue
+            reserved.add(key)
+            return path
+    finally:
+        if temp_path is not None:
+            Path(temp_path).unlink(missing_ok=True)
+
+
+def offline_previews(in_wav, in_sr, out_wav, tgt_sr):
+    """只重采样前 25 秒，额外保留 10 ms 滤波上下文，避免试听结束处产生边界伪影。"""
+    limit = int(tgt_sr) * 25
+    prefix = in_wav[:int(in_sr) * 25 + int(in_sr) // 100]
+    # 同采样率时 _resample_np 返回输入视图，原声和成品都需要独立的存储。
+    return _resample_np(prefix, in_sr, tgt_sr)[:limit].copy(), out_wav[:limit].copy()
 
 
 def select_best_speech_window(wav, sr, max_sec=MAX_CALIB_SEC):
@@ -1392,16 +1431,15 @@ def _apply_offline_gtcrn(wav_16k, rvc_dir=""):
             else:
                 dn.reset()
             arr = np.asarray(wav_16k, dtype=np.float32).reshape(-1)
-            out = np.empty_like(arr)
+            # 流式降噪有固定算法延迟，离线导出须补零排空尾音，再跳过前导延迟。
+            delay = int(round(dn.ALGO_DELAY_S * TARGET_SR))
+            out = np.empty(arr.size + delay, dtype=np.float32)
             step = 1600
             for pos in range(0, arr.size, step):
                 seg = arr[pos : pos + step]
-                if seg.size < step:
-                    pad = np.pad(seg, (0, step - seg.size))
-                    out[pos:] = dn.process(pad)[: seg.size]
-                else:
-                    out[pos : pos + step] = dn.process(seg)
-            return out
+                out[pos : pos + seg.size] = dn.process(seg)
+            out[arr.size:] = dn.process(np.zeros(delay, dtype=np.float32))
+            return out[delay:]
     except Exception:
         return wav_16k
 
