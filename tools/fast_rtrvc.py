@@ -1072,19 +1072,22 @@ class FastRVC(rvc_for_realtime.RVC):
                     out[i + 1] = float(2.0 ** (s2 / 12.0))
         return out
 
-    def get_f0_post(self, f0):
+    def _pitch_tensor(self, f0):
         if getattr(self, "f0_smooth", True) and not torch.is_tensor(f0):
             arr = np.asarray(f0, dtype=np.float32).reshape(-1)
             if arr.size >= 5:
                 f0 = self._clean_f0_spikes(arr)
-        # 直接内置标准 RVC Mel 量化，避免不同版本上游 infer/rtrvc.py 返回单张量或非二元组时解包崩溃
         if not torch.is_tensor(f0):
             pitchf = torch.from_numpy(np.asarray(f0, dtype=np.float32))
         else:
             pitchf = f0
         # 同一流中的 Mel 量化和解码会顺序读取。避免在此等 HuBERT 全部跑完。
         pitchf = pitchf.float().to(self.device, non_blocking=True).reshape(-1)
-        pitchf = torch.nan_to_num(pitchf, nan=0.0, posinf=0.0, neginf=0.0)
+        return torch.nan_to_num(pitchf, nan=0.0, posinf=0.0, neginf=0.0)
+
+    def get_f0_post(self, f0):
+        # 离散音高才需要 Mel 量化。连续基频只清理异常值并送到推理设备。
+        pitchf = self._pitch_tensor(f0)
         f0_mel = 1127.0 * torch.log(1.0 + torch.clamp(pitchf, min=0.0) / 700.0)
         f0_mel_min = float(getattr(self, "f0_mel_min", 1127.0 * math.log(1.0 + 50.0 / 700.0)))
         f0_mel_max = float(getattr(self, "f0_mel_max", 1127.0 * math.log(1.0 + 1100.0 / 700.0)))
@@ -1199,13 +1202,17 @@ class FastRVC(rvc_for_realtime.RVC):
         if profile is not None:
             continuous = profile.continuous(self, f0, float(f0_up_key))
             if continuous is not f0:
-                return self.get_f0_post(f0)[0], self.get_f0_post(continuous)[1]
+                return self.get_f0_post(f0)[0], self._pitch_tensor(continuous)
         return self.get_f0_post(f0)
 
     def active_speech_profile(self):
         # 外部检索库按通用 HuBERT 特征建索引。启用检索时保留通用路径。
         if getattr(self, "index_rate", 0.) > 0.:
             return None
+        # 直接跟随已有音调和自然度。手动关掉自然度或回到低移调时使用原校准。
+        realtime = getattr(self, "realtime_profile", None)
+        if realtime is not None and self.naturalness > .005 and self.f0_up_key > 4.5:
+            return realtime
         return getattr(self, "speech_profile", None)
 
     def get_f0_rmvpe(self, x, f0_up_key):

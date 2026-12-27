@@ -15,6 +15,52 @@ from tools.voice_profile import _parameters, _pitch, load_profile, SharedProfile
 
 
 class LocalVoiceTest(unittest.TestCase):
+    def test_realtime_tuning_is_separate_and_keeps_the_original_band_gain(self):
+        profile = SharedProfile({"speed": 1.059, "pre": .18, "pad": 20}, {}).eval()
+        initial = {k: v.clone() for k, v in profile.state_dict().items()}
+        realtime = profile.for_realtime()
+        self.assertIs(realtime.for_realtime(), realtime)
+        self.assertIsNot(profile.bands, realtime.bands)
+        self.assertEqual((realtime.speed, realtime.pre, realtime.pad), (1.059, .18, 20))
+        for name, v in profile.state_dict().items():
+            self.assertTrue(torch.equal(initial[name], v), name)
+        body = realtime.bands.base - profile.bands.base
+        hiss = body + realtime.bands.colors[:, 0] - profile.bands.colors[:, 0]
+        self.assertLess(body[5], 0.)
+        self.assertGreater(body[35], 0.)
+        self.assertLess(hiss[136], -1.)
+        self.assertTrue(torch.equal(realtime.bands.colors[:, 1:], profile.bands.colors[:, 1:]))
+        self.assertLess(float(body.abs().max()), 2.5)
+        with torch.no_grad():
+            dry, wet = torch.zeros(1920), torch.zeros(4800)
+            self.assertTrue(torch.equal(realtime.bands(dry, wet), wet))
+
+    def test_realtime_contour_follows_pitch_keeps_silence_and_respects_zero_naturalness(self):
+        base = SharedProfile({}, {})
+        realtime = base.for_realtime()
+        r = SimpleNamespace(naturalness=.64, _f0_ema_semi=12.*math.log2(110.))
+        hz = np.array([0.] + [205.] * 15 + [0.] * 4 + [276.] * 15 + [0.], np.float32)
+        original = hz.copy()
+        shifted = realtime.continuous(r, hz, 14.)
+        self.assertIs(base.continuous(r, hz, 14.), hz)
+        self.assertIs(realtime.continuous(r, hz, 0.), hz)
+        np.testing.assert_array_equal(hz, original)
+        np.testing.assert_array_equal(shifted == 0., hz == 0.)
+        self.assertGreater(shifted[-5] / shifted[5], hz[-5] / hz[5])
+        np.testing.assert_allclose(realtime.continuous(r, 2. * hz, 26.), shifted * 2., atol=.002)
+        hz[1:16] = 270.
+        np.testing.assert_allclose(realtime.continuous(r, hz, 14.)[20:], shifted[20:], atol=.002)
+        r.naturalness = 0.
+        self.assertIs(realtime.continuous(r, hz, 14.), hz)
+
+    def test_realtime_does_not_raise_shouts_or_create_a_note_from_breath(self):
+        realtime = SharedProfile({}, {}).for_realtime()
+        r = SimpleNamespace(naturalness=.64, _f0_ema_semi=12.*math.log2(110.))
+        high = np.linspace(350., 395., 14, dtype=np.float32)
+        self.assertTrue(np.all(realtime.continuous(r, high, 14.) <= high + .001))
+        for x in [np.zeros(32, np.float32), np.array([0., 180., 155., 0.], np.float32)]:
+            self.assertIs(realtime.continuous(r, x, 14.), x)
+
     def test_no_sidecar_preserves_standard_path(self):
         self.assertIsNone(load_profile("missing_profile_test.pth", SimpleNamespace(
             version="v2", if_f0=1, tgt_sr=40000,
