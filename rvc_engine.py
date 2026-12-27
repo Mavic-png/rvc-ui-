@@ -202,21 +202,33 @@ class _AudioRingBuffer:
         self._w = 0
         self._len = 0
         self._lock = threading.Lock()
+        self._epoch = 0
         # 主输出和耳返均用 64 点交叉淡化，提前准备跨环边界的工作区。
         self._xf_w = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, 64, dtype=np.float32)))
         self._xf_old = np.empty(64, dtype=np.float32)
         self._xf_new = np.empty(64, dtype=np.float32)
+        # 上一块已合成的重叠区。只在主输出缺样时借用，不计入正常排队长度。
+        self._preview = None
+        self._preview_used = 0
+        self._unfilled = 0
 
     @property
     def available(self):
         with self._lock:
             return self._len
 
-    def clear(self):
+    def clear(self, *, epoch=None, silence=0):
         with self._lock:
+            if epoch is not None:
+                self._epoch = epoch
             self._r = 0
-            self._w = 0
-            self._len = 0
+            self._len = min(silence, self.cap)
+            self._w = self._len % self.cap
+            if self._len:
+                self._buf[:self._len].fill(0.0)
+            self._preview = None
+            self._preview_used = 0
+            self._unfilled = 0
 
     def write(self, data):
         dropped, _ = self.write_and_len(data)
@@ -229,6 +241,10 @@ class _AudioRingBuffer:
             with self._lock:
                 return 0, self._len
         with self._lock:
+            # 开流与自动余量补静音都重建时间边界。
+            self._preview = None
+            self._preview_used = 0
+            self._unfilled = 0
             dropped = 0
             if n >= self.cap:
                 arr = arr[-self.cap :]
@@ -251,7 +267,7 @@ class _AudioRingBuffer:
             self._len += n
             return dropped, self._len
 
-    def read_exact(self, n):
+    def read_exact(self, n, *, with_epoch=False):
         with self._lock:
             if self._len < n:
                 return None
@@ -263,11 +279,28 @@ class _AudioRingBuffer:
                 out[first:] = self._buf[:rem]
             self._r = (self._r + n) % self.cap
             self._len -= n
-            return out
+            return (out, self._epoch) if with_epoch else out
 
     def read_into(self, out_buf, initial_silence_limit=0):
         """原地读入预分配的单声道缓冲，缺帧时补零。可在启动时跳过多余的纯静音。"""
+        return self._read_into(out_buf, initial_silence_limit, False)[0]
+
+    def claim_wake_gap(self, epoch, budget):
+        """把唤醒时实际缺失的输出计入临时排队。已播放的预览和静音前的缺口不计入。"""
+        with self._lock:
+            if epoch != self._epoch or budget <= 0:
+                return 0
+            gap = min(self._unfilled, budget)
+            self._unfilled -= gap
+            return gap
+
+    def read_playback_into(self, out_buf):
+        """返回有效采样数和其中借用的采样数。读取和登记借用量必须在同一把锁内。"""
+        return self._read_into(out_buf, 0, True)
+
+    def _read_into(self, out_buf, initial_silence_limit, playback):
         n = out_buf.shape[0]
+        borrowed = 0
         with self._lock:
             if initial_silence_limit and n <= initial_silence_limit < self._len:
                 # 只看本次准备丢弃的前缀。已回绕或混有任何非零采样时保留整段。
@@ -284,9 +317,18 @@ class _AudioRingBuffer:
                     out_buf[first:got] = self._buf[:rem]
                 self._r = (self._r + got) % self.cap
                 self._len -= got
+            if playback and got < n and self._preview is not None:
+                start = self._preview_used
+                # 留出 64 个样本，在新块到达时平滑交还。更长的中断走原来的淡出。
+                borrowed = min(n - got, self._preview.size - 64 - start)
+                out_buf[got:got + borrowed] = self._preview[start:start + borrowed]
+                self._preview_used += borrowed
+                got += borrowed
+            if playback and got < n:
+                self._unfilled += n - got
         if got < n:
             out_buf[got:n] = 0.0
-        return got
+        return got, borrowed
 
     def read_into_or_zero(self, n):
         out = np.empty(n, dtype=np.float32)
@@ -347,12 +389,35 @@ class _AudioRingBuffer:
         self._len -= drop
         return drop
 
-    def write_and_trim(self, data, max_len, target_len, xfade_len=64):
+    def write_and_trim(self, data, max_len, target_len, xfade_len=64, *, preview=None, epoch=None):
         arr = np.asarray(data, dtype=np.float32).reshape(-1)
         n = arr.shape[0]
         if n == 0:
             return 0, 0
         with self._lock:
+            # 解除静音前取走的输入块可能刚完成推理，不能让它重新进入主输出。
+            if epoch is not None and epoch != self._epoch:
+                return 0, 0
+            used = self._preview_used
+            if used:
+                # 已播放的片段不能再入队，否则每次短欠载都将延迟往后推。
+                arr = arr[used:].copy()
+                n = arr.size
+                if n >= 64:
+                    tail = self._preview[used:used + 64]
+                    arr[:64] -= tail
+                    arr[:64] *= self._xf_w
+                    arr[:64] += tail
+            elif self._unfilled:
+                # 门限关闭时没有可借用的语音。欠载仍上报，只有迟到的前缀连同
+                # 淡入区都低于 -100 dBFS 时才去掉这段重复静音，保留下一句起音。
+                quiet = min(self._unfilled, n // 2)
+                if quiet and np.max(np.abs(arr[:quiet + 64])) < 1e-5:
+                    arr = arr[quiet:]
+                    n = arr.size
+            self._unfilled = 0
+            self._preview_used = 0
+            self._preview = preview if preview is not None and preview.size > 64 else None
             dropped = 0
             if n >= self.cap:
                 arr = arr[-self.cap :]
@@ -375,6 +440,51 @@ class _AudioRingBuffer:
             self._len += n
             trimmed = self._trim_to_locked(target_len, xfade_len=xfade_len) if self._len > max_len else 0
             return dropped, trimmed
+
+
+class _RawPassthrough:
+    """原声模式保留原采样率信号和拼接窗。只在进出该模式时同步推理设备。"""
+
+    def __init__(self, engine):
+        self._context = 2 * engine.zc
+        width = engine.sola_buffer_frame
+        seed = engine.input_wav[-max(self._context, width):].detach().cpu().numpy()
+        self._history = _AudioRingBuffer(engine.input_wav.numel() + self._context)
+        self._history.write(seed[-self._context:])
+        self._tail = seed[-width:].copy() if width else np.empty(0, np.float32)
+        self.overlap = engine.sola_buffer.detach().cpu().numpy().copy()
+        self._fade_in = engine.fade_in_window.detach().cpu().numpy()
+        self._fade_out = engine.fade_out_window.detach().cpu().numpy()
+
+    def process(self, samples):
+        self._history.write(samples)
+        width = self.overlap.size
+        if not width:
+            return samples.copy()
+        # 前一块保留的原始尾部与拼接后的尾部可能不同，尤其是块比淡化窗短时。
+        joined = np.concatenate((self._tail, samples))
+        self._tail[:] = joined[-width:]
+        joined[:width] *= self._fade_in
+        joined[:width] += self.overlap * self._fade_out
+        self.overlap[:] = joined[-width:]
+        return joined[:samples.size]
+
+    @staticmethod
+    def _append(history, values, overlap=0):
+        # 16 kHz 通路重算左侧 10 ms，并不多推进一帧。
+        advance = values.numel() - overlap
+        n = min(values.numel(), history.numel())
+        if n < history.numel():
+            history[:-advance] = history[advance:].clone()
+        history[-n:] = values[-n:]
+
+    def restore(self, engine):
+        # 与逐块路径相同的 Kaiser 核、20 ms 左上下文与 10 ms 裁切。
+        # 一次还原窗口，既不把原声送过 16 kHz 再输出，也不让切回变声时缺历史。
+        audio = torch.from_numpy(self._history.read_all()).to(engine.input_wav.device)
+        self._append(engine.input_wav, audio[self._context:])
+        self._append(engine.input_wav_res, engine.resampler(audio)[160:], overlap=160)
+        engine.sola_buffer.copy_(torch.from_numpy(self.overlap))
 
 
 class _MonitorResampler:
@@ -445,6 +555,7 @@ class VoiceEngine:
         self.infer_device_pref = "auto"
         self.function = "vc"
         self._last_fn = "vc"
+        self._raw_path = None
         self.delay_time = 0.0
         self.stream = None
         self._asio_stream_settings = None
@@ -498,6 +609,7 @@ class VoiceEngine:
         self._cb_lock = threading.Lock()
         self._eq_lock = threading.Lock()
         self._hot_lock = threading.RLock()
+        self._index_lock = threading.Lock()  # 只保护占比提交，不在锁里读取索引或等待推理。
         self._scope_lock = threading.Lock()
         self._audition_lock = threading.Lock()
         self._scope_in_ring = _AudioRingBuffer(16384)
@@ -516,6 +628,7 @@ class VoiceEngine:
         self._prepare_callback_buffers(480)
         self.muted = False
         self._mute_gain = 1.0
+        self._capture_epoch = 0
         self._audition_rec = False
         self._audition_buffer = None
         self._audition_samples = 0
@@ -557,6 +670,7 @@ class VoiceEngine:
         self.stat_overflows = 0
         self.stat_underflows = 0
         self.stat_output_underruns = 0
+        self.stat_output_repaired_frames = 0
         self.reset_stats()
 
         self.block_frame = None
@@ -736,23 +850,29 @@ class VoiceEngine:
 
     def reset_stats(self):
         with self._lat_lock:
+            self._stats_epoch = getattr(self, "_stats_epoch", 0) + 1
+            self._blocks_seen = 0
             self._lat_cb.clear()
             self._lat_infer.clear()
             self._lat_period.clear()
             self.stat_overflows = 0
             self.stat_underflows = 0
             self.stat_output_underruns = 0
+            self.stat_output_repaired_frames = 0
             self._last_cb_at = 0.0
 
-    def stats_snapshot(self):
+    def stats_snapshot(self, *, include_timings=False):
         with self._lat_lock:
             cb = list(self._lat_cb)
+            epoch = self._stats_epoch
+            blocks_seen = self._blocks_seen
             infer = list(self._lat_infer)
             period = list(self._lat_period)
             overflows = int(self.stat_overflows)
             underflows = int(self.stat_underflows)
             output_underruns = int(self.stat_output_underruns)
-        return {
+            repaired = int(self.stat_output_repaired_frames)
+        result = {
             "cb_avg_ms": round(sum(cb) / len(cb), 1) if cb else 0.0,
             "cb_p95_ms": round(self._pct(cb, 0.95), 1),
             "cb_p99_ms": round(self._pct(cb, 0.99), 1),
@@ -764,7 +884,11 @@ class VoiceEngine:
             "overflows": overflows,
             "underflows": underflows,
             "output_underruns": output_underruns,
+            "output_repaired_frames": repaired,
         }
+        if include_timings:
+            result.update(stats_epoch=epoch, blocks_seen=blocks_seen, recent_block_ms=cb)
+        return result
 
     def _use_ai_input_nr(self, fn=None):
         use_fn = self.function if fn is None else fn
@@ -981,14 +1105,18 @@ class VoiceEngine:
             "cuda_faulted": bool(self.cuda_faulted),
             "error": self.last_error,
             "index_backend": getattr(rvc, "index_backend", "none") if rvc is not None else "none",
+            "index_requested": bool(self.function == "vc" and self.cfg.index_path and self.cfg.index_rate > 0),
+            "index_mismatch": getattr(rvc, "index_mismatch", None),
+            "route_epoch": (self._capture_epoch, self.function, id(rvc)),
             "ai_nr_active": self._use_ai_input_nr(),
             "vocoder_fp32": bool(getattr(rvc, "vocoder_fp32", False)) if rvc is not None else False,
             "full_fp32": bool(getattr(rvc, "full_fp32", False)) if rvc is not None else False,
-            "lookahead_ms": int(round(float(getattr(self.cfg, "lookahead_time", 0.0) or 0.0) * 1000)),
+            "lookahead_ms": (round(1000 * self.lookahead_frame / sr) if self._running
+                             else round(float(self.cfg.lookahead_time) * 1000)),
             "device": str(getattr(self.rvc_config, "device", "cpu")),
             "fx_meters": self.fx_rack.get_meters() if getattr(self, "fx_rack", None) is not None else {},
             "device_label": self._describe_device(getattr(self.rvc_config, "device", "cpu")),
-            **self.stats_snapshot(),
+            **self.stats_snapshot(include_timings=True),
         }
 
     def get_scope(self):
@@ -2118,24 +2246,22 @@ class VoiceEngine:
                     rvc.formant_shift = float(v)
                     rvc.formant = float(v)
         elif key == "index_rate":
-            self.cfg.index_rate = v
-            rvc = getattr(self, "rvc", None)
-            if rvc is not None:
+            rate = float(v)
+            with self._index_lock:
+                self.cfg.index_rate = rate
+                rvc = self.rvc
+                if rvc is None:
+                    return
+                if rate <= 0 or getattr(rvc, "_index_bundle", None) is not None:
+                    rvc.index_rate = rate
+                    return
                 idx_p = getattr(rvc, "index_path", "") or ""
-                if float(v) > 0 and (not idx_p or not os.path.isfile(idx_p)):
-                    rvc.index_rate = 0.0
-                elif float(v) > 0 and getattr(rvc, "_index_bundle", None) is None:
-                    with self._hot_lock:
-                        cur_rvc = getattr(self, "rvc", None)
-                        if cur_rvc is rvc and getattr(cur_rvc, "_index_bundle", None) is None:
-                            bundle = load_index_bundle(idx_p, cur_rvc.device)
-                            with self._cb_lock:
-                                if self.rvc is cur_rvc:
-                                    cur_rvc.apply_index_bundle(bundle, idx_p, float(v))
-                        elif cur_rvc is rvc:
-                            cur_rvc.index_rate = float(v)
-                else:
-                    rvc.index_rate = float(v)
+                rvc.index_rate = 0.0
+            # 无界面调用方仍可按需加载。UI 拖动会在后台合并同一路径的请求。
+            if idx_p:
+                self.hot_switch_index(idx_p, rate, latest_rate=lambda: (
+                    self.cfg.index_rate if self.rvc is rvc and rvc.index_path == idx_p else None
+                ))
         elif key == "rms_mix_rate":
             self.cfg.rms_mix_rate = v
         elif key == "protect":
@@ -2220,24 +2346,35 @@ class VoiceEngine:
                 self.cfg.f0method = method
         self._log("音高算法已切换为 %s", method.upper())
 
-    def hot_switch_index(self, index_path, index_rate):
-        """运行中热切索引文件（支持中文路径与 GPU FP16 矩阵检索，锁外加载、锁内原子替换）。"""
+    def hot_switch_index(self, index_path, index_rate, *, latest_rate=None):
+        """加载期间允许滑块更新占比。None 表示请求已被新的选择取消。"""
         index_path = (index_path or "").strip()
         with self._hot_lock:
-            rvc = getattr(self, "rvc", None)
-            if rvc is None:
-                self.cfg.index_path = index_path
-                self.cfg.index_rate = float(index_rate)
+            rvc = self.rvc
+            rate = latest_rate() if latest_rate else float(index_rate)
+            if rate is None:
                 return True
-            bundle = None
-            rate = float(index_rate)
-            if index_path and os.path.isfile(index_path) and rate > 0:
-                bundle = load_index_bundle(index_path, rvc.device)
-            applied_be = "none"
-            expected_dim = 0
-            with self._cb_lock:
-                if self.rvc is rvc:
+            bundle = getattr(rvc, "_index_bundle", None)
+            if bundle is not None and bundle.path != index_path:
+                bundle = None
+            can_load = bool(rvc is not None and index_path and os.path.isfile(index_path))
+            while True:
+                if can_load and rate > 0 and bundle is None:
+                    bundle = load_index_bundle(index_path, rvc.device)
+                    can_load = False  # 空索引也只尝试一次
+                with self._cb_lock, self._index_lock:
+                    rate = latest_rate() if latest_rate else rate
+                    if rate is None or self.rvc is not rvc:
+                        return True
+                    if can_load and rate > 0 and bundle is None:
+                        # 原来为零，等待提交期间转正。先释放两把锁再加载。
+                        continue
                     self.cfg.index_path = index_path
+                    if rvc is None:
+                        self.cfg.index_rate = rate
+                        return True
+                    applied_be = "none"
+                    expected_dim = 0
                     if hasattr(rvc, "apply_index_bundle"):
                         rvc.apply_index_bundle(bundle, index_path, rate)
                         self.cfg.index_rate = float(getattr(rvc, "index_rate", 0.0))
@@ -2247,11 +2384,15 @@ class VoiceEngine:
                         self.cfg.index_rate = 0.0
                         rvc.index_path = index_path
                         rvc.index_rate = 0.0
+                    break
         if bundle is not None and rate > 0 and applied_be == "none" and expected_dim and bundle.dim != expected_dim:
             self._log(
                 "索引维度不匹配（模型需 %d 维，索引为 %d 维），已自动跳过：%s",
                 expected_dim, bundle.dim, os.path.basename(index_path),
             )
+            return False
+        if index_path and rate > 0 and applied_be == "none":
+            self._log("索引未启用，请检查文件是否存在且包含有效数据：%s", os.path.basename(index_path))
             return False
         tag = "关闭"
         if applied_be != "none" and rate > 0:
@@ -2270,6 +2411,7 @@ class VoiceEngine:
             for obj in (
                 getattr(keep_rvc, "model", None),
                 getattr(keep_rvc, "speech_profile", None),
+                getattr(keep_rvc, "realtime_profile", None),
                 getattr(keep_rvc, "model_rmvpe", None),
                 getattr(getattr(keep_rvc, "model_rmvpe", None), "model", None),
                 getattr(getattr(keep_rvc, "model_rmvpe", None), "mel_extractor", None),
@@ -2282,6 +2424,7 @@ class VoiceEngine:
         targets = (
             getattr(rvc, "model", None),
             getattr(rvc, "speech_profile", None),
+            getattr(rvc, "realtime_profile", None),
             getattr(rvc, "model_rmvpe", None),
             getattr(getattr(rvc, "model_rmvpe", None), "model", None),
             getattr(getattr(rvc, "model_rmvpe", None), "mel_extractor", None),
@@ -2387,7 +2530,7 @@ class VoiceEngine:
                 use_pitch, use_formant, pth_path, index_path, use_rate,
                 self.rvc_config, cur_rvc,
             )
-            new_rvc.linked_speech = self.cfg.linked_speech
+            self._setup_realtime_speech(new_rvc)
             if hasattr(new_rvc, "change_protect"):
                 new_rvc.change_protect(getattr(self.cfg, "protect", 0.33))
             if hasattr(new_rvc, "change_naturalness"):
@@ -2427,6 +2570,8 @@ class VoiceEngine:
                     self.resampler2 = new_resampler2
                     if self.sola_buffer is not None:
                         self.sola_buffer.zero_()
+                    if self._raw_path is not None:
+                        self._raw_path.overlap.fill(0.0)
                     self._sola_prev_offset = int(self.sola_search_frame or 0) // 2
                     self._sola_has_energy = False
                     self._agc_gain = 1.0
@@ -2462,6 +2607,28 @@ class VoiceEngine:
         if getattr(self, "resampler2", None) is not None:
             clear_cuda_graph_cache(self.resampler2)
             self.resampler2 = None
+
+    def _startup_lookahead(self):
+        # 只改变开流时的形状。切模型不能在运行中改变音频队列长度。
+        value = max(0., float(getattr(self.cfg, "lookahead_time", 0.04)))
+        if self._short_dialogue():
+            return min(value, .02)
+        return value
+
+    def _short_dialogue(self):
+        # 仅给已有本地调音的短块实时对话收紧前瞻。长块、清唱、索引保留原路径。
+        rvc = getattr(self, "rvc", None)
+        profile = getattr(rvc, "realtime_profile", None)
+        return (profile is not None and not getattr(self, "singing_c_enabled", False)
+                and getattr(self.cfg, "block_time", .06) <= .08
+                and rvc.active_speech_profile() is profile)
+
+    def _setup_realtime_speech(self, rvc):
+        rvc.linked_speech = self.cfg.linked_speech
+        profile = getattr(rvc, "speech_profile", None)
+        # 离线校准会复用同一实例，保持原有的 speech_profile 不变。
+        if not self.singing_c_enabled and hasattr(profile, "for_realtime"):
+            rvc.realtime_profile = profile.for_realtime()
 
     def start_vc(self):
         if self.stream is not None:
@@ -2509,7 +2676,7 @@ class VoiceEngine:
             self.rvc_config,
             old_rvc if same_dev else None,
         )
-        new_rvc.linked_speech = self.cfg.linked_speech
+        self._setup_realtime_speech(new_rvc)
         self._release_old_rvc(old_rvc, new_rvc)
         self.rvc = new_rvc
         if hasattr(self.rvc, "change_protect"):
@@ -2530,7 +2697,7 @@ class VoiceEngine:
             "高音质引擎就绪：%s · 对称上下文 · 谐波锁相 · 清音保护 %.2f · 前瞻 %d ms",
             fp_tag,
             float(getattr(self.cfg, "protect", 0.33)),
-            int(round(float(getattr(self.cfg, "lookahead_time", 0.04)) * 1000)),
+            round(self._startup_lookahead() * 1000),
         )
         if _is_asio(self.cfg.sg_hostapi):
             dev_sr = self.get_device_samplerate()
@@ -2570,9 +2737,10 @@ class VoiceEngine:
                 last_error = None
                 # 只有原生全双工失败才启用系统转换。以输出端为准，避免把
                 # 48 kHz 虚拟麦的整个推理/播放链路降到蓝牙麦的 16 kHz。
-                rates = (default,) if converter is not None else (
-                    requested, default, self._input_rate, 48000, 44100
-                )
+                if converter is not None:
+                    rates = (default,) if default % 100 == 0 else (48000, 44100)
+                else:
+                    rates = (requested, default, self._input_rate, 48000, 44100)
                 for sr, channels in self._device_formats(rates):
                     self.cfg.channels = channels
                     # 同采样率恢复沿用前一次构建的推理缓冲，不重复预热 GPU。
@@ -2639,7 +2807,9 @@ class VoiceEngine:
         # 分开检查输入和输出可能漏掉全双工限制，开流返回 -9997 时还要尝试下一档。
         self._probe_error = None
         for sr in dict.fromkeys(rates):
-            if sr and sr >= 8000:
+            # 推理历史和 SOLA 均以完整的 10 ms 帧对齐。设备的原生频率
+            # 如 22050 Hz 无法整分时，优先协商其它频率，再走 WASAPI 自动转换。
+            if sr and sr >= 8000 and sr % 100 == 0:
                 channels = self._pick_channels_for_sr(sr, extra_settings=self._wasapi_settings)
                 if channels is not None:
                     yield sr, channels
@@ -2660,6 +2830,8 @@ class VoiceEngine:
 
     def _prepare_processing(self):
         # 开流前锁定本次形状和独立滤波状态，保留原有配置与机架参数。
+        if self.cfg.samplerate % 100:
+            raise AudioDeviceError("音频流采样率无法按 10 毫秒分帧，请选用 48000 或 44100 Hz。")
         clear_cuda_graph_cache(self)
         self._singing_tone = (
             SingingTone(self.cfg.samplerate)
@@ -2714,7 +2886,7 @@ class VoiceEngine:
         self.lookahead_frame = (
             int(
                 np.round(
-                    max(0.0, float(getattr(self.cfg, "lookahead_time", 0.04)))
+                    self._startup_lookahead()
                     * self.cfg.samplerate
                     / self.zc
                 )
@@ -2801,6 +2973,7 @@ class VoiceEngine:
         self.prewarm_cuda_graph()
 
     def _reset_block_state(self):
+        self._output_preview = None
         self._clarity = None
         if getattr(self, "rvc", None) is not None:
             self.rvc.reset_speech_history()
@@ -2811,6 +2984,7 @@ class VoiceEngine:
         self._gate_hold = self._out_gate_hold = self._silent_samples = 0
         self._gate_floor = self._speech_rms = None
         self._last_fn = self.function
+        self._raw_path = None
         self._cpu_nr_tail = None
         self._input_wav_dirty = self._silence_window_zeroed = False
 
@@ -2869,6 +3043,13 @@ class VoiceEngine:
             cushion = round(0.120 * self.cfg.samplerate)
         else:
             cushion = self._startup_cushion(self.block_frame, self._io_frame, self.cfg.samplerate, durations, cold)
+            if self._short_dialogue():
+                # 60 ms 短块在长帧抖动下需要跨块余量。慢预热先留至多 100 ms，
+                # 后续仅趁停顿回收。保留手动缓冲和游戏模式原有的优先级。
+                hop = self._io_frame
+                peak = max(durations, default=0.) * self.cfg.samplerate
+                ticks = min(10, math.ceil(peak / hop) + 4) if peak > 3 * hop else 6
+                cushion = max(cushion, ticks * hop)
         return max(cushion, self._singing_reserve())
 
     def prewarm_cuda_graph(self):
@@ -2913,6 +3094,7 @@ class VoiceEngine:
                 self.cfg.f0method,
                 lookahead_16k=self.lookahead_frame_16k,
                 speech=speech,
+                prewarm_vowels=not self.cfg.I_noise_reduce or self._use_ai_input_nr(),
             )
             if self.resampler2 is not None:
                 inferred = run_cuda_graph(
@@ -2933,6 +3115,18 @@ class VoiceEngine:
             self._log(traceback.format_exc())
         finally:
             self._clear_warmup_buffers()
+
+    def _reset_after_mute(self):
+        if self.input_wav is not None:
+            self._clear_warmup_buffers()
+        self._reset_block_state()
+        if self.ai_denoiser is not None:
+            self.ai_denoiser.reset()
+        if self.fx_rack is not None:
+            self.fx_rack.reset()
+        self._eq_zi = self._sim_state = None
+        if self.deesser is not None:
+            self.deesser._reset()
 
     def _clear_warmup_buffers(self):
         with torch.no_grad():
@@ -2981,6 +3175,7 @@ class VoiceEngine:
         self._underrun_active = False
         self._prepare_callback_buffers(io_frame)
         self._mute_gain = 0.0 if self.muted else 1.0
+        self._capture_epoch = 0
         self._in_event.clear()
         self._scope_in_ring.clear()
         self._scope_out_ring.clear()
@@ -3060,6 +3255,7 @@ class VoiceEngine:
                     if b_t is not None:
                         b_t.zero_()
                 self._cpu_nr_tail = None
+                self._raw_path = None
                 self._silence_window_zeroed = False
                 self._input_wav_dirty = False
             if stream is not None:
@@ -3109,7 +3305,21 @@ class VoiceEngine:
                 x_in *= 0.5
             else:
                 x_in = np.asarray(indata, dtype=np.float32).reshape(-1)
-            dropped, avail = self._in_ring.write_and_len(x_in)
+            # 一次回调只读一次静音状态。静音时仍可本地试听，恢复时以新采集
+            # 的音频重建队列，旧的部分块、备用段和在途推理均不可外放。
+            muted = self.muted
+            captured = x_in
+            if not muted and self._mute_gain == 0.0:
+                self._capture_epoch += 1
+                self._in_ring.clear(epoch=self._capture_epoch)
+                self._out_ring.clear(epoch=self._capture_epoch, silence=self.block_frame + self._out_cushion)
+                self._out_last_sample = 0.0
+                self._underrun_active = False
+                # 切换时驱动已经采集了当前帧的一部分。按原长度送入静音，
+                # 不缩短队列，也不把按键之前的最后几毫秒带入下一块。
+                captured = self._cb_ramp[:frames]
+                captured.fill(0.0)
+            dropped, avail = self._in_ring.write_and_len(captured)
             if dropped > 0:
                 with self._lat_lock:
                     self.stat_overflows += 1
@@ -3117,7 +3327,10 @@ class VoiceEngine:
                 self._in_event.set()
 
             y_out = self._cb_out_buf[:frames]
-            got = self._out_ring.read_into(y_out)
+            got, repaired = self._out_ring.read_playback_into(y_out)
+            if repaired:
+                with self._lat_lock:
+                    self.stat_output_repaired_frames += repaired
             if got < frames:
                 # 输出暂时欠载：从本次已读末采样（若 got>0）平滑 64 采样淡出至零，避免硬切断咔哒声
                 fade_start = float(y_out[got - 1]) if got > 0 else float(self._out_last_sample)
@@ -3147,7 +3360,7 @@ class VoiceEngine:
                             self._audition_rec = False
 
             # 10 ms 平滑淡入淡出瞬时静音（零咔哒、原地零分配）
-            target_m = 0.0 if self.muted else 1.0
+            target_m = 0.0 if muted else 1.0
             prev_m = float(self._mute_gain)
             if abs(target_m - prev_m) > 1e-4:
                 ramp = self._cb_ramp[:frames]
@@ -3219,9 +3432,15 @@ class VoiceEngine:
             if sys.platform == "win32":
                 import ctypes
 
-                ctypes.windll.kernel32.SetThreadPriority(
-                    ctypes.windll.kernel32.GetCurrentThread(), 1
-                )
+                from ctypes.wintypes import BOOL, HANDLE
+
+                # 线程伪句柄与指针等宽。默认 c_int 会在 64 位 Windows 上截断句柄。
+                kernel = ctypes.WinDLL("kernel32")
+                kernel.GetCurrentThread.argtypes = ()
+                kernel.GetCurrentThread.restype = HANDLE
+                kernel.SetThreadPriority.argtypes = (HANDLE, ctypes.c_int)
+                kernel.SetThreadPriority.restype = BOOL
+                kernel.SetThreadPriority(kernel.GetCurrentThread(), 1)
         except Exception:
             pass
         try:
@@ -3250,28 +3469,52 @@ class VoiceEngine:
                               self._asio_reserve * 1000 / self.cfg.samplerate)
 
     @staticmethod
-    def _quiet_reserve_delta(y, room, cushion, hop, sr, block, costs=(), reserve=0, game_mode=False):
+    def _quiet_reserve_delta(y, room, cushion, hop, sr, block, costs=(), reserve=0, game_mode=False,
+                             short_dialogue=False):
         """仅在整块接近数字静音时调整余量，避免在说话、气口或尾音中插删采样。"""
+        # 休眠后首块可能跨过多个回调。超过常规上限的部分只在后续
+        # 近乎全静音且队列已重新充足时消化，保留至少一帧及全部有声块。
+        if short_dialogue and not game_mode and cushion > 12 * hop and room:
+            release = min(cushion - 12 * hop, block - hop, room[-1] - max(block, 6 * hop))
+            if release > 0 and np.max(np.abs(y)) <= 1e-4:
+                return -release
+            return 0
         if len(room) < 2:
             return 0
         low = min(room)
         limit = round(0.200 * sr) if game_mode else min(block, 8 * hop)
         floor = round(0.120 * sr) if game_mode else min(block, max(reserve, 3 * hop, int(0.035 * sr)))
+        short_block = short_dialogue and not game_mode
+        if short_block:
+            floor = max(floor, 5 * hop)
+            limit = 12 * hop
         # 开流第一秒还没有完整的负载历史。若余量已不足两个回调，
         # 趁静音预留一次突发调度余量，轻载时仍按下面的规则逐步回收。
         if 0 < len(costs) * block <= sr and low < 2 * hop:
             floor = max(floor, min(block, 7 * hop))
         # 连续负载下，短暂空闲不代表下一句话仍有足够的余量。至少两次
         # 处理超过 30 ms 才启用保护，按峰值多留三个回调。
-        if sum(cost > 3 * hop for cost in costs) >= 2:
+        if short_block and costs:
+            # 最近两秒的处理峰值决定余量。连续慢块额外留出一次调度的时间，
+            # 单次尖峰不让后面整段对话都承担高延迟。只在实际停顿处调整。
+            recent = list(costs)[-max(2, 2 * sr // block):]
+            peak = math.ceil(max(recent) / hop)
+            if sum(x > 4 * hop for x in recent[-8:]) >= 3:
+                floor = limit
+            elif sum(x > 3 * hop for x in recent) >= 2:
+                floor = max(floor, min(limit, (peak + 1) * hop))
+        elif sum(cost > 3 * hop for cost in costs) >= 2:
             ticks = math.ceil(max(costs) / hop)
             floor = max(floor, min(limit, (ticks + 3) * hop))
         if cushion < floor:
             delta = min(block, 4 * hop, floor - cushion)
         elif low <= hop:
-            delta = min(block, 3 * hop - low, limit - cushion)
+            # 切换声线或索引时原余量可能高于新上限，队列告急时不得反向扣减。
+            delta = min(block, 3 * hop - low, max(0, limit - cushion))
         elif low >= 4 * hop and len(room) == room.maxlen:
-            delta = -min(hop, max(0, cushion - floor))
+            # 短块对话恢复平稳后优先回收额外排队。每次最多取半个静音块，不能吃掉起音。
+            release = min(block // 2, 3 * hop) if short_block and low >= 6 * hop else hop
+            delta = -min(release, max(0, cushion - floor))
         else:
             return 0
         if not delta or np.max(np.abs(y)) > 1e-4:
@@ -3284,16 +3527,18 @@ class VoiceEngine:
         # 在推理线程按最近约两秒内的最小剩余输出估计负载。开流后也可能开始游戏。
         room = deque(maxlen=max(2, int(2 * sr / self.block_frame)))
         costs = deque(maxlen=max(2, int(5 * sr / self.block_frame)))
+        processed_epoch = 0
         while self._running and not self._faulted:
             in_ring = self._in_ring
             out_ring = self._out_ring
             if in_ring is None or out_ring is None:
                 break
-            chunk = in_ring.read_exact(self.block_frame)
-            if chunk is None:
+            pending = in_ring.read_exact(self.block_frame, with_epoch=True)
+            if pending is None:
                 self._in_event.wait(timeout=0.02)
                 self._in_event.clear()
                 continue
+            chunk, epoch = pending
             now = time.perf_counter()
             with self._lat_lock:
                 if self._last_cb_at:
@@ -3303,16 +3548,36 @@ class VoiceEngine:
                 if not self._running or self._faulted:
                     break
                 try:
+                    if epoch != processed_epoch:
+                        # 只在工作线程清理前瞻、降噪、混响和重叠区，不让声卡回调等 GPU。
+                        self._reset_after_mute()
+                        processed_epoch = epoch
+                        room.clear()
+                        costs.clear()
+                    self._output_preview = None
+                    waking = (getattr(self, "_silence_window_zeroed", False)
+                              or getattr(self, "_raw_path", None) is not None)
                     y = self._process_block(chunk)
+                    preview = self._output_preview
                 except Exception:
                     self._handle_callback_error()
                     break
+            if epoch != self._capture_epoch:
+                continue
             if not self.cfg.output_cushion_ms and self.function == "vc" and self.rvc is not None:
                 costs.append((time.perf_counter() - now) * sr)
+                short_block = self._short_dialogue()
+                if (short_block and waking and not self.cfg.game_mode and costs[-1] >= 0.09 * sr
+                        and not self._silence_window_zeroed and self._raw_path is None):
+                    # 唤醒 GPU 时回调可能已补零。把这段实际延迟暂借给输出队列，
+                    # 追帧时不从首句硬切去字头。没有缺样时不添加任何延迟。
+                    budget = round(0.48 * sr) - (self._out_cushion - self._asio_reserve)
+                    self._out_cushion += out_ring.claim_wake_gap(epoch, budget)
                 room.append(out_ring.available)
                 delta = self._quiet_reserve_delta(
                     y, room, self._out_cushion - self._asio_reserve,
-                    self._io_frame, sr, self.block_frame, costs, reserve, self.cfg.game_mode
+                    self._io_frame, sr, self.block_frame, costs, reserve, self.cfg.game_mode,
+                    short_dialogue=short_block,
                 )
                 if delta:
                     if delta > 0:
@@ -3329,10 +3594,26 @@ class VoiceEngine:
             )
             # 抗双时钟漂移：单锁写入并在积压超限时做 64 采样淡化追帧，避免爆音
             out_ring.write_and_trim(
-                y, max_out_backlog, self.block_frame + self._out_cushion, xfade_len=64
+                y, max_out_backlog, self.block_frame + self._out_cushion, xfade_len=64,
+                preview=preview, epoch=epoch,
             )
             if self._model_warmup is not None:
                 self._advance_model_warmup(out_ring)
+
+    @staticmethod
+    def _sola_window_stats(samples, previous):
+        """在同一组候选窗上计算互相关与能量，避免 CUDA 长核单通道卷积。"""
+        width = previous.numel()
+        windows = samples.unfold(0, width, 1)
+        # unfold 本身只建视图。分批限制乘积临时张量，48 kHz / 40 ms 时一批即可。
+        batch = max(1, (2 * 1024 * 1024) // width)
+        if windows.size(0) <= batch:
+            corr = (windows * previous).sum(dim=1)
+        else:
+            corr = torch.cat([(part * previous).sum(dim=1) for part in windows.split(batch)])
+        # 先平方再展开，避免重复平方和累积和相减导致的弱音精度损失。
+        energy = samples.square().unfold(0, width, 1).sum(dim=1)
+        return corr, energy
 
     def _compute_sola_offset(self, infer_wav):
         """全 GPU 锚定式能量一致 + 基频自适应 SOLA（单次 .item() 同步，根治叠词跨周期误对齐口胡与吞字）。"""
@@ -3350,9 +3631,12 @@ class VoiceEngine:
 
         buf_e = torch.dot(self.sola_buffer, self.sola_buffer)
         sil_thr = (0.003 * 0.003) * float(bf)
-        conv_input = infer_wav[None, None, : bf + sf]
-        cor_nom = F.conv1d(conv_input, self.sola_buffer[None, None, :])[0, 0]
-        cand_e = F.conv1d(conv_input * conv_input, self.sola_den_kernel)[0, 0]
+        if infer_wav.is_cuda and infer_wav.dtype == torch.float32:
+            cor_nom, cand_e = self._sola_window_stats(infer_wav[: bf + sf], self.sola_buffer)
+        else:
+            conv_input = infer_wav[None, None, : bf + sf]
+            cor_nom = F.conv1d(conv_input, self.sola_buffer[None, None, :])[0, 0]
+            cand_e = F.conv1d(conv_input * conv_input, self.sola_den_kernel)[0, 0]
         # 能量一致相似度 2<a,b>/(||a||^2+||b||^2)：拒绝把前字衰减尾音误对齐到后字响亮起音
         sim = (2.0 * cor_nom) / (buf_e + cand_e + 1e-8)
 
@@ -3606,6 +3890,9 @@ class VoiceEngine:
             if getattr(self, "fx_rack", None) is not None:
                 self.fx_rack.reset()
             if cur_fn == "vc":
+                if self._raw_path is not None:
+                    self._raw_path.restore(self)
+                    self._raw_path = None
                 if self.ai_denoiser is not None:
                     self.ai_denoiser.reset()
                 if self.nr_buffer is not None:
@@ -3616,6 +3903,20 @@ class VoiceEngine:
             self._cpu_nr_tail = None
             self._silence_window_zeroed = False
             self._last_fn = cur_fn
+
+        if cur_fn == "im":
+            if self._raw_path is None:
+                if self._input_wav_dirty:
+                    self.input_wav.zero_()
+                    self._input_wav_dirty = False
+                self._raw_path = _RawPassthrough(self)
+            y = self._raw_path.process(indata)
+            self._sola_has_energy = True
+            self._clarity = None
+            y = self._apply_limiter(self._output_level(y))
+            np.clip(y, -0.99, 0.99, out=y)
+            self._record_block_time(start_time, 0.0)
+            return y
 
         # 长静音前置快通路：在 GPU 上传/重采样/GTCRN/TorchGate 之前直接短路，静默期零 GPU 与 AI 降噪开销
         silence_bypass = (
@@ -3648,12 +3949,7 @@ class VoiceEngine:
             if rack is not None and hasattr(rack, "has_active_post_tail") and rack.has_active_post_tail():
                 _sr_post = max(8000, int(getattr(self.cfg, "samplerate", 48000) or 48000))
                 out_y = np.clip(rack.process_post(zb, sr=_sr_post), -0.99, 0.99).astype(np.float32, copy=False)
-            total_time = time.perf_counter() - start_time
-            if self._running:
-                self.stat_infer = 0
-                with self._lat_lock:
-                    self._lat_cb.append(total_time * 1000.0)
-                    self._lat_infer.append(0.0)
+            self._record_block_time(start_time, 0.0)
             return out_y
 
         self._silence_window_zeroed = False
@@ -3754,7 +4050,13 @@ class VoiceEngine:
                 device=self.rvc_config.device,
                 dtype=torch.float32,
             )
-        elif cur_fn == "vc":
+        else:
+            # 直接复用 CPU 输入，不为判断长元音回读显卡上的滑窗。
+            vowel_input = None
+            if use_ai_nr:
+                vowel_input = (clean_16k, 16000)
+            elif not self.cfg.I_noise_reduce and sr_in >= 16000:
+                vowel_input = (indata, sr_in)
             infer_wav = self.rvc.infer(
                 self.input_wav_res,
                 self.block_frame_16k,
@@ -3763,6 +4065,7 @@ class VoiceEngine:
                 self.cfg.f0method,
                 lookahead_16k=self.lookahead_frame_16k,
                 speech=speech,
+                vowel_input=vowel_input,
             )
             if self.resampler2 is not None:
                 infer_wav = run_cuda_graph(
@@ -3776,9 +4079,6 @@ class VoiceEngine:
                 infer_wav = F.pad(infer_wav, (0, need_len - infer_wav.shape[0]))
             elif infer_wav.shape[0] > need_len:
                 infer_wav = infer_wav[:need_len]
-        else:
-            # 原声直通（im）直接取最新输入采样，不经 TorchGate 残留缓冲与 SOLA 搜索
-            infer_wav = self.input_wav[-self.block_frame - self.sola_buffer_frame :].clone()
         infer_ms = (time.perf_counter() - infer_started) * 1000.0
         # output noise reduction
         if self.cfg.O_noise_reduce and cur_fn == "vc" and not silence_bypass:
@@ -3849,9 +4149,7 @@ class VoiceEngine:
         ):
             infer_wav = self._apply_breath_tamer(infer_wav, speech)
         # 锚定式能量一致 + 基频自适应 SOLA（零额外 GPU 同步，杜绝跨周期 10–20ms 跳变引发的叠词口胡/吞字）
-        if cur_fn != "vc":
-            sola_offset = 0
-        elif silence_bypass or not getattr(self, "_sola_has_energy", True):
+        if silence_bypass or not getattr(self, "_sola_has_energy", True):
             sola_offset = int(self.sola_search_frame or 0) // 2
             self._sola_prev_offset = sola_offset
         else:
@@ -3868,7 +4166,18 @@ class VoiceEngine:
         ]
         self._sola_has_energy = not silence_bypass
         # 单声道 1D 全链路后处理（相比双声道重复滤波减半 CPU 开销）
-        y = infer_wav[: self.block_frame].detach().cpu().numpy().astype(np.float32, copy=False)
+        # 普通模式最多借用重叠区前半段，短块对话可借用至 30 ms，另留 64 点交还。与本块同一次回传，
+        # 不多等输入、不向输出环预写，正常播放仍走原来的拼接和效果链。
+        extra = 0
+        if (cur_fn == "vc" and not silence_bypass and singing is None and not self.clarity_enabled
+                and self._running and hasattr(self.fx_rack, "preview_post")):
+            short_block = self._short_dialogue()
+            usable = min(self.sola_buffer_frame - 64 if short_block else self.sola_buffer_frame // 2,
+                         self.block_frame // 2)
+            if usable >= 64:
+                extra = min(usable, (3 if short_block else 2) * self.zc) + 64
+        audio = infer_wav[: self.block_frame + extra].detach().cpu().numpy().astype(np.float32, copy=False)
+        y = audio[:self.block_frame]
         if cur_fn == "vc":
             sr_cur = max(1, int(getattr(self.cfg, "samplerate", 48000) or 48000))
             look_s = float(getattr(self, "lookahead_frame", 0) or 0) / float(sr_cur)
@@ -3892,21 +4201,24 @@ class VoiceEngine:
                     else:
                         y = np.zeros_like(y)
                         self._out_gate_gain = 0.0
-        y = self._apply_dc_block(y)
-        if getattr(self, "output_gain", 1.0) != 1.0:
-            y = y * self.output_gain
+        y = self._output_level(y)
         if singing is not None:
             y = singing.process(y)
-        elif cur_fn == "vc" and self.fx_rack is not None:
+        elif self.fx_rack is not None:
             _sr_post = max(8000, int(getattr(self.cfg, "samplerate", 48000) or 48000))
             y = self.fx_rack.process_post(y, sr=_sr_post)
-        elif cur_fn == "vc":
+            if extra > 64 and self._out_gate_gain >= 0.999:
+                # 沿用本块末尾的高通状态。备用段不写回滤波器，也不接触原始麦克风。
+                _, b, a, zi = self._hp_state
+                tail, _ = lfilter(b, a, audio[self.block_frame:], zi=zi[0])
+                tail = self.fx_rack.preview_post(tail.astype(np.float32) * self.output_gain, sr=_sr_post)
+                if tail is not None:
+                    self._output_preview = np.clip(tail, -0.99, 0.99)
+        else:
             if getattr(self, "deesser", None) is not None and self.deesser.amount > 0.001:
                 y = self.deesser.process(y)
             y = self._apply_eq(y)
             y = self._apply_voice_sim(y)
-            y = self._apply_limiter(y)
-        else:
             y = self._apply_limiter(y)
         y = np.clip(y, -0.99, 0.99).astype(np.float32, copy=False)
         if singing is None and cur_fn == "vc" and self.clarity_enabled and SpeechClarity is not None:
@@ -3914,13 +4226,21 @@ class VoiceEngine:
             np.clip(y, -0.99, 0.99, out=y)
         else:
             self._clarity = None
-        total_time = time.perf_counter() - start_time
+        self._record_block_time(start_time, infer_ms)
+        return y
+
+    def _output_level(self, y):
+        y = self._apply_dc_block(y)
+        return y * self.output_gain if self.output_gain != 1.0 else y
+
+    def _record_block_time(self, start_time, infer_ms):
         if self._running:
+            elapsed = time.perf_counter() - start_time
             self.stat_infer = int(infer_ms)
             with self._lat_lock:
-                self._lat_cb.append(total_time * 1000.0)
+                self._lat_cb.append(elapsed * 1000.0)
+                self._blocks_seen += 1
                 self._lat_infer.append(infer_ms)
-        return y
 
 
     def update_devices(self, hostapi_name=None, reinit=True):
@@ -4140,7 +4460,7 @@ class VoiceEngine:
     def _open_asio_for_rates(self, preferred, default):
         last_error = None
         for sr in asio_rates(preferred, default):
-            if self._pick_channels_for_sr(sr) is None:
+            if sr % 100 or self._pick_channels_for_sr(sr) is None:
                 continue
             try:
                 opened = self._open_audio_stream(sr, 0)

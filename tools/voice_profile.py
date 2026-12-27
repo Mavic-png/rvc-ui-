@@ -2,6 +2,7 @@
 
 普通模型不加载额外编码器。模型权重本身保持标准格式，移走配置文件即可回到通用推理。
 """
+import copy
 import hashlib
 import json
 import logging
@@ -279,6 +280,24 @@ class SharedProfile(nn.Module):
         if self.pad is not None and (type(self.pad) is not int or self.pad not in (0, 20)):
             raise ValueError("语音静音区长度有误")
         self.bands = _bands(bands)
+        self.realtime = False
+
+    def for_realtime(self):
+        """给本次实时会话复制小型调音滤波器，不改原配置、模型或离线校准。"""
+        if self.realtime:
+            return self
+        result = copy.deepcopy(self)
+        result.realtime = True
+        # 合并进原增益曲线，不另做 FFT。辅音时按原有 hiss 权重过渡到第二条曲线。
+        grid = np.arange(401) * 50.
+        points = (0, 120, 265, 380, 530, 760, 1150, 1750, 2350, 3200, 4100, 5200, 6800, 8200, 11000, 16000, 20000)
+        vowel = (0, -.8, -1.45, -.8, .1, .45, 1.15, 1.9, 1.75, 1., .05, -.45, -.75, -.25, .35, 0, 0)
+        hiss = (0, 0, 0, 0, 0, 0, .12, .55, .75, .6, .2, -.5, -1.45, -1., -.25, 0, 0)
+        base = result.bands.base
+        v, h = (base.new_tensor(1.15 * np.interp(grid, points, curve)) for curve in (vowel, hiss))
+        base.add_(v)
+        result.bands.colors[:, 0].add_(h - v)
+        return result
 
     def encode(self, source, model, version, extract):
         # 底座内部已支持 CUDA Graph，外层不再次捕获或复制底座。
@@ -286,9 +305,23 @@ class SharedProfile(nn.Module):
         features = extract(model, x, version, padding_mask=None)
         return _restore(features, x.size(1), source.size(1))
 
-    @staticmethod
-    def continuous(rvc, hz, up):
-        return hz
+    def continuous(self, rvc, hz, up):
+        if not self.realtime:
+            return hz
+        center = getattr(rvc, "_f0_ema_semi", None)
+        amount = float(getattr(rvc, "naturalness", 0.) or 0.)
+        if center is None or amount <= .005 or up <= 4.5:
+            return hz
+        # 只改变连续基频。音素、粗音高以及原来的清浊分界保持不变。
+        strength = min(1., amount / .64) * min(1., (up - 4.5) / 3.)
+        shaped = _pitch(hz, center + up, up, strength, amount=.59, focus=.10, settle=.04,
+                        shift=-.50, radius=6, quiet=.32, future=3, reference=.48, target=259., limit=2.)
+        if shaped is hz:
+            return hz
+        # 大声报点时只退回额外抬高的部分，保留用户原来的高音。拐点随变调移动。
+        key_scale = 2. ** ((up - 14.) / 12.)
+        high = np.clip((hz / key_scale - 268.) / 78., 0., 1.)
+        return shaped - high * np.maximum(shaped - hz, 0.)
 
 
 class SpeechProfile(nn.Module):

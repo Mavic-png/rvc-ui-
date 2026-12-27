@@ -49,9 +49,10 @@ def device_error_message(exc, host, mic, output):
             if "ASIO" in interface:
                 reason = "ASIO 驱动拒绝当前采样率。请在驱动面板选择支持的采样率，再选择「使用设备采样率」。"
             else:
+                reason += "先保持当前接口，选择两端都支持的采样率后重试。若仍失败，可"
                 reason += (
                     "在「设备类型」改用 MME 试试。" if "WASAPI" in interface
-                    else "请改用 Windows WASAPI，取消勾选「独占 WASAPI 设备」。"
+                    else "改用 Windows WASAPI，取消勾选「独占 WASAPI 设备」。"
                 )
                 reason += "蓝牙耳麦的录音端可能固定在 16000 Hz。可改用电脑或 USB 麦克风，耳机只用来监听。"
     else:

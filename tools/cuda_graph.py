@@ -418,7 +418,7 @@ class _GraphCache:
             entry.destroy()
             self.eviction_count += 1
 
-    def run(self, key, function, inputs):
+    def run(self, key, function, inputs, *, allow_capture=True):
         signature = key + tuple(_tensor_signature(value) for value in inputs)
         entry = None
         prewarmed = False
@@ -429,6 +429,8 @@ class _GraphCache:
             entry = self.entries.get(signature)
             if entry is not None:
                 self.entries.move_to_end(signature)
+            elif not allow_capture:
+                self.fallback_count += 1
             elif self._staged:
                 # 仅新热切的模型使用。输入形状或解码参数变化时从头计数。
                 if signature != self._warm_signature:
@@ -459,6 +461,8 @@ class _GraphCache:
                     self.fallback_count += 1
                     return function(*inputs)
         if entry is None:
+            if not allow_capture:
+                return function(*inputs)
             try:
                 ps = self._get_pool_state(inputs[0].device)
                 entry = _CapturedCall(function, inputs, str(key), pool_state=ps, prewarmed=prewarmed)
@@ -515,7 +519,24 @@ def stage_cuda_graph_warmup(*owners):
     return _WARMUP_STEPS + 1
 
 
-def run_cuda_graph(owner, namespace, function, *inputs):
+def cuda_graph_warmup_room(owner, count, device):
+    """可选预热不能挤掉已有的常用图，也不占用热切换模型的分步预热。"""
+    cache = getattr(owner, "_rvc_cuda_graph_cache", None)
+    if cache is None or _disabled_reason is not None:
+        return False
+    with cache.lock:
+        if (cache._staged or cache.failures or len(cache.entries) + count > cache.max_entries
+                or cache.capture_count + count > cache.max_captures):
+            return False
+    # 仅在开流前查询一次。空闲显存不足 256 MiB 或旧运行库无法查询时保留普通解码。
+    try:
+        return torch.cuda.mem_get_info(device)[0] >= 256 * 1024**2
+    except (AttributeError, RuntimeError, TypeError):
+        return False
+
+
+def run_cuda_graph(owner, namespace, function, *inputs, allow_capture=True):
+    """allow_capture=False 时仅回放已有图，未命中直接计算，不在音频线程抓图。"""
     if (
         not inputs
         or _disabled_reason is not None
@@ -524,10 +545,12 @@ def run_cuda_graph(owner, namespace, function, *inputs):
         return function(*inputs)
     with _cache_attr_lock:
         cache = getattr(owner, "_rvc_cuda_graph_cache", None)
-        if cache is None:
+        if cache is None and allow_capture:
             cache = _GraphCache()
             setattr(owner, "_rvc_cuda_graph_cache", cache)
-    return cache.run((str(namespace),), function, tuple(inputs))
+    if cache is None:
+        return function(*inputs)
+    return cache.run((str(namespace),), function, tuple(inputs), allow_capture=allow_capture)
 
 
 def clear_cuda_graph_cache(owner):

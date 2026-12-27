@@ -25,7 +25,8 @@ import torch
 import torch.nn.functional as F
 from torchaudio.transforms import Resample
 
-from tools.cuda_graph import run_cuda_graph
+from tools.cuda_graph import cuda_graph_warmup_room, run_cuda_graph
+from tools.sustained_vowel import SustainedVowel
 from tools.voice_profile import SharedProfile, encode_linked_speech, load_profile
 
 
@@ -860,6 +861,7 @@ class FastRVC(rvc_for_realtime.RVC):
         self.naturalness = 0.0
         self.linked_speech = False
         self._speech_prefix = None
+        self._vowel = None
         self._f0_ema_semi = None
         self._conf_pitch_ref_semi = None
         self._conf_ref_stale_blocks = 0
@@ -905,7 +907,9 @@ class FastRVC(rvc_for_realtime.RVC):
         self.index_path = index_path or ""
         rate = float(index_rate or 0.0)
         expected_dim = 256 if getattr(self, "version", "v2") == "v1" else 768
+        self.index_mismatch = None
         if bundle is not None and bundle.dim != expected_dim:
+            self.index_mismatch = (expected_dim, bundle.dim)
             bundle = None
         if bundle is None or rate <= 0.0:
             self._index_bundle = None
@@ -1072,19 +1076,22 @@ class FastRVC(rvc_for_realtime.RVC):
                     out[i + 1] = float(2.0 ** (s2 / 12.0))
         return out
 
-    def get_f0_post(self, f0):
+    def _pitch_tensor(self, f0):
         if getattr(self, "f0_smooth", True) and not torch.is_tensor(f0):
             arr = np.asarray(f0, dtype=np.float32).reshape(-1)
             if arr.size >= 5:
                 f0 = self._clean_f0_spikes(arr)
-        # 直接内置标准 RVC Mel 量化，避免不同版本上游 infer/rtrvc.py 返回单张量或非二元组时解包崩溃
         if not torch.is_tensor(f0):
             pitchf = torch.from_numpy(np.asarray(f0, dtype=np.float32))
         else:
             pitchf = f0
         # 同一流中的 Mel 量化和解码会顺序读取。避免在此等 HuBERT 全部跑完。
         pitchf = pitchf.float().to(self.device, non_blocking=True).reshape(-1)
-        pitchf = torch.nan_to_num(pitchf, nan=0.0, posinf=0.0, neginf=0.0)
+        return torch.nan_to_num(pitchf, nan=0.0, posinf=0.0, neginf=0.0)
+
+    def get_f0_post(self, f0):
+        # 离散音高才需要 Mel 量化。连续基频只清理异常值并送到推理设备。
+        pitchf = self._pitch_tensor(f0)
         f0_mel = 1127.0 * torch.log(1.0 + torch.clamp(pitchf, min=0.0) / 700.0)
         f0_mel_min = float(getattr(self, "f0_mel_min", 1127.0 * math.log(1.0 + 50.0 / 700.0)))
         f0_mel_max = float(getattr(self, "f0_mel_max", 1127.0 * math.log(1.0 + 1100.0 / 700.0)))
@@ -1199,13 +1206,17 @@ class FastRVC(rvc_for_realtime.RVC):
         if profile is not None:
             continuous = profile.continuous(self, f0, float(f0_up_key))
             if continuous is not f0:
-                return self.get_f0_post(f0)[0], self.get_f0_post(continuous)[1]
+                return self.get_f0_post(f0)[0], self._pitch_tensor(continuous)
         return self.get_f0_post(f0)
 
     def active_speech_profile(self):
         # 外部检索库按通用 HuBERT 特征建索引。启用检索时保留通用路径。
         if getattr(self, "index_rate", 0.) > 0.:
             return None
+        # 直接跟随已有音调和自然度。手动关掉自然度或回到低移调时使用原校准。
+        realtime = getattr(self, "realtime_profile", None)
+        if realtime is not None and self.naturalness > .005 and self.f0_up_key > 4.5:
+            return realtime
         return getattr(self, "speech_profile", None)
 
     def get_f0_rmvpe(self, x, f0_up_key):
@@ -1241,7 +1252,7 @@ class FastRVC(rvc_for_realtime.RVC):
         frm_np = frm_t.cpu().numpy() if frm_t is not None else None
         return hidden_np, frm_np
 
-    def _decode_rmvpe(self, x, f0_up_key, hidden_np, frm_np, center_rate=0.12):
+    def _decode_rmvpe(self, x, f0_up_key, hidden_np, frm_np, center_rate=0.12, vowel_window=None):
         max_prob = np.max(hidden_np, axis=1)
         f0 = self.model_rmvpe.decode(hidden_np, thred=0.03)
         voiced_raw = f0 > 0.0
@@ -1255,6 +1266,11 @@ class FastRVC(rvc_for_realtime.RVC):
         if getattr(self, "preserve_unvoiced", True):
             f0 = self._release_quiet_tail_f0(f0, x, frm_precomputed=frm_np)
         self.last_f0_gated_frames = gated
+        if vowel_window is not None:
+            # pitch[3:-1] 写入缓存末端。只取与本次解码窗口重叠的帧，排除前瞻。
+            back, length = vowel_window
+            start = len(f0) - 1 - back
+            self._vowel.follow_pitch(f0[max(3, start):max(3, start + length)], f0_up_key)
         return self._finalize_f0(f0, f0_up_key, center_rate)
 
     def _build_noise_ring(self, inter_ch):
@@ -1339,6 +1355,7 @@ class FastRVC(rvc_for_realtime.RVC):
 
     def reset_speech_history(self):
         self._speech_prefix = None
+        self._vowel = None
 
     def _speech_history(self, input_wav, shift, skip_head, speech):
         """只在远端历史中跳过连续静音。近端、待输出区和真实前瞻均按原时钟推进。"""
@@ -1346,7 +1363,7 @@ class FastRVC(rvc_for_realtime.RVC):
         size, quiet_frames = 80, 48
         if (speech <= 0.0 or self.version != "v2" or self.if_f0 != 1
                 or skip_head < size + 120 or shift > quiet_frames):
-            self.reset_speech_history()
+            self._speech_prefix = None
             return input_wav, None
 
         # 此时音高缓存尚未左移。对应同一段历史的音高从原位置往后取 shift 帧。
@@ -1406,7 +1423,7 @@ class FastRVC(rvc_for_realtime.RVC):
     @torch.no_grad()
     def infer(
         self, input_wav, block_frame_16k, skip_head, return_length, f0method, lookahead_16k=0,
-        speech=0.0,
+        speech=0.0, vowel_input=None, prewarm_vowels=False,
     ):
         self.infer_count += 1
         p_len = input_wav.shape[0] // 160
@@ -1441,7 +1458,24 @@ class FastRVC(rvc_for_realtime.RVC):
         # 同一 CUDA 流异步提交 HuBERT，随后在 CPU 解码上面已取回的分布。
         # 不另建流、线程或排队的音频块。
         source, prefix = self._speech_history(input_wav, shift, skip_head, speech)
+        vowel_window = None
+        vowel_enabled = (
+            (vowel_input is not None or prewarm_vowels)
+            and prediction is not None and self.version in ("v1", "v2")
+            and self.index_rate <= 0 and formant_shift == 0 and 2 <= shift <= 30
+            and (self.speech_profile is None or isinstance(self.speech_profile, SharedProfile))
+        )
+        if vowel_enabled and vowel_input is not None:
+            if self._vowel is None:
+                self._vowel = SustainedVowel()
+            self._vowel.observe(*vowel_input)
+            source = self._vowel.content(source, skip_head)
+            if self.net_g._rvc_can_warp:
+                vowel_window = (p_len - skip_head, return_length)
+        else:
+            self._vowel = None
         feats = self.realtime_content(source, speech)
+        vowel_warp = False
         if self.if_f0 == 1:
             if prediction is not None:
                 # 相邻 RMVPE 窗口大量重叠。约 4 秒的声区中心只控制语调展宽的
@@ -1450,6 +1484,7 @@ class FastRVC(rvc_for_realtime.RVC):
                 pitch, pitchf = self._decode_rmvpe(
                     f0_input, f0_up_key - formant_shift, *prediction,
                     center_rate=0.12 + speech * (rate - 0.12),
+                    vowel_window=vowel_window,
                 )
             else:
                 pitch, pitchf = self._dispatch_get_f0(f0_input, f0_up_key - formant_shift, f0method)
@@ -1468,6 +1503,12 @@ class FastRVC(rvc_for_realtime.RVC):
                 cache_pitchf = torch.cat((continuous, cache_pitchf[continuous.numel():]))
             cache_pitch = cache_pitch[None]
             cache_pitchf = cache_pitchf[None] * (factor if warp else return_length2 / return_length)
+            if vowel_window is not None and self._vowel.ratio > 1.:
+                # 超高音在较低声区解码，再按原时间轴还原。只换本块的离散条件，
+                # 不改连续音高、音高缓存或用户的共振峰设置。
+                vowel_warp = warp = True
+                upp_res = round(upp * self._vowel.ratio)
+                cache_pitch = self.get_f0_post(cache_pitchf[0] * (upp / upp_res))[0][None]
 
         use_protect = bool(
             self.if_f0 == 1
@@ -1547,19 +1588,31 @@ class FastRVC(rvc_for_realtime.RVC):
                     # 旧版不支持按指定长度解码，保留原有固定起相。
                     phase.zero_()
                     next_phase.zero_()
-                infered_audio = run_cuda_graph(
-                    self.net_g,
-                    "rvc-hifi-f0-%s-%s-%s-%s-%s-%s-%s-%s" % (
-                        sh_v, rl_v, rl2_v, lpad_v, rpad_v, n_res_v, fp32_flag, warp,
-                    ),
-                    lambda ph, ln, co, ct, sp, nz, initial, inv, start: self.net_g.infer(
-                        ph, ln, co, ct, sp, sh_v, rl_v, rl2_v,
-                        noise_z=nz, dec_left_pad=lpad_v, dec_right_pad=rpad_v, n_res_override=n_res_v,
-                        phase=initial,
-                        inverse=(inv, start) if warp else None,
-                    )[0],
-                    feats_dec, p_len_tensor, cache_pitch, cache_pitchf, sid, noise_z, phase, inverse, origin,
-                )
+
+                def decode(frames, stretch, inv, start, capture):
+                    key = "rvc-hifi-f0-%s-%s-%s-%s-%s-%s-%s-%s" % (
+                        sh_v, rl_v, rl2_v, lpad_v, rpad_v, frames, fp32_flag, stretch,
+                    )
+                    return run_cuda_graph(
+                        self.net_g, key,
+                        lambda ph, ln, co, ct, sp, nz, initial, scale, offset: self.net_g.infer(
+                            ph, ln, co, ct, sp, sh_v, rl_v, rl2_v,
+                            noise_z=nz, dec_left_pad=lpad_v, dec_right_pad=rpad_v, n_res_override=frames,
+                            phase=initial, inverse=(scale, offset) if stretch else None,
+                        )[0],
+                        feats_dec, p_len_tensor, cache_pitch, cache_pitchf, sid, noise_z, phase, inv, start,
+                        allow_capture=capture,
+                    )
+
+                infered_audio = decode(n_res_v, warp, inverse, origin, not vowel_warp)
+                # 仅在开流前准备固定的三种长度，复用本次特征和共享显存池。
+                # 热换模型或用户限制缓存时，未命中直接计算，不在第一个高音时抓图。
+                if (prewarm_vowels and vowel_enabled and self.net_g._rvc_can_warp
+                        and cuda_graph_warmup_room(self.net_g, len(SustainedVowel.PITCH_RATIOS), self.device)):
+                    for ratio in SustainedVowel.PITCH_RATIOS:
+                        rate = round(upp * ratio)
+                        frames = (dec_len_v * rate + upp - 1) // upp + 1
+                        decode(frames, True, inverse.new_full((1,), upp / rate), inverse.new_zeros((1,)), True)
                 self._phase_anchor = next_phase
                 self._warp_offset = (offset + shift * upp_res) % upp if warp else 0
             else:

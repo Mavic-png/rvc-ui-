@@ -6,8 +6,6 @@ import subprocess
 import threading
 import time
 
-import numpy as np
-import soundfile as sf
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QColor, QPainter, QPainterPath
 from PySide6.QtWidgets import (
@@ -135,7 +133,7 @@ class OfflineConvertWorker(QThread):
         try:
             rvc, loaded_new = self._ensure_rvc()
             outputs = []
-            used_out_paths = set()
+            reserved = {os.path.normcase(os.path.abspath(src)) for src in self.files}
             n_files = max(1, len(self.files))
             for i, src in enumerate(self.files):
                 if self._cancel_ev.is_set():
@@ -160,25 +158,12 @@ class OfflineConvertWorker(QThread):
                     raise RuntimeError("已取消转换")
                 target_dir = self.out_dir if (self.out_dir and os.path.isdir(self.out_dir)) else os.path.dirname(src)
                 os.makedirs(target_dir, exist_ok=True)
-                out_path = os.path.join(target_dir, "%s_%s.wav" % (stem, self.model_tag))
-                out_key = os.path.normcase(os.path.abspath(out_path))
-                if out_key in used_out_paths:
-                    seq = 2
-                    while True:
-                        cand = os.path.join(target_dir, "%s_%s_%d.wav" % (stem, self.model_tag, seq))
-                        ckey = os.path.normcase(os.path.abspath(cand))
-                        if ckey not in used_out_paths:
-                            out_path = cand
-                            out_key = ckey
-                            break
-                        seq += 1
-                used_out_paths.add(out_key)
-                sf.write(out_path, out_wav, int(tgt_sr), subtype=self.subtype)
+                out_path = cal.save_offline_wav(
+                    target_dir, "%s_%s" % (stem, self.model_tag), out_wav, tgt_sr, self.subtype, reserved,
+                )
                 outputs.append(out_path)
-                # 保留最多 25 秒的轻量试听切片用于即时 AB 对比
-                max_s = int(tgt_sr * 25)
-                in_prev = cal._resample_np(in_wav, in_sr, tgt_sr)[:max_s]
-                out_prev = out_wav[:max_s]
+                in_prev, out_prev = cal.offline_previews(in_wav, in_sr, out_wav, tgt_sr)
+                del in_wav, out_wav
                 self.file_done.emit(i, out_path, in_prev, out_prev, int(tgt_sr))
             if self._cancel_ev.is_set():
                 raise RuntimeError("已取消转换")

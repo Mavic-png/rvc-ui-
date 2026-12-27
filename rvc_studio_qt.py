@@ -194,6 +194,7 @@ if RVC_DIR not in sys.path:
 if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 from tools.voice_presets import VOICE_PRESET_KEYS, preset_name, read_named_presets
+from tools.config_diagnostics import ConfigDiagnostics
 
 try:
     if os.path.isdir(RVC_DIR) and os.path.abspath(os.getcwd()) != os.path.abspath(RVC_DIR):
@@ -2626,6 +2627,42 @@ class EngineLoader(QThread):
             self.failed.emit("%s: %s" % (type(exc).__name__, exc))
 
 
+class _IndexRequest:
+    """同一路径加载期间只更新占比。工作线程只读普通 Python 状态，不访问控件。"""
+
+    def __init__(self, path, rate):
+        self.path = path
+        self._rate = rate
+        self._lock = threading.Lock()
+
+    def update(self, rate):
+        with self._lock:
+            if self._rate is None:  # 已取消或已完成
+                return False
+            self._rate = rate
+            return True
+
+    def latest_rate(self):
+        with self._lock:
+            self._last_read = self._rate
+            return self._rate
+
+    def run(self, engine):
+        try:
+            while True:
+                rate = self.latest_rate()
+                if rate is None:
+                    return True
+                ok = engine.hot_switch_index(self.path, rate, latest_rate=self.latest_rate)
+                # 最后一次取值到提交结束之间仍可能拖动滑块。复用已加载的索引补上最新值。
+                with self._lock:
+                    if not ok or self._rate is None or self._last_read == self._rate:
+                        self._rate = None
+                        return ok
+        finally:
+            self.update(None)
+
+
 class HotTaskWorker(QThread):
     done = Signal(bool, str)
 
@@ -2675,10 +2712,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.2.4")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.2.5")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.2.4"
+    APP_VERSION = "v3.2.5"
 
 
 _ORPHAN_STUDIO_WORKERS = []
@@ -2810,7 +2847,9 @@ class Studio(QMainWindow):
         self._starting = False
         self._hot_worker = None
         self._hot_busy = False
+        self._config_diagnostics = ConfigDiagnostics()
         self._hot_pending = None
+        self._index_request = None
         self._switching_model_ui = False
         self._live_workers = []
         self._pending_formant = None
@@ -2939,7 +2978,6 @@ class Studio(QMainWindow):
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(450)
         self._save_timer.timeout.connect(self._save_settings)
-        self._latest_index_rate = 0.0
         self.refresh_devices(scan_models=False)
         self._load_settings()
         self._sync_mini_meta()
@@ -3110,6 +3148,7 @@ class Studio(QMainWindow):
         self.engine_error.emit(str(message), bool(is_cuda))
 
     def _handle_engine_error(self, message, is_cuda):
+        self._cancel_index_request()
         self.running = False
         self._active_route = None
         self.status_timer.stop()
@@ -3121,6 +3160,7 @@ class Studio(QMainWindow):
         self._hot_pending = None
         self._apply_run_ui(False, "●  已停止")
         self.append_log("音频回调异常：%s" % message)
+        self._log_config_failure(message, cuda=is_cuda)
         crash_log = os.path.join(RVC_DIR, "logs", "realtime_crash.log")
         self.append_log("详细堆栈：%s" % crash_log)
         if is_cuda:
@@ -4117,12 +4157,15 @@ class Studio(QMainWindow):
         w.start()
 
     def _on_hot_task_done(self, ok, label):
-        self._hot_busy = False
         if ok and label == "切换模型" and self.running:
-            # 模型加载期间用户仍可切换咬字开关，提交后按界面最新值校正。
+            # 加载时仍可调整控件，按界面最新值校正。新增的索引任务也走下方队列。
             self._sync_clarity()
+            self._sync_loaded_index()
+        self._hot_busy = False
         if not ok and label:
             self.append_log("热切换失败：%s" % label)
+            if self.running:
+                self._log_config_failure(label, index=label.startswith("切换索引"))
         q = getattr(self, "_hot_queue", None)
         if q:
             fn, nxt_label, nxt_hint = q.pop(0)
@@ -4220,22 +4263,44 @@ class Studio(QMainWindow):
         set_widget_prop(badge, "state", "on" if active else "off")
         badge.setToolTip("已选定索引文件（检索占比 > 0 时生效）" if active else "未选择索引文件")
 
+    def _cancel_index_request(self):
+        if self._index_request is not None:
+            self._index_request.update(None)
+            self._index_request = None
+
+    def _queue_index(self, path, rate):
+        self._cancel_index_request()
+        self._index_request = request = _IndexRequest(path, rate if path else 0.0)
+        eng = self.engine
+        self._enqueue_hot_task(lambda: request.run(eng), "切换索引", "● 加载索引中…")
+
+    def _sync_loaded_index(self):
+        """启动或换模携带的占比快照可能已经过时。只校正同一模型的索引。"""
+        cfg = self.engine.cfg
+        if cfg.pth_path != self._abs_pth():
+            return
+        path = self._abs_index()
+        rate = self.sliders["index_rate"].value() / 100.0 if path else 0.0
+        if cfg.index_path == path and cfg.index_rate == rate:
+            return
+        bundle = getattr(self.engine.rvc, "_index_bundle", None)
+        if rate == 0 or (bundle is not None and bundle.path == path):
+            self.engine._apply_slider("index_rate", rate)
+            if cfg.index_path == path:
+                return
+        request = self._index_request
+        if request is None or request.path != path or not request.update(rate):
+            self._queue_index(path, rate)
+
     def _on_index_changed(self, idx_text, from_model_switch=False):
         if hasattr(self, "stat_index"):
             self.stat_index.setText("关闭" if idx_text in ("", "（不使用索引）") else "已启用")
         self._update_index_badge(idx_text=idx_text)
         if not from_model_switch and not getattr(self, "_preset_guard", False):
+            if self.running and self.engine is not None:
+                self._queue_index(self._abs_index(), self.sliders["index_rate"].value() / 100.0)
             self._remember_preset()
             self._save_settings()
-            if self.running and self.engine is not None:
-                idx_path = self._abs_index()
-                rate = self.sliders["index_rate"].value() / 100.0
-                eng = self.engine
-                self._enqueue_hot_task(
-                    lambda: eng.hot_switch_index(idx_path, rate),
-                    "切换索引",
-                    "● 加载索引中…",
-                )
 
     def _pick_index_for_model(self, name):
         preset = self.model_presets.get(name) if name else None
@@ -4251,6 +4316,8 @@ class Studio(QMainWindow):
     def _on_model_changed(self, name):
         old = getattr(self, "_current_model", "")
         switched = bool(old and old != name)
+        if switched:
+            self._cancel_index_request()
         if switched and not self._preset_guard:
             self._capture_preset(old)
         if old != name:
@@ -5495,8 +5562,10 @@ class Studio(QMainWindow):
             "轻度去齿音、柔化高频，不加混响。沿用当前模型、音调和降噪设置。\n"
             "仅本次会话有效，不写入预设或模型配置。重启客户端后默认关闭。"
         )
-        c1._head_layout.addWidget(self.chk_clarity)
-        c1._head_layout.addWidget(self.chk_singing_c)
+        # 保留已有预设及信号绑定，隐藏两项旧控件，不占用标题栏布局。
+        for option in (self.chk_clarity, self.chk_singing_c):
+            option.setParent(c1)
+            option.hide()
         c1._head_layout.addWidget(dialogue)
         c1._head_layout.addWidget(QLabel("音高算法"))
         c1._head_layout.addWidget(f0_bar)
@@ -5532,7 +5601,7 @@ class Studio(QMainWindow):
         self.chk_linked_speech.setToolTip(
             "停止变声后切换。用于带音高的 v2 模型，需开启真人自然度。\n"
             "仅调整实时对话的内容特征，不改变音调、前瞻和输出缓冲。\n"
-            "支持 CPU 和 CUDA。清唱 C、原声、离线转换和独立内容编码器不使用此功能。"
+            "支持 CPU 和 CUDA。仅处理实时对话，原声、离线转换和独立内容编码器保持原样。"
         )
         self.chk_linked_speech.toggled.connect(self._schedule_save_settings)
         linked_row.addWidget(self.chk_linked_speech)
@@ -5918,7 +5987,7 @@ class Studio(QMainWindow):
             undo.setEnabled(ready)
             undo.triggered.connect(self._undo_named_preset)
         save = menu.addAction("另存为…")
-        save.setToolTip("保存当前 9 个声线参数和清晰咬字 B，可跨模型使用")
+        save.setToolTip("保存当前声线参数，可跨模型使用")
         save.triggered.connect(self._save_named_preset)
         if self.named_presets:
             manage = _style_popup_menu(menu.addMenu("管理预设"))
@@ -5996,7 +6065,7 @@ class Studio(QMainWindow):
 
     def _on_singing_c_toggled(self, enabled):
         # 这是跨模型的会话开关。覆盖由引擎处理，不改动原有参数和预设。
-        self.lbl_singing_c.setVisible(enabled)
+        self.lbl_singing_c.setVisible(enabled and not self.chk_singing_c.isHidden())
         self.chk_linked_speech.setEnabled(not enabled and not self.running and not self._starting)
         if self.engine is not None:
             self.engine.singing_c_enabled = enabled
@@ -6192,8 +6261,6 @@ class Studio(QMainWindow):
             self._sync_latency_preset()
             self._on_output_mode_changed()
             return
-        if key == "index_rate":
-            self._latest_index_rate = raw / 100.0
         if not self.running:
             self._schedule_save_settings()
             return
@@ -6204,26 +6271,23 @@ class Studio(QMainWindow):
             self._schedule_save_settings()
             return
         if key == "index_rate":
-            self._index_rate_seq = getattr(self, "_index_rate_seq", 0) + 1
-            if raw > 0 and self.engine is not None:
+            path = self._abs_index()
+            if not path:
+                raw = 0  # 选了“不使用索引”，不能用正占比重新启用引擎中的旧路径。
+            rate = raw / 100.0
+            request = self._index_request
+            pending = request is not None and request.path == path and request.update(rate)
+            # 归零时还要立即下发给当前模型，无需等待后台文件读取完成。
+            if raw > 0:
+                if pending:
+                    self._schedule_save_settings()
+                    return
                 rvc_obj = getattr(self.engine, "rvc", None)
-                if rvc_obj is not None and getattr(rvc_obj, "_index_bundle", None) is None:
-                    idx_path = self._abs_index()
-                    if idx_path and os.path.isfile(idx_path):
-                        eng = self.engine
-                        my_seq = self._index_rate_seq
-                        def _load_idx(p=idx_path, s=my_seq):
-                            cur_rate = float(getattr(self, "_latest_index_rate", 0.0))
-                            if getattr(self, "_index_rate_seq", 0) != s and cur_rate <= 0.0:
-                                return False
-                            return eng.hot_switch_index(p, cur_rate)
-                        self._enqueue_hot_task(
-                            _load_idx,
-                            "加载索引",
-                            "● 加载索引中…",
-                        )
-                        self._schedule_save_settings()
-                        return
+                bundle = getattr(rvc_obj, "_index_bundle", None)
+                if rvc_obj is not None and (bundle is None or bundle.path != path):
+                    self._queue_index(path, rate)
+                    self._schedule_save_settings()
+                    return
         scale = {"formant": 100.0, "index_rate": 100.0, "rms_mix_rate": 100.0,
                  "protect": 100.0, "deess": 100.0}.get(key)
         if scale:
@@ -6822,6 +6886,10 @@ class Studio(QMainWindow):
     def _ensure_engine(self):
         return self.engine
 
+    def _log_config_failure(self, message, **flags):
+        for hint in self._config_diagnostics.failure(message, **flags):
+            self.append_log(hint)
+
     def append_log(self, message):
         text = str(message).strip()
         self.log_view.appendPlainText(text)
@@ -7200,6 +7268,7 @@ class Studio(QMainWindow):
         if hasattr(self, "lbl_dev_restart"):
             self.lbl_dev_restart.setVisible(False)
         self._save_settings()
+        self._config_diagnostics = ConfigDiagnostics()
         self.append_log("加载模型 %s …" % os.path.basename(values["pth_path"]))
         self.btn_start.setEnabled(False)
         self.btn_start.setText("正在启动…")
@@ -7222,6 +7291,7 @@ class Studio(QMainWindow):
         self._starting = False
         self._routing_card.setEnabled(True)
         self.running = True
+        self._sync_loaded_index()
         if self._active_route and self._active_route[0].strip().upper() != "ASIO":
             self.refresh_devices(scan_models=False, reinit=False)
         self.lbl_sr.setText("实际采样率: %d Hz" % self.engine.cfg.samplerate)
@@ -7253,12 +7323,14 @@ class Studio(QMainWindow):
         self._active_route = None
         self._apply_run_ui(False, "● 启动失败")
         self.append_log("启动失败：%s" % message)
+        self._log_config_failure(message)
         if device:
             self.refresh_devices(scan_models=False, reinit=False)
             self._switch_page(2)
         QMessageBox.warning(self, "音频设备启动失败" if device else "启动失败", message)
 
     def stop_engine(self):
+        self._cancel_index_request()
         if self.engine is not None:
             try:
                 self.engine.stop_stream()
@@ -7342,6 +7414,8 @@ class Studio(QMainWindow):
         except Exception:
             return
         if st["running"]:
+            for hint in self._config_diagnostics.poll(st, loading=self._hot_busy):
+                self.append_log(hint)
             self._last_delay_ms = int(st["delay_ms"])
             ov = int(st.get("overflows", 0))
             uf = int(st.get("underflows", 0))

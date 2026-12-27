@@ -1,8 +1,12 @@
 # -*- coding: utf-8 -*-
+import json
 import os
 from pathlib import Path
+import shutil
+import stat
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 import zipfile
@@ -47,6 +51,83 @@ class TestVoicePresets(unittest.TestCase):
                "C": {"formant": -600, "clarity": False}}
         self.assertEqual(read_named_presets(raw, limits),
                          {"A": {"pitch": 8}, "C": {"formant": -600, "clarity": False}})
+
+
+class TestBackupRetention(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.app = Path(tmp.name)
+        self.root = self.app / "backups"
+        for rel in (*updater.REQUIRED_CORE_FILES, "tools/updater.py"):
+            path = self.app / rel
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("x = 1\n", encoding="utf-8")
+        with mock.patch.object(updater.shutil, "rmtree") as remove:
+            directory, self.meta = updater.create_backup(self.app)
+            remove.assert_not_called()
+        self.backup = Path(directory)
+
+    def _prune(self, keep=0, protect_name=None):
+        # 只核对清理候选，实际不删除。退出测试后由 TemporaryDirectory 回收临时文件。
+        with mock.patch.object(updater.shutil, "rmtree") as remove:
+            updater._prune_backups(self.root, keep=keep, protect_name=protect_name)
+        return remove
+
+    def _copy(self, suffix, **changes):
+        dest = self.root / (self.backup.name + "_" + str(suffix))
+        shutil.copytree(self.backup, dest)
+        meta = dict(self.meta, name=dest.name)
+        meta.update(changes)
+        (dest / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        return dest
+
+    def test_prune_counts_only_auto_backups_and_keeps_protected_with_numeric_suffix(self):
+        older = self._copy(9)
+        self._copy(10)
+        personal = self._copy("personal")
+        (personal / "notes.txt").write_text("keep", encoding="utf-8")
+        remove = self._prune(keep=2, protect_name=self.backup.name)
+        remove.assert_called_once_with(str(older), ignore_errors=True)
+
+    def test_legacy_is_restorable_but_never_pruned(self):
+        legacy = dict(self.meta)
+        legacy.pop("format")
+        (self.backup / "meta.json").write_text(json.dumps(legacy), encoding="utf-8")
+        self._prune().assert_not_called()
+        self.assertEqual(updater.list_backups(self.app)[0]["name"], self.backup.name)
+        restored = updater.restore_backup(self.app, self.backup.name)
+        self.assertEqual(restored["applied"], self.meta["files"])
+
+    def test_prune_rejects_malformed_unmanaged_and_modified_directories(self):
+        self._copy("manual")
+        self._copy(1, format="other")
+        self._copy(2, name="wrong")
+        self._copy(3, created_at="2000-01-01 00:00:00")
+        self._copy(4, files=["../rvc_engine.py"])
+        self._copy(5, files=[None])
+        (self._copy(6) / "meta.json").write_text("{", encoding="utf-8")
+        (self._copy(7) / "tools" / "notes.txt").write_text("keep", encoding="utf-8")
+        (self._copy(8) / "empty").mkdir()
+        self._copy(9, files=self.meta["files"] + ["tools/launcher.py"])
+        self._prune(protect_name=self.backup.name).assert_not_called()
+
+    def test_prune_skips_links_and_windows_junctions_without_following_them(self):
+        real_lstat = os.lstat
+        for path in (self.root, self.backup, self.backup / "meta.json",
+                     self.backup / "tools", self.backup / "tools" / "updater.py"):
+            for symlink in (True, False):
+                def fake_lstat(entry):
+                    info = real_lstat(entry)
+                    if Path(entry) != path:
+                        return info
+                    if symlink:
+                        return SimpleNamespace(st_mode=stat.S_IFLNK)
+                    return SimpleNamespace(st_mode=info.st_mode,
+                                           st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+                with self.subTest(path=path, symlink=symlink), mock.patch.object(os, "lstat", fake_lstat):
+                    self._prune().assert_not_called()
 
 
 class TestUpdaterAndIo(unittest.TestCase):

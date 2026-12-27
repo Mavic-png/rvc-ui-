@@ -87,6 +87,29 @@ class TestCalibrationStore(unittest.TestCase):
 
 
 class TestFxAndDsp(unittest.TestCase):
+    def test_output_preview_keeps_live_filter_state_and_meters(self):
+        rack, ref = FxRack(48000), FxRack(48000)
+        state = default_rack_state()
+        state["order"] = ["rvc_core", "deesser", "eq", "limiter"]
+        for mid in state["order"][1:]:
+            state["modules"][mid]["enabled"] = True
+        state["modules"]["eq"]["presence_db"] = 3.
+        rng = np.random.default_rng(1920)
+        x = rng.normal(0, .08, 1920).astype(np.float32)
+        tail = rng.normal(0, .6, 1024).astype(np.float32)
+        for fx in (rack, ref):
+            fx.set_state(state)
+            fx.process_post(x)
+        before = rack.get_meters()
+        expected = ref.process_post(tail)
+        for _ in range(2):
+            np.testing.assert_array_equal(rack.preview_post(tail), expected)
+            self.assertEqual(rack.get_meters(), before)
+        np.testing.assert_array_equal(rack.process_post(tail), expected)
+        np.testing.assert_array_equal(rack.process_post(x), ref.process_post(x))
+        rack.update_module("reverb", auto_mount=True, enabled=True)
+        self.assertIsNone(rack.preview_post(tail))
+
     def test_singing_tone_streaming_matches_continuous_and_resets(self):
         from tools.fx_rack import SingingTone
         for sr in (16000, 40000, 44100, 48000):

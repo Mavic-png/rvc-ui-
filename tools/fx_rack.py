@@ -1347,3 +1347,18 @@ class FxRack:
             if not self._state["master_enabled"] or not self._post_ids:
                 return x
             return self._run_chain(x1, self._post_ids, int(sr or self.sr))
+
+    def preview_post(self, x, sr=None):
+        """试算下一段已变声的重叠区，不能推进主链滤波状态或电平表。"""
+        with self._lock:
+            if not self._state["master_enabled"]:
+                return x
+            mods = self._state["modules"]
+            active = [mid for mid in self._post_ids if mods[mid].get("enabled", False)]
+            # 这三种节点每次都替换状态数组。带可写延迟线等其他效果不复制也不绕开。
+            if any(mid not in ("deesser", "eq", "limiter") for mid in active):
+                return None
+            y = np.asarray(x, dtype=np.float64)
+            for mid in active:
+                y = copy.copy(self._nodes[mid]).process(y, mods[mid], int(sr or self.sr))
+            return y.astype(np.float32, copy=False)
