@@ -7,7 +7,7 @@ from pathlib import Path
 import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -133,6 +133,18 @@ class TestIndexLatest(unittest.TestCase):
         self.assertEqual(self.eng.rvc.index_rate, 0.8)
         self.load.assert_called_once()
         self.assertFalse(self.tasks)
+
+    def test_missing_or_empty_index_is_not_a_successful_disable(self):
+        self.load.side_effect = None
+        self.load.return_value = None
+        for exists in (False, True):
+            with self.subTest(exists=exists), patch.object(self.ns["os"].path, "isfile", return_value=exists):
+                self.assertFalse(self.eng.hot_switch_index("a.index", .4))
+                self.assertEqual(self.eng.rvc.index_backend, "none")
+                self.assertIn("索引未启用", self.eng._log.call_args.args[0])
+                self.assertTrue(self.eng.hot_switch_index("a.index", 0.))
+                self.assertTrue(self.eng.hot_switch_index("", .4))
+        self.load.assert_called_once()
 
     def test_zero_becomes_positive_before_commit(self):
         values = iter([0.0])

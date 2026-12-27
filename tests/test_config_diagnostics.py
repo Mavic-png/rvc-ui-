@@ -84,6 +84,12 @@ class TestConfigDiagnostics(unittest.TestCase):
         msg, = self.poll(route_epoch=2, app=1)
         self.assertIn("样本不足", msg)
 
+    def test_device_incident_does_not_follow_the_previous_route(self):
+        self.poll(route_epoch=1, blocks=120, device=1)
+        self.poll(route_epoch=2)
+        msg, = self.poll(blocks=150, app=1)
+        self.assertIn("小幅上调", msg)
+
     def test_index_loading_disabled_and_recovery(self):
         self.assertEqual(self.poll(index_requested=True, loading=True), [])
         self.now += 15

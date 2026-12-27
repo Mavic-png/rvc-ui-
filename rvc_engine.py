@@ -2391,6 +2391,9 @@ class VoiceEngine:
                 expected_dim, bundle.dim, os.path.basename(index_path),
             )
             return False
+        if index_path and rate > 0 and applied_be == "none":
+            self._log("索引未启用，请检查文件是否存在且包含有效数据：%s", os.path.basename(index_path))
+            return False
         tag = "关闭"
         if applied_be != "none" and rate > 0:
             be = "GPU FP16" if applied_be == "gpu_fp16" else "CPU FAISS"

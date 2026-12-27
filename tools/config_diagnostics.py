@@ -34,8 +34,8 @@ class ConfigDiagnostics:
         if cuda or re.search(r"\bTDR\b|CUDA (?:error|out of memory|driver|failure)|"
                              r"(?:cudnn|cublas)_status_|device-side assert", message, re.I):
             return self._hint(
-                "显卡", "检测到 CUDA 或驱动故障。检查 CUDA Graph 是否已关闭，完全退出后重启并复测。"
-                "如仍报错，检查显存占用与显卡驱动，确认本次运行不再出现同类错误。",
+                "显卡", "检测到 CUDA 或驱动故障。可先临时关闭 CUDA Graph，完全退出变声器后重启复测。"
+                "如仍报错，检查显存占用，必要时更新显卡驱动，确认新会话不再出现同类错误。",
             )
         if re.search(r"-9997\b|invalid sample rate|没有共同支持的音频格式|没有共同采样率|"
                      r"拒绝当前采样率|非法采样率", message, re.I):
@@ -81,6 +81,7 @@ class ConfigDiagnostics:
             return []
         if config != prev[4]:
             self._window_start = blocks
+            self._last_device_block = None
         da, dd = app - prev[2], device - prev[3]
         if dd:
             self._last_device_block = blocks
