@@ -867,6 +867,19 @@ class TestAsioEngine(unittest.TestCase):
             self.assertEqual(delta(quiet, 12, 8, []), 0)
             self.assertEqual(delta(quiet, 19, 0, busy), hop)
 
+    def test_worker_uses_pointer_sized_current_thread_handle(self):
+        import ctypes
+        from ctypes.wintypes import HANDLE
+        handle = ctypes.c_void_p(-2).value
+        self.eng._running = False
+        with patch("rvc_engine.sys.platform", "win32"), patch("ctypes.WinDLL", create=True) as dll:
+            kernel = dll.return_value
+            kernel.GetCurrentThread.return_value = handle
+            self.eng._prepare_worker()
+            self.assertIs(kernel.GetCurrentThread.restype, HANDLE)
+            self.assertEqual(kernel.SetThreadPriority.argtypes, (HANDLE, ctypes.c_int))
+            kernel.SetThreadPriority.assert_called_once_with(handle, 1)
+
     def test_gpu_priority_only_restores_its_own_change(self):
         from rvc_engine import _WindowsGpuPriority
         for initial, final, changes in ((2, 3, [3, 2]), (3, 3, []), (4, 4, []), (2, 4, [3])):

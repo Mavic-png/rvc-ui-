@@ -3431,9 +3431,15 @@ class VoiceEngine:
             if sys.platform == "win32":
                 import ctypes
 
-                ctypes.windll.kernel32.SetThreadPriority(
-                    ctypes.windll.kernel32.GetCurrentThread(), 1
-                )
+                from ctypes.wintypes import BOOL, HANDLE
+
+                # 线程伪句柄与指针等宽。默认 c_int 会在 64 位 Windows 上截断句柄。
+                kernel = ctypes.WinDLL("kernel32")
+                kernel.GetCurrentThread.argtypes = ()
+                kernel.GetCurrentThread.restype = HANDLE
+                kernel.SetThreadPriority.argtypes = (HANDLE, ctypes.c_int)
+                kernel.SetThreadPriority.restype = BOOL
+                kernel.SetThreadPriority(kernel.GetCurrentThread(), 1)
         except Exception:
             pass
         try:
