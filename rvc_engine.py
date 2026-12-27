@@ -850,6 +850,8 @@ class VoiceEngine:
 
     def reset_stats(self):
         with self._lat_lock:
+            self._stats_epoch = getattr(self, "_stats_epoch", 0) + 1
+            self._blocks_seen = 0
             self._lat_cb.clear()
             self._lat_infer.clear()
             self._lat_period.clear()
@@ -859,16 +861,18 @@ class VoiceEngine:
             self.stat_output_repaired_frames = 0
             self._last_cb_at = 0.0
 
-    def stats_snapshot(self):
+    def stats_snapshot(self, *, include_timings=False):
         with self._lat_lock:
             cb = list(self._lat_cb)
+            epoch = self._stats_epoch
+            blocks_seen = self._blocks_seen
             infer = list(self._lat_infer)
             period = list(self._lat_period)
             overflows = int(self.stat_overflows)
             underflows = int(self.stat_underflows)
             output_underruns = int(self.stat_output_underruns)
             repaired = int(self.stat_output_repaired_frames)
-        return {
+        result = {
             "cb_avg_ms": round(sum(cb) / len(cb), 1) if cb else 0.0,
             "cb_p95_ms": round(self._pct(cb, 0.95), 1),
             "cb_p99_ms": round(self._pct(cb, 0.99), 1),
@@ -882,6 +886,9 @@ class VoiceEngine:
             "output_underruns": output_underruns,
             "output_repaired_frames": repaired,
         }
+        if include_timings:
+            result.update(stats_epoch=epoch, blocks_seen=blocks_seen, recent_block_ms=cb)
+        return result
 
     def _use_ai_input_nr(self, fn=None):
         use_fn = self.function if fn is None else fn
@@ -1098,6 +1105,9 @@ class VoiceEngine:
             "cuda_faulted": bool(self.cuda_faulted),
             "error": self.last_error,
             "index_backend": getattr(rvc, "index_backend", "none") if rvc is not None else "none",
+            "index_requested": bool(self.function == "vc" and self.cfg.index_path and self.cfg.index_rate > 0),
+            "index_mismatch": getattr(rvc, "index_mismatch", None),
+            "route_epoch": (self._capture_epoch, self.function, id(rvc)),
             "ai_nr_active": self._use_ai_input_nr(),
             "vocoder_fp32": bool(getattr(rvc, "vocoder_fp32", False)) if rvc is not None else False,
             "full_fp32": bool(getattr(rvc, "full_fp32", False)) if rvc is not None else False,
@@ -1106,7 +1116,7 @@ class VoiceEngine:
             "device": str(getattr(self.rvc_config, "device", "cpu")),
             "fx_meters": self.fx_rack.get_meters() if getattr(self, "fx_rack", None) is not None else {},
             "device_label": self._describe_device(getattr(self.rvc_config, "device", "cpu")),
-            **self.stats_snapshot(),
+            **self.stats_snapshot(include_timings=True),
         }
 
     def get_scope(self):
@@ -4212,6 +4222,7 @@ class VoiceEngine:
             self.stat_infer = int(infer_ms)
             with self._lat_lock:
                 self._lat_cb.append(elapsed * 1000.0)
+                self._blocks_seen += 1
                 self._lat_infer.append(infer_ms)
 
 

@@ -1021,6 +1021,27 @@ class TestAsioEngine(unittest.TestCase):
                 torch.testing.assert_close(e.sola_buffer, overlap, atol=0, rtol=0)
                 torch.testing.assert_close(e.input_wav_res, res, atol=1e-6, rtol=1e-5)
 
+    def test_diagnostic_snapshot_is_bounded_detached_and_session_scoped(self):
+        e = self.eng
+        e._running = True
+        try:
+            with patch("rvc_engine.time.perf_counter", return_value=1.0):
+                for _ in range(605):
+                    e._record_block_time(.97, 13.)
+            old = e.status()
+            self.assertEqual(old["blocks_seen"], 605)
+            self.assertEqual(len(old["recent_block_ms"]), 600)
+            self.assertNotIn("recent_block_ms", e.stats_snapshot())
+            old["recent_block_ms"].clear()
+            self.assertEqual(e.stats_snapshot()["cb_p99_ms"], 30.)
+            e.reset_stats()
+            new = e.status()
+            self.assertNotEqual(new["stats_epoch"], old["stats_epoch"])
+            self.assertEqual(new["blocks_seen"], 0)
+            self.assertEqual(new["recent_block_ms"], [])
+        finally:
+            e._running = False
+
     def test_hardware_and_output_ring_underflows_are_distinguishable(self):
         e = self.eng
         e.cfg.samplerate = 48000

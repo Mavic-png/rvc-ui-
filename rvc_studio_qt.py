@@ -194,6 +194,7 @@ if RVC_DIR not in sys.path:
 if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 from tools.voice_presets import VOICE_PRESET_KEYS, preset_name, read_named_presets
+from tools.config_diagnostics import ConfigDiagnostics
 
 try:
     if os.path.isdir(RVC_DIR) and os.path.abspath(os.getcwd()) != os.path.abspath(RVC_DIR):
@@ -2846,6 +2847,7 @@ class Studio(QMainWindow):
         self._starting = False
         self._hot_worker = None
         self._hot_busy = False
+        self._config_diagnostics = ConfigDiagnostics()
         self._hot_pending = None
         self._index_request = None
         self._switching_model_ui = False
@@ -3158,6 +3160,7 @@ class Studio(QMainWindow):
         self._hot_pending = None
         self._apply_run_ui(False, "●  已停止")
         self.append_log("音频回调异常：%s" % message)
+        self._log_config_failure(message, cuda=is_cuda)
         crash_log = os.path.join(RVC_DIR, "logs", "realtime_crash.log")
         self.append_log("详细堆栈：%s" % crash_log)
         if is_cuda:
@@ -4161,6 +4164,8 @@ class Studio(QMainWindow):
         self._hot_busy = False
         if not ok and label:
             self.append_log("热切换失败：%s" % label)
+            if self.running:
+                self._log_config_failure(label, index=label.startswith("切换索引"))
         q = getattr(self, "_hot_queue", None)
         if q:
             fn, nxt_label, nxt_hint = q.pop(0)
@@ -6879,6 +6884,10 @@ class Studio(QMainWindow):
     def _ensure_engine(self):
         return self.engine
 
+    def _log_config_failure(self, message, **flags):
+        for hint in self._config_diagnostics.failure(message, **flags):
+            self.append_log(hint)
+
     def append_log(self, message):
         text = str(message).strip()
         self.log_view.appendPlainText(text)
@@ -7257,6 +7266,7 @@ class Studio(QMainWindow):
         if hasattr(self, "lbl_dev_restart"):
             self.lbl_dev_restart.setVisible(False)
         self._save_settings()
+        self._config_diagnostics = ConfigDiagnostics()
         self.append_log("加载模型 %s …" % os.path.basename(values["pth_path"]))
         self.btn_start.setEnabled(False)
         self.btn_start.setText("正在启动…")
@@ -7311,6 +7321,7 @@ class Studio(QMainWindow):
         self._active_route = None
         self._apply_run_ui(False, "● 启动失败")
         self.append_log("启动失败：%s" % message)
+        self._log_config_failure(message)
         if device:
             self.refresh_devices(scan_models=False, reinit=False)
             self._switch_page(2)
@@ -7401,6 +7412,8 @@ class Studio(QMainWindow):
         except Exception:
             return
         if st["running"]:
+            for hint in self._config_diagnostics.poll(st, loading=self._hot_busy):
+                self.append_log(hint)
             self._last_delay_ms = int(st["delay_ms"])
             ov = int(st.get("overflows", 0))
             uf = int(st.get("underflows", 0))

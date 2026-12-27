@@ -905,7 +905,9 @@ class FastRVC(rvc_for_realtime.RVC):
         self.index_path = index_path or ""
         rate = float(index_rate or 0.0)
         expected_dim = 256 if getattr(self, "version", "v2") == "v1" else 768
+        self.index_mismatch = None
         if bundle is not None and bundle.dim != expected_dim:
+            self.index_mismatch = (expected_dim, bundle.dim)
             bundle = None
         if bundle is None or rate <= 0.0:
             self._index_bundle = None
