@@ -3094,6 +3094,7 @@ class VoiceEngine:
                 self.cfg.f0method,
                 lookahead_16k=self.lookahead_frame_16k,
                 speech=speech,
+                prewarm_vowels=not self.cfg.I_noise_reduce or self._use_ai_input_nr(),
             )
             if self.resampler2 is not None:
                 inferred = run_cuda_graph(

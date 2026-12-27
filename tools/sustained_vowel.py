@@ -11,6 +11,7 @@ class SustainedVowel:
     _BANDS = (65, 485, 810, 1250, 1650, 2070, 2540, 3190, 4210, 5200, 6800)
     _RAMP_START = .68
     _RAMP_END = 1.12
+    PITCH_RATIOS = (1.125, 1.25, 1.375)
 
     def __init__(self):
         self._frame = None
@@ -78,6 +79,6 @@ class SustainedVowel:
         # 大分块在换字时及时退出，防止把上个元音的处理带到后面数百毫秒。
         step = .125 * max(1, min(3, round(self._block_seconds / .06)))
         if high:
-            self.ratio = min(1.375, self.ratio + step)
+            self.ratio = min(self.PITCH_RATIOS[-1], self.ratio + step)
         else:
             self.ratio = max(1., self.ratio - step)

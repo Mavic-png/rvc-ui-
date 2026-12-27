@@ -1566,7 +1566,8 @@ class TestEngineAndCuda(unittest.TestCase):
         pitches = []
 
         def decode(ph, ln, co, ct, sid, head, length, length2, **kw):
-            pitches.append((co[0, head].item(), ct[0, head].item(), kw["inverse"] is not None))
+            pitches.append((co[0, head].item(), ct[0, head].item(), kw["inverse"] is not None,
+                            kw["n_res_override"]))
             return (torch.zeros(1, 1, kw["n_res_override"] * 400),)
 
         r.net_g = SimpleNamespace(_rvc_can_warp=True, infer=decode)
@@ -1574,6 +1575,10 @@ class TestEngineAndCuda(unittest.TestCase):
             r.version = version
             r.reset_speech_history()
             args = (wave, 960, 200, 12, "rmvpe")
+            with patch("tools.fast_rtrvc.cuda_graph_warmup_room", return_value=True):
+                r.infer(*args, lookahead_16k=960, prewarm_vowels=True)
+            self.assertEqual([p[3] for p in pitches[-4:]], [20, 24, 26, 29])
+            self.assertIsNone(r._vowel)
             for i in range(22):
                 out = r.infer(*args, lookahead_16k=960, vowel_input=(dry, 16000))
                 self.assertEqual(out.shape, (4800,))
@@ -2489,6 +2494,37 @@ class TestEngineAndCuda(unittest.TestCase):
         finally:
             clear_cuda_graph_cache(owner)
 
+    def test_replay_only_miss_never_creates_or_evicts_a_graph(self):
+        from tools import cuda_graph as cg
+        owner, x = SimpleNamespace(), torch.ones(16)
+        with patch.object(cg, "cuda_graph_enabled", return_value=True), \
+                patch.object(cg, "_disabled_reason", None), patch.object(cg, "_CapturedCall") as capture:
+            def submit():
+                out = cg.run_cuda_graph(owner, "optional", lambda t: t + 3, x, allow_capture=False)
+                torch.testing.assert_close(out, x + 3)
+
+            submit()
+            self.assertFalse(hasattr(owner, "_rvc_cuda_graph_cache"))
+            cg.stage_cuda_graph_warmup(owner)
+            cache = owner._rvc_cuda_graph_cache
+            self.assertFalse(cg.cuda_graph_warmup_room(owner, 3, "cuda:0"))
+            submit()
+            self.assertEqual(cache._warm_count, 0)
+            cache._staged = False
+            with patch.dict(os.environ, {cg.MAX_CACHE_ENV: "4", cg.MAX_CAPTURES_ENV: "4"}), \
+                    patch.object(torch.cuda, "mem_get_info", create=True) as memory:
+                cache.entries[("other",)] = Mock()
+                memory.return_value = (64 << 20, 2 << 30)
+                self.assertFalse(cg.cuda_graph_warmup_room(owner, 3, "cuda:0"))
+                memory.return_value = (1 << 30, 2 << 30)
+                self.assertTrue(cg.cuda_graph_warmup_room(owner, 3, "cuda:0"))
+                self.assertFalse(cg.cuda_graph_warmup_room(owner, 4, "cuda:0"))
+                cache.capture_count = 2
+                self.assertFalse(cg.cuda_graph_warmup_room(owner, 3, "cuda:0"))
+                submit()
+                self.assertEqual(list(cache.entries), [("other",)])
+            capture.assert_not_called()
+
     def test_cuda_graph_shared_pool_and_cleanup(self):
         if not torch.cuda.is_available():
             self.skipTest("CUDA unavailable")
@@ -2500,7 +2536,7 @@ class TestEngineAndCuda(unittest.TestCase):
         x2 = torch.randn(1, 48, device="cuda:0")
         y1 = run_cuda_graph(owner, "ns-1", lambda v: v * 2.0 + 1.0, x1)
         y2 = run_cuda_graph(owner, "ns-2", lambda v: v * 3.0 - 0.5, x2)
-        y1b = run_cuda_graph(owner, "ns-1", lambda v: v * 2.0 + 1.0, x1)
+        y1b = run_cuda_graph(owner, "ns-1", lambda v: v * 2.0 + 1.0, x1, allow_capture=False)
         self.assertTrue(torch.allclose(y1, x1 * 2.0 + 1.0))
         self.assertTrue(torch.allclose(y1b, x1 * 2.0 + 1.0))
         self.assertTrue(torch.allclose(y2, x2 * 3.0 - 0.5))

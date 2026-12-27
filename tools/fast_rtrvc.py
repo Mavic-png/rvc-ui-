@@ -25,7 +25,7 @@ import torch
 import torch.nn.functional as F
 from torchaudio.transforms import Resample
 
-from tools.cuda_graph import run_cuda_graph
+from tools.cuda_graph import cuda_graph_warmup_room, run_cuda_graph
 from tools.sustained_vowel import SustainedVowel
 from tools.voice_profile import SharedProfile, encode_linked_speech, load_profile
 
@@ -1423,7 +1423,7 @@ class FastRVC(rvc_for_realtime.RVC):
     @torch.no_grad()
     def infer(
         self, input_wav, block_frame_16k, skip_head, return_length, f0method, lookahead_16k=0,
-        speech=0.0, vowel_input=None,
+        speech=0.0, vowel_input=None, prewarm_vowels=False,
     ):
         self.infer_count += 1
         p_len = input_wav.shape[0] // 160
@@ -1459,9 +1459,13 @@ class FastRVC(rvc_for_realtime.RVC):
         # 不另建流、线程或排队的音频块。
         source, prefix = self._speech_history(input_wav, shift, skip_head, speech)
         vowel_window = None
-        if (vowel_input is not None and prediction is not None and self.version in ("v1", "v2")
-                and self.index_rate <= 0 and formant_shift == 0 and 2 <= shift <= 30
-                and (self.speech_profile is None or isinstance(self.speech_profile, SharedProfile))):
+        vowel_enabled = (
+            (vowel_input is not None or prewarm_vowels)
+            and prediction is not None and self.version in ("v1", "v2")
+            and self.index_rate <= 0 and formant_shift == 0 and 2 <= shift <= 30
+            and (self.speech_profile is None or isinstance(self.speech_profile, SharedProfile))
+        )
+        if vowel_enabled and vowel_input is not None:
             if self._vowel is None:
                 self._vowel = SustainedVowel()
             self._vowel.observe(*vowel_input)
@@ -1584,23 +1588,31 @@ class FastRVC(rvc_for_realtime.RVC):
                     # 旧版不支持按指定长度解码，保留原有固定起相。
                     phase.zero_()
                     next_phase.zero_()
-                def decode(ph, ln, co, ct, sp, nz, initial, inv, start):
-                    return self.net_g.infer(
-                        ph, ln, co, ct, sp, sh_v, rl_v, rl2_v,
-                        noise_z=nz, dec_left_pad=lpad_v, dec_right_pad=rpad_v, n_res_override=n_res_v,
-                        phase=initial,
-                        inverse=(inv, start) if warp else None,
-                    )[0]
 
-                args = (feats_dec, p_len_tensor, cache_pitch, cache_pitchf, sid, noise_z, phase, inverse, origin)
-                if vowel_warp:
-                    # 短暂变化的解码长度不在实时线程抓图，避免首个高音阻塞已有图。
-                    infered_audio = decode(*args)
-                else:
+                def decode(frames, stretch, inv, start, capture):
                     key = "rvc-hifi-f0-%s-%s-%s-%s-%s-%s-%s-%s" % (
-                        sh_v, rl_v, rl2_v, lpad_v, rpad_v, n_res_v, fp32_flag, warp,
+                        sh_v, rl_v, rl2_v, lpad_v, rpad_v, frames, fp32_flag, stretch,
                     )
-                    infered_audio = run_cuda_graph(self.net_g, key, decode, *args)
+                    return run_cuda_graph(
+                        self.net_g, key,
+                        lambda ph, ln, co, ct, sp, nz, initial, scale, offset: self.net_g.infer(
+                            ph, ln, co, ct, sp, sh_v, rl_v, rl2_v,
+                            noise_z=nz, dec_left_pad=lpad_v, dec_right_pad=rpad_v, n_res_override=frames,
+                            phase=initial, inverse=(scale, offset) if stretch else None,
+                        )[0],
+                        feats_dec, p_len_tensor, cache_pitch, cache_pitchf, sid, noise_z, phase, inv, start,
+                        allow_capture=capture,
+                    )
+
+                infered_audio = decode(n_res_v, warp, inverse, origin, not vowel_warp)
+                # 仅在开流前准备固定的三种长度，复用本次特征和共享显存池。
+                # 热换模型或用户限制缓存时，未命中直接计算，不在第一个高音时抓图。
+                if (prewarm_vowels and vowel_enabled and self.net_g._rvc_can_warp
+                        and cuda_graph_warmup_room(self.net_g, len(SustainedVowel.PITCH_RATIOS), self.device)):
+                    for ratio in SustainedVowel.PITCH_RATIOS:
+                        rate = round(upp * ratio)
+                        frames = (dec_len_v * rate + upp - 1) // upp + 1
+                        decode(frames, True, inverse.new_full((1,), upp / rate), inverse.new_zeros((1,)), True)
                 self._phase_anchor = next_phase
                 self._warp_offset = (offset + shift * upp_res) % upp if warp else 0
             else:
