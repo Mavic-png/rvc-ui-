@@ -1529,6 +1529,60 @@ class TestEngineAndCuda(unittest.TestCase):
             self.assertIsNone(prefix)
             self.assertIsNone(rvc._speech_prefix)
 
+    @unittest.skipIf(VoiceEngine is None, _ENGINE_IMPORT_ERR)
+    def test_live_vowel_v1_v2_preserves_pitch_cache_and_exits_on_bypass(self):
+        from tools.fast_rtrvc import FastRVC
+        r = FastRVC.__new__(FastRVC)
+        r.device, r.infer_count, r.if_f0, r.tgt_sr = "cpu", 0, 1, 40000
+        r.speech_profile = r._vowel = r._index_bundle = None
+        r.protect = .33
+        r.f0_conf_gate = r.preserve_unvoiced = False
+        r.f0_up_key, r.formant_shift, r.index_rate = 14., 0., 0.
+        r.cache_pitch = torch.zeros(512, dtype=torch.long)
+        r.cache_pitchf = torch.zeros(512)
+        r._noise_ring = torch.zeros(1, 8, 5120)
+        r._phase_anchor, r._warp_offset = torch.zeros(1, 1), 0
+        r._plen_cache, r.resample_kernel = {}, {}
+        r._sid_tensor = torch.tensor([0])
+        r._predict_rmvpe = lambda x: (np.ones((64, 1), np.float32), None)
+        r.model_rmvpe = SimpleNamespace(decode=lambda *_a, **_k: np.full(64, 350., np.float32))
+        r.realtime_content = Mock(return_value=torch.zeros(1, 109, 2))
+        t = np.arange(960) / 16000
+        dry = (.08 * np.sin(2*np.pi*250*t) + .025 * np.sin(2*np.pi*2250*t)).astype(np.float32)
+        wave = torch.ones(218 * 160)
+        pitches = []
+
+        def decode(ph, ln, co, ct, sid, head, length, length2, **kw):
+            pitches.append((co[0, head].item(), ct[0, head].item(), kw["inverse"] is not None))
+            return (torch.zeros(1, 1, kw["n_res_override"] * 400),)
+
+        r.net_g = SimpleNamespace(_rvc_can_warp=True, infer=decode)
+        for version in ("v1", "v2"):
+            r.version = version
+            r.reset_speech_history()
+            args = (wave, 960, 200, 12, "rmvpe")
+            for i in range(22):
+                out = r.infer(*args, lookahead_16k=960, vowel_input=(dry, 16000))
+                self.assertEqual(out.shape, (4800,))
+            self.assertTrue(pitches[-1][2])
+            self.assertLess(pitches[-1][0], r.cache_pitch[-18].item())
+            self.assertAlmostEqual(pitches[-1][1], 350 * 2 ** (14/12), places=3)
+            self.assertEqual(pitches[-1][1], r.cache_pitchf[-18].item())
+            self.assertFalse(r.realtime_content.call_args.args[0][:160].any())
+            self.assertTrue(torch.all(wave == 1))
+            r.infer(*args, lookahead_16k=960)
+            self.assertIsNone(r._vowel)
+            self.assertFalse(pitches[-1][2])
+            r.index_rate = .3
+            r.infer(*args, vowel_input=(dry, 16000))
+            self.assertIsNone(r._vowel)
+            r.index_rate = 0.
+            r.formant_shift = 1.
+            r.infer(*args, vowel_input=(dry, 16000))
+            self.assertIsNone(r._vowel)
+            self.assertTrue(pitches[-1][2])
+            r.formant_shift = 0.
+
     def test_rmvpe_split_decode_and_pitch_slider(self):
         if VoiceEngine is None:
             self.skipTest(_ENGINE_IMPORT_ERR)

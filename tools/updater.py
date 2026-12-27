@@ -40,6 +40,7 @@ MANAGED_FILES = frozenset({
     "go-rvc-studio-qt-safe.bat",
     "tools/fast_rtrvc.py",
     "tools/config_diagnostics.py",
+    "tools/sustained_vowel.py",
     "tools/voice_profile.py",
     "tools/quality_ab.py",
     "tools/audio_backend.py",

@@ -4044,6 +4044,12 @@ class VoiceEngine:
                 dtype=torch.float32,
             )
         else:
+            # 直接复用 CPU 输入，不为判断长元音回读显卡上的滑窗。
+            vowel_input = None
+            if use_ai_nr:
+                vowel_input = (clean_16k, 16000)
+            elif not self.cfg.I_noise_reduce and sr_in >= 16000:
+                vowel_input = (indata, sr_in)
             infer_wav = self.rvc.infer(
                 self.input_wav_res,
                 self.block_frame_16k,
@@ -4052,6 +4058,7 @@ class VoiceEngine:
                 self.cfg.f0method,
                 lookahead_16k=self.lookahead_frame_16k,
                 speech=speech,
+                vowel_input=vowel_input,
             )
             if self.resampler2 is not None:
                 infer_wav = run_cuda_graph(
