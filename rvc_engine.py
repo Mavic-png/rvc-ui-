@@ -24,8 +24,11 @@ import torch.nn.functional as F
 import torchaudio.transforms as tat
 from scipy.signal import butter, lfilter, resample_poly, sosfilt
 
+from tools.studio_runtime import prepare_upstream_imports
+
+prepare_upstream_imports()
 from configs.config import Config
-from tools.cuda_graph import (
+from tools.studio_runtime.cuda_graph import (
     clear_cuda_graph_cache, cuda_graph_enabled, empty_cuda_cache_safely, run_cuda_graph,
     stage_cuda_graph_warmup,
 )
@@ -37,13 +40,17 @@ from tools.fast_rtrvc import (
     load_index_bundle,
     rvc_for_realtime,
 )
-from tools.file_io import read_text
+from tools.studio_runtime.file_io import read_text
+from tools.astra_pitch import DenoisedVowelGuard
+from tools.engine_modes import (
+    STUDIO, NATIVE, NAMES, STUDIO_PITCH, available_studio_pitch, preferences, selected_pitch,
+)
 try:
     from tools.fx_rack import FxRack, SpeechClarity, SingingTone
 except ModuleNotFoundError:
     FxRack = SpeechClarity = SingingTone = None
 from tools.gtcrn_denoiser import GTCRNDenoiser, create_gtcrn_denoiser
-from tools.torchgate import TorchGate
+from tools.studio_runtime.torchgate import TorchGate
 
 
 def _is_asio(hostapi):
@@ -118,6 +125,7 @@ class EngineConfig:
         self.O_noise_reduce = False
         self.rms_mix_rate = 0.0
         self.index_rate = 0.0
+        self.engine_mode = STUDIO
         self.f0method = "rmvpe"
         self.sg_hostapi = ""
         self.sg_wasapi_exclusive = False
@@ -622,6 +630,9 @@ class VoiceEngine:
         self._io_frame = 480
         self._out_cushion = 1920
         self._asio_reserve = 0
+        self._native_stream = None
+        self._native_sync = False
+        self._loaded_engine = None
         self._game_gpu_priority = False
         self._out_last_sample = 0.0
         self._underrun_active = False
@@ -808,7 +819,7 @@ class VoiceEngine:
             self._logger.error("audio callback failed:\n%s", text)
             if is_cuda_err:
                 try:
-                    from tools.cuda_graph import disable_cuda_graphs
+                    from tools.studio_runtime.cuda_graph import disable_cuda_graphs
 
                     disable_cuda_graphs("audio callback CUDA error")
                 except Exception:
@@ -1010,7 +1021,7 @@ class VoiceEngine:
                     clear_cuda_graph_cache(obj)
                     setattr(self, attr, None)
             try:
-                from tools.cuda_graph import configure_cuda_graph, empty_cuda_cache_safely
+                from tools.studio_runtime.cuda_graph import configure_cuda_graph, empty_cuda_cache_safely
 
                 empty_cuda_cache_safely(old_dev)
                 self._activate_cuda_device(target_dev)
@@ -1034,7 +1045,7 @@ class VoiceEngine:
             self._release_old_rvc(self.rvc)
             self.rvc = None
             try:
-                from tools.cuda_graph import empty_cuda_cache_safely
+                from tools.studio_runtime.cuda_graph import empty_cuda_cache_safely
                 empty_cuda_cache_safely(getattr(self.rvc_config, "device", "cuda:0"))
             except Exception:
                 pass
@@ -1046,7 +1057,7 @@ class VoiceEngine:
         self.cuda_graph_pref = en
         dev = getattr(self.rvc_config, "device", "cpu")
         try:
-            from tools.cuda_graph import set_cuda_graph_preference
+            from tools.studio_runtime.cuda_graph import set_cuda_graph_preference
 
             ok = set_cuda_graph_preference(en, device=dev)
         except Exception:
@@ -1094,10 +1105,11 @@ class VoiceEngine:
         rvc = getattr(self, "rvc", None)
         return {
             "running": bool(self._running),
+            "engine_mode": getattr(self.cfg, "engine_mode", STUDIO),
             "sr": int(getattr(self.cfg, "samplerate", 0) or 0),
             "delay_ms": int(round(delay * 1000)),
             "output_cushion_ms": round(1000 * (self._out_cushion - self._asio_reserve) / sr) if self._running else 0,
-            "game_mode": self.cfg.game_mode,
+            "game_mode": self.cfg.game_mode and not getattr(self, "_native_sync", False),
             "game_gpu_priority": self._game_gpu_priority,
             "block_ms": int(round(float(getattr(self.cfg, "block_time", 0.25) or 0.25) * 1000)),
             "infer_ms": int(getattr(self, "stat_infer", 0) or 0),
@@ -1114,7 +1126,8 @@ class VoiceEngine:
             "lookahead_ms": (round(1000 * self.lookahead_frame / sr) if self._running
                              else round(float(self.cfg.lookahead_time) * 1000)),
             "device": str(getattr(self.rvc_config, "device", "cpu")),
-            "fx_meters": self.fx_rack.get_meters() if getattr(self, "fx_rack", None) is not None else {},
+            "fx_meters": (self.fx_rack.get_meters() if getattr(self, "fx_rack", None) is not None
+                          and getattr(self, "_native_stream", None) is None else {}),
             "device_label": self._describe_device(getattr(self.rvc_config, "device", "cpu")),
             **self.stats_snapshot(include_timings=True),
         }
@@ -1136,7 +1149,7 @@ class VoiceEngine:
                 new_in = bool(in_nr)
                 if new_in != bool(getattr(self.cfg, "I_noise_reduce", False)):
                     self.cfg.I_noise_reduce = new_in
-                    if self.rvc is not None:
+                    if self.rvc is not None and hasattr(self.rvc, "reset_speech_history"):
                         self.rvc.reset_speech_history()
                     if self.ai_denoiser is not None:
                         self.ai_denoiser.reset()
@@ -2002,7 +2015,7 @@ class VoiceEngine:
         return y
 
     def set_auto_gain(self, enabled):
-        """智能稳声开关：同时控制轻度输入自动稳声（AGC）与 RMVPE 置信度/八度劈叉保护。"""
+        """智能稳声开关：控制输入电平。AstraF0 沿用自身的置信度门限。"""
         self.auto_gain = bool(enabled)
         self.f0_smooth = bool(enabled)
         rvc = getattr(self, "rvc", None)
@@ -2112,8 +2125,7 @@ class VoiceEngine:
             data = json.loads(read_text(self.config_path))
             data["sr_model"] = data["sr_type"] == "sr_model"
             data["sr_device"] = data["sr_type"] == "sr_device"
-            if data.get("f0method") not in ("pm", "rmvpe", "fcpe"):
-                data["f0method"] = "rmvpe"
+            data["engine_mode"], data["f0method"] = preferences(data)
             data["pm"] = data["f0method"] == "pm"
             data["rmvpe"] = data["f0method"] == "rmvpe"
             data["fcpe"] = data["f0method"] == "fcpe"
@@ -2181,6 +2193,9 @@ class VoiceEngine:
         if len(values["pth_path"].strip()) == 0:
             self._log("请选择pth文件")
             return False
+        current = getattr(self.cfg, "engine_mode", STUDIO)
+        if getattr(self, "_running", False) and preferences(values)[0] != current:
+            raise RuntimeError("请先停止变声再切换引擎。")
         self.cfg.sg_hostapi = values["sg_hostapi"]
         self.cfg.sg_wasapi_exclusive = values["sg_wasapi_exclusive"]
         self.cfg.linked_speech = values.get("linked_speech") is True
@@ -2219,9 +2234,9 @@ class VoiceEngine:
         self.cfg.O_noise_reduce = values["O_noise_reduce"]
         self.cfg.rms_mix_rate = values["rms_mix_rate"]
         self.cfg.index_rate = values["index_rate"]
-        self.cfg.f0method = ["pm", "rmvpe", "fcpe"][
-            [values["pm"], values["rmvpe"], values["fcpe"]].index(True)
-        ]
+        self.cfg.engine_mode, default_pitch = preferences(values)
+        chosen = next((k for k in ("pm", "rmvpe", "fcpe") if values.get(k)), default_pitch)
+        self.cfg.f0method = selected_pitch(self.cfg.engine_mode, chosen)
         if "infer_device" in values:
             self.apply_infer_device(values.get("infer_device", "auto"))
         return True
@@ -2325,11 +2340,16 @@ class VoiceEngine:
 
     def set_f0_method(self, method):
         """运行中无缝热切 F0 算法（pm / rmvpe / fcpe），首次使用在回调外预加载权重。"""
+        if getattr(self.cfg, "engine_mode", STUDIO) != STUDIO:
+            return
         if method not in ("pm", "rmvpe", "fcpe"):
             return
         with self._hot_lock:
             rvc = getattr(self, "rvc", None)
             if rvc is not None:
+                if method in getattr(rvc, "base_pitch_fallback", ()):
+                    self._log("当前 1227 底包缺少 %s，保留正在使用的音高算法。", method.upper())
+                    return
                 if method == "rmvpe" and not hasattr(rvc, "model_rmvpe"):
                     m = create_rmvpe_model(
                         "assets/rmvpe/rmvpe.pt", is_half=rvc.is_half, device=rvc.device,
@@ -2360,7 +2380,8 @@ class VoiceEngine:
             can_load = bool(rvc is not None and index_path and os.path.isfile(index_path))
             while True:
                 if can_load and rate > 0 and bundle is None:
-                    bundle = load_index_bundle(index_path, rvc.device)
+                    device = "cpu" if getattr(rvc, "native_1227", False) else rvc.device
+                    bundle = load_index_bundle(index_path, device)
                     can_load = False  # 空索引也只尝试一次
                 with self._cb_lock, self._index_lock:
                     rate = latest_rate() if latest_rate else rate
@@ -2403,7 +2424,7 @@ class VoiceEngine:
 
     @staticmethod
     def _clear_aux_cuda_graphs(rvc, keep_rvc=None):
-        """清理 RVC 附属组件（HuBERT / RMVPE / FCPE）的 CUDA Graph 私有显存池，防止显存泄漏与抓图额度耗尽。"""
+        """清理 RVC 附属组件（HuBERT / AstraF0 / RMVPE / FCPE）的 CUDA Graph 私有显存池，防止显存泄漏与抓图额度耗尽。"""
         if rvc is None:
             return
         keep_ids = set()
@@ -2412,6 +2433,8 @@ class VoiceEngine:
                 getattr(keep_rvc, "model", None),
                 getattr(keep_rvc, "speech_profile", None),
                 getattr(keep_rvc, "realtime_profile", None),
+                getattr(keep_rvc, "astra_pitch", None),
+                getattr(getattr(keep_rvc, "pitch_extractor", None), "model", None),
                 getattr(keep_rvc, "model_rmvpe", None),
                 getattr(getattr(keep_rvc, "model_rmvpe", None), "model", None),
                 getattr(getattr(keep_rvc, "model_rmvpe", None), "mel_extractor", None),
@@ -2425,6 +2448,8 @@ class VoiceEngine:
             getattr(rvc, "model", None),
             getattr(rvc, "speech_profile", None),
             getattr(rvc, "realtime_profile", None),
+            getattr(rvc, "astra_pitch", None),
+            getattr(getattr(rvc, "pitch_extractor", None), "model", None),
             getattr(rvc, "model_rmvpe", None),
             getattr(getattr(rvc, "model_rmvpe", None), "model", None),
             getattr(getattr(rvc, "model_rmvpe", None), "mel_extractor", None),
@@ -2526,6 +2551,9 @@ class VoiceEngine:
             if not index_path or not os.path.isfile(index_path):
                 use_rate = 0.0
             self._activate_cuda_device(self.rvc_config.device)
+            if getattr(cur_rvc, "native_1227", False):
+                from tools.engine1227.bridge import switch_model
+                return switch_model(self, pth_path, index_path, use_pitch, use_formant, use_rate)
             new_rvc = FastRVC(
                 use_pitch, use_formant, pth_path, index_path, use_rate,
                 self.rvc_config, cur_rvc,
@@ -2563,6 +2591,7 @@ class VoiceEngine:
                     self.cfg.formant = use_formant
                     self.cfg.index_rate = use_rate
                     self.rvc = new_rvc
+                    self._astra_level = None
                     self.clarity_enabled = bool(clarity)
                     self._clarity = None
                     if self._singing_tone is not None:
@@ -2609,6 +2638,8 @@ class VoiceEngine:
             self.resampler2 = None
 
     def _startup_lookahead(self):
+        if getattr(self.cfg, "engine_mode", STUDIO) == NATIVE:
+            return 0.0
         # 只改变开流时的形状。切模型不能在运行中改变音频队列长度。
         value = max(0., float(getattr(self.cfg, "lookahead_time", 0.04)))
         if self._short_dialogue():
@@ -2624,6 +2655,22 @@ class VoiceEngine:
                 and rvc.active_speech_profile() is profile)
 
     def _setup_realtime_speech(self, rvc):
+        if getattr(rvc, "if_f0", 0) and self.cfg.f0method == "astraf0":
+            analyzer = rvc.prepare_astra(max(160, int(self.cfg.block_time * 16000)))
+            self._log("实时音高 AstraF0 0.1.0 | %s", analyzer.backend)
+        # A clean 1227 distribution need not ship any of the three legacy
+        # dependencies. Keep Studio DSP and saved F0 preference, use base F0 only.
+        if (getattr(rvc, "if_f0", 0) and getattr(rvc, "_get_f0_two_args", False)
+                and getattr(rvc, "pitch_extractor", None) is not None):
+            rvc.base_pitch_fallback = frozenset(STUDIO_PITCH).difference(available_studio_pitch(os.getcwd()))
+        if getattr(rvc, "if_f0", 0) and self.cfg.f0method in getattr(rvc, "base_pitch_fallback", ()):
+            self._log("Studio · 当前底包缺少 %s 依赖，本次使用 1227 自带的 AstraF0 提取音高。"
+                      "Studio 处理与已保存的音高偏好保持不变。", self.cfg.f0method.upper())
+        elif getattr(rvc, "if_f0", 0) and self.cfg.f0method == "rmvpe" and not hasattr(rvc, "model_rmvpe"):
+            # 1227 底包可能不再提供这些权重。开流前完成检查，避免第一句触发回调异常。
+            rvc.model_rmvpe = create_rmvpe_model("assets/rmvpe/rmvpe.pt", is_half=rvc.is_half, device=rvc.device)
+        elif getattr(rvc, "if_f0", 0) and self.cfg.f0method == "fcpe" and not hasattr(rvc, "model_fcpe"):
+            rvc.model_fcpe = create_fcpe_model(rvc.device)
         rvc.linked_speech = self.cfg.linked_speech
         profile = getattr(rvc, "speech_profile", None)
         # 离线校准会复用同一实例，保持原有的 speech_profile 不变。
@@ -2640,7 +2687,18 @@ class VoiceEngine:
         self.in_rms_last = 0.0
         self.out_rms_last = 0.0
         self._activate_cuda_device(self.rvc_config.device)
+        mode = getattr(self.cfg, "engine_mode", STUDIO)
+        if mode not in NAMES:
+            raise ValueError("引擎选项无效，请重新选择实时引擎。")
+        self.cfg.f0method = selected_pitch(mode, self.cfg.f0method)
+        if getattr(self, "_native_stream", None) is not None:
+            from tools.engine1227.bridge import close_stream_state
+            close_stream_state(self)
         old_rvc = getattr(self, "rvc", None)
+        if old_rvc is not None and getattr(self, "_loaded_engine", STUDIO) != mode:
+            # 不跨引擎传递已打补丁的声码器、音高缓存或 CUDA Graph。
+            self._release_old_rvc(old_rvc)
+            old_rvc = self.rvc = None
         old_dev = str(getattr(old_rvc, "device", "")) if old_rvc is not None else ""
         same_dev = bool(old_rvc is not None and old_dev == str(self.rvc_config.device))
         self._release_resamplers()
@@ -2653,7 +2711,7 @@ class VoiceEngine:
                 clear_cuda_graph_cache(old_rvc.net_g)
             self._clear_aux_cuda_graphs(old_rvc)
         try:
-            from tools.cuda_graph import empty_cuda_cache_safely
+            from tools.studio_runtime.cuda_graph import empty_cuda_cache_safely
 
             empty_cuda_cache_safely(old_dev or self.rvc_config.device)
         except Exception:
@@ -2667,38 +2725,51 @@ class VoiceEngine:
             if (self.cfg.index_path and os.path.isfile(self.cfg.index_path))
             else 0.0
         )
-        new_rvc = FastRVC(
-            self.cfg.pitch,
-            self.cfg.formant,
-            self.cfg.pth_path,
-            self.cfg.index_path,
-            init_idx_rate,
-            self.rvc_config,
-            old_rvc if same_dev else None,
-        )
-        self._setup_realtime_speech(new_rvc)
-        self._release_old_rvc(old_rvc, new_rvc)
-        self.rvc = new_rvc
-        if hasattr(self.rvc, "change_protect"):
-            self.rvc.change_protect(getattr(self.cfg, "protect", 0.33))
-        if hasattr(self.rvc, "change_naturalness"):
-            self.rvc.change_naturalness(getattr(self, "naturalness", 0.0))
-        self._wrap_rvc_f0(self.rvc)
-        idx_be = getattr(self.rvc, "index_backend", "none")
-        if idx_be == "gpu_fp16":
-            self._log("已启用 GPU FP16 矩阵索引检索（零 CPU 同步）")
-        elif idx_be == "cpu_faiss":
-            self._log("已启用 CPU FAISS 索引检索（索引较大自动回退）")
-        if getattr(self.rvc, "vocoder_fp32", False):
-            fp_tag = "全链路 FP32" if getattr(self.rvc, "full_fp32", False) else "混合精度 (FP16 + FP32 声码器)"
+        self._log("实时引擎 %s · 所选音高 %s", NAMES[mode], self.cfg.f0method.upper())
+        if mode == NATIVE:
+            from tools.engine1227.bridge import NativeRVC
+            new_rvc = NativeRVC(
+                self.cfg.pitch, self.cfg.formant, self.cfg.pth_path, self.cfg.index_path,
+                init_idx_rate, self.rvc_config, old_rvc if same_dev else None,
+            )
+            self._release_old_rvc(old_rvc, new_rvc)
+            self.rvc = new_rvc
+            self._log("RVC 1227 · AstraF0 · %s · TorchGate 降噪 · 保留手动增益，跳过 Studio 声音处理",
+                      "FP16" if new_rvc.is_half else "FP32")
         else:
-            fp_tag = "全链路 FP16（低占用）"
-        self._log(
-            "高音质引擎就绪：%s · 对称上下文 · 谐波锁相 · 清音保护 %.2f · 前瞻 %d ms",
-            fp_tag,
-            float(getattr(self.cfg, "protect", 0.33)),
-            round(self._startup_lookahead() * 1000),
-        )
+            new_rvc = FastRVC(
+                self.cfg.pitch,
+                self.cfg.formant,
+                self.cfg.pth_path,
+                self.cfg.index_path,
+                init_idx_rate,
+                self.rvc_config,
+                old_rvc if same_dev else None,
+            )
+            self._setup_realtime_speech(new_rvc)
+            self._release_old_rvc(old_rvc, new_rvc)
+            self.rvc = new_rvc
+            if hasattr(self.rvc, "change_protect"):
+                self.rvc.change_protect(getattr(self.cfg, "protect", 0.33))
+            if hasattr(self.rvc, "change_naturalness"):
+                self.rvc.change_naturalness(getattr(self, "naturalness", 0.0))
+            self._wrap_rvc_f0(self.rvc)
+            idx_be = getattr(self.rvc, "index_backend", "none")
+            if idx_be == "gpu_fp16":
+                self._log("已启用 GPU FP16 矩阵索引检索（零 CPU 同步）")
+            elif idx_be == "cpu_faiss":
+                self._log("已启用 CPU FAISS 索引检索（索引较大自动回退）")
+            if getattr(self.rvc, "vocoder_fp32", False):
+                fp_tag = "全链路 FP32" if getattr(self.rvc, "full_fp32", False) else "混合精度 (FP16 + FP32 声码器)"
+            else:
+                fp_tag = "全链路 FP16（低占用）"
+            self._log(
+                "高音质引擎就绪：%s · 对称上下文 · 谐波锁相 · 清音保护 %.2f · 前瞻 %d ms",
+                fp_tag,
+                float(getattr(self.cfg, "protect", 0.33)),
+                round(self._startup_lookahead() * 1000),
+            )
+        self._loaded_engine = mode
         if _is_asio(self.cfg.sg_hostapi):
             dev_sr = self.get_device_samplerate()
             want_sr = self.rvc.tgt_sr if self.cfg.sr_type == "sr_model" else dev_sr
@@ -2833,6 +2904,13 @@ class VoiceEngine:
         if self.cfg.samplerate % 100:
             raise AudioDeviceError("音频流采样率无法按 10 毫秒分帧，请选用 48000 或 44100 Hz。")
         clear_cuda_graph_cache(self)
+        if getattr(self.rvc, "native_1227", False):
+            from tools.engine1227.bridge import install_stream, prepare
+            if getattr(self, "_native_stream", None) is not None:
+                from tools.engine1227.bridge import close_stream_state
+                close_stream_state(self)
+            install_stream(self, prepare(self.rvc, self.cfg))
+            return
         self._singing_tone = (
             SingingTone(self.cfg.samplerate)
             if self.singing_c_enabled and SingingTone is not None else None
@@ -2975,7 +3053,7 @@ class VoiceEngine:
     def _reset_block_state(self):
         self._output_preview = None
         self._clarity = None
-        if getattr(self, "rvc", None) is not None:
+        if hasattr(getattr(self, "rvc", None), "reset_speech_history"):
             self.rvc.reset_speech_history()
         if getattr(self, "_singing_tone", None) is not None:
             self._singing_tone.reset()
@@ -2986,6 +3064,7 @@ class VoiceEngine:
         self._last_fn = self.function
         self._raw_path = None
         self._cpu_nr_tail = None
+        self._astra_level = None
         self._input_wav_dirty = self._silence_window_zeroed = False
 
     @staticmethod
@@ -3053,6 +3132,8 @@ class VoiceEngine:
         return max(cushion, self._singing_reserve())
 
     def prewarm_cuda_graph(self):
+        if getattr(self, "_native_stream", None) is not None:
+            return  # 在原生 1227 实时处理器构建时已完成自身预热
         if not cuda_graph_enabled(self.rvc_config.device):
             return
         try:
@@ -3086,6 +3167,10 @@ class VoiceEngine:
                     self.rvc.realtime_content(self.input_wav_res, alternate)
                 if self.sola_buffer_frame > 0:
                     self._mix_speech_overlap(self.sola_buffer, self.cfg.samplerate, 1.0)
+            if self.cfg.f0method == "astraf0" and getattr(self.rvc, "astra_pitch", None) is not None:
+                from tools.astra_pitch import analysis_samples
+                n = analysis_samples(self.block_frame_16k, self.lookahead_frame_16k, self.input_wav_res.numel())
+                self.rvc.astra_pitch.warm(n, capture=True)
             inferred = self.rvc.infer(
                 self.input_wav_res,
                 self.block_frame_16k,
@@ -3117,6 +3202,10 @@ class VoiceEngine:
             self._clear_warmup_buffers()
 
     def _reset_after_mute(self):
+        if getattr(self, "_native_stream", None) is not None:
+            from tools.engine1227.bridge import reset
+            reset(self._native_stream)
+            return
         if self.input_wav is not None:
             self._clear_warmup_buffers()
         self._reset_block_state()
@@ -3129,6 +3218,10 @@ class VoiceEngine:
             self.deesser._reset()
 
     def _clear_warmup_buffers(self):
+        if getattr(self, "_native_stream", None) is not None:
+            from tools.engine1227.bridge import reset
+            reset(self._native_stream)
+            return
         with torch.no_grad():
             self.input_wav.zero_()
             self.input_wav_denoise.zero_()
@@ -3166,7 +3259,9 @@ class VoiceEngine:
         if self._running:
             return
         sr = int(self.cfg.samplerate)
-        io_frame = max(64, int(self.zc))  # 10 ms 硬件小帧，大幅压缩 PortAudio/WASAPI 缓冲
+        # 标准设备上的 1227 跟随上游同步处理，每次一整块。ASIO 返回可变帧数，沿用队列适配。
+        self._native_sync = getattr(self, "_native_stream", None) is not None and not _is_asio(self.cfg.sg_hostapi)
+        io_frame = self.block_frame if self._native_sync else max(64, int(self.zc))
         self._io_frame = io_frame
         cap = max(8 * self.block_frame, 4 * sr)
         self._in_ring = _AudioRingBuffer(cap)
@@ -3186,6 +3281,26 @@ class VoiceEngine:
         self._faulted = False
         self.last_error = None
         self._running = True
+        if self._native_sync:
+            self._worker_thread = None
+            self._out_cushion = self._asio_reserve = 0
+            try:
+                stream.start()
+            except BaseException:
+                self._running = False
+                self.stream = None
+                try:
+                    stream.close()
+                finally:
+                    self._native_sync = False
+                raise
+            self.stat_running = True
+            self.stat_sr = sr
+            self._log("RVC 1227 同步音频流已启动，%d Hz，每次 %.1f ms，跳过游戏缓冲与前瞻", sr, 1000 * io_frame / sr)
+            if self.live_monitor_enabled:
+                self.start_live_monitor()
+            return
+
         ready = threading.Event()
         errors = []
         worker = threading.Thread(
@@ -3255,6 +3370,7 @@ class VoiceEngine:
                     if b_t is not None:
                         b_t.zero_()
                 self._cpu_nr_tail = None
+                self._astra_level = None
                 self._raw_path = None
                 self._silence_window_zeroed = False
                 self._input_wav_dirty = False
@@ -3272,6 +3388,10 @@ class VoiceEngine:
                 self.ai_denoiser.reset()
             if getattr(self, "fx_rack", None) is not None:
                 self.fx_rack.reset()
+            if getattr(self, "_native_stream", None) is not None:
+                from tools.engine1227.bridge import close_stream_state
+                close_stream_state(self)
+                self._release_resamplers()
             self.stat_running = False
             self.stop_live_monitor()
             self.stop_audition()
@@ -3285,7 +3405,7 @@ class VoiceEngine:
             self.scope_seq = getattr(self, "scope_seq", 0) + 1
 
     def audio_callback(self, indata, outdata, frames, times, status):
-        """10 ms 极速无阻塞声卡回调：只做环形缓冲收发，绝不阻塞 GPU 推理，异常永不逃出。"""
+        """Studio、融合版和 ASIO 使用小帧队列。标准设备的 1227 在回调内同步推理。"""
         try:
             if not self._running or self._faulted or self._in_ring is None or self._out_ring is None:
                 outdata.fill(0.0)
@@ -3319,34 +3439,51 @@ class VoiceEngine:
                 # 不缩短队列，也不把按键之前的最后几毫秒带入下一块。
                 captured = self._cb_ramp[:frames]
                 captured.fill(0.0)
-            dropped, avail = self._in_ring.write_and_len(captured)
-            if dropped > 0:
-                with self._lat_lock:
-                    self.stat_overflows += 1
-            if avail >= self.block_frame:
-                self._in_event.set()
-
-            y_out = self._cb_out_buf[:frames]
-            got, repaired = self._out_ring.read_playback_into(y_out)
-            if repaired:
-                with self._lat_lock:
-                    self.stat_output_repaired_frames += repaired
-            if got < frames:
-                # 输出暂时欠载：从本次已读末采样（若 got>0）平滑 64 采样淡出至零，避免硬切断咔哒声
-                fade_start = float(y_out[got - 1]) if got > 0 else float(self._out_last_sample)
-                fade_n = min(64, frames - got)
-                if fade_n > 0 and abs(fade_start) > 1e-5:
-                    np.multiply(self._cb_fades[fade_n][::-1], fade_start, out=y_out[got : got + fade_n])
-                if not self._underrun_active:
+            if getattr(self, "_native_sync", False):
+                if frames != self.block_frame:
+                    raise RuntimeError("RVC 1227 需要与处理块一致的回调长度，请检查驱动设置。")
+                with self._cb_lock:
+                    if not self._running or self._faulted:
+                        outdata.fill(0.0)
+                        return
+                    if not muted and self._mute_gain == 0.0:
+                        self._reset_after_mute()
+                    now = time.perf_counter()
                     with self._lat_lock:
-                        self.stat_underflows += 1
-                        self.stat_output_underruns += 1
-                self._underrun_active = True
-            elif self._underrun_active:
-                fade_n = min(64, frames)
-                y_out[:fade_n] *= self._cb_fades[fade_n]
-                self._underrun_active = False
-            self._out_last_sample = float(y_out[-1]) if frames > 0 else 0.0
+                        if self._last_cb_at:
+                            self._lat_period.append((now - self._last_cb_at) * 1000.0)
+                        self._last_cb_at = now
+                    self._activate_cuda_device(self.rvc_config.device)
+                    y_out = self._process_block(captured)
+            else:
+                dropped, avail = self._in_ring.write_and_len(captured)
+                if dropped > 0:
+                    with self._lat_lock:
+                        self.stat_overflows += 1
+                if avail >= self.block_frame:
+                    self._in_event.set()
+
+                y_out = self._cb_out_buf[:frames]
+                got, repaired = self._out_ring.read_playback_into(y_out)
+                if repaired:
+                    with self._lat_lock:
+                        self.stat_output_repaired_frames += repaired
+                if got < frames:
+                    # 输出暂时欠载：从本次已读末采样（若 got>0）平滑 64 采样淡出至零，避免硬切断咔哒声
+                    fade_start = float(y_out[got - 1]) if got > 0 else float(self._out_last_sample)
+                    fade_n = min(64, frames - got)
+                    if fade_n > 0 and abs(fade_start) > 1e-5:
+                        np.multiply(self._cb_fades[fade_n][::-1], fade_start, out=y_out[got : got + fade_n])
+                    if not self._underrun_active:
+                        with self._lat_lock:
+                            self.stat_underflows += 1
+                            self.stat_output_underruns += 1
+                    self._underrun_active = True
+                elif self._underrun_active:
+                    fade_n = min(64, frames)
+                    y_out[:fade_n] *= self._cb_fades[fade_n]
+                    self._underrun_active = False
+                self._out_last_sample = float(y_out[-1]) if frames > 0 else 0.0
 
             # 静音前采样给内存试听：即使静音状态下也能悄声自检变声效果不打扰队友
             if self._audition_rec:
@@ -3359,14 +3496,17 @@ class VoiceEngine:
                         if self._audition_samples >= self._audition_max_samples:
                             self._audition_rec = False
 
-            # 10 ms 平滑淡入淡出瞬时静音（零咔哒、原地零分配）
+            # 平滑淡入淡出，切换静音时最多用 10 ms。
             target_m = 0.0 if muted else 1.0
             prev_m = float(self._mute_gain)
             if abs(target_m - prev_m) > 1e-4:
-                ramp = self._cb_ramp[:frames]
-                np.multiply(self._cb_index[:frames], (target_m - prev_m) / max(1, frames - 1), out=ramp)
+                fade = min(frames, self.zc) if getattr(self, "_native_sync", False) else frames
+                ramp = self._cb_ramp[:fade]
+                np.multiply(self._cb_index[:fade], (target_m - prev_m) / max(1, fade - 1), out=ramp)
                 ramp += prev_m
-                y_out *= ramp
+                y_out[:fade] *= ramp
+                if fade < frames and muted:
+                    y_out[fade:].fill(0.0)
                 self._mute_gain = target_m
             elif target_m < 1e-4:
                 y_out.fill(0.0)
@@ -3852,6 +3992,9 @@ class VoiceEngine:
 
     @torch.no_grad()
     def _process_block(self, indata):
+        if getattr(self, "_native_stream", None) is not None:
+            from tools.engine1227.bridge import process
+            return process(self, indata)
         start_time = time.perf_counter()
         indata = np.asarray(indata, dtype=np.float32).reshape(-1)
         raw_input = indata
@@ -3901,6 +4044,7 @@ class VoiceEngine:
                     self.input_wav_denoise.copy_(self.input_wav)
                 self._sola_prev_offset = int(self.sola_search_frame or 0) // 2
             self._cpu_nr_tail = None
+            self._astra_level = None
             self._silence_window_zeroed = False
             self._last_fn = cur_fn
 
@@ -3938,6 +4082,7 @@ class VoiceEngine:
                 if self.ai_denoiser is not None:
                     self.ai_denoiser.reset()
                 self._cpu_nr_tail = None
+                self._astra_level = None
                 self._input_wav_dirty = False
                 self._silence_window_zeroed = True
             zb = getattr(self, "_zero_block", None)
@@ -4004,11 +4149,21 @@ class VoiceEngine:
             else:
                 self._cpu_nr_tail = np.concatenate((prev_tail[indata.shape[0] :], indata)).copy()
             clean_16k = self.ai_denoiser.process(new_16k)
+            if (getattr(self.cfg, "f0method", "") == "astraf0" and getattr(self.rvc, "if_f0", 0) == 1
+                    and self.rvc.index_rate <= 0 and not self.rvc.formant_shift
+                    and 320 <= self.block_frame_16k <= 4800):
+                if getattr(self, "_astra_level", None) is None:
+                    self._astra_level = DenoisedVowelGuard(round(GTCRNDenoiser.ALGO_DELAY_S * 16000))
+                high = getattr(getattr(self.rvc, "_vowel", None), "ratio", 1.) > 1.
+                clean_16k = self._astra_level.process(new_16k, clean_16k, high)
+            else:
+                self._astra_level = None
             self.input_wav_res[-self.block_frame_16k :] = torch.from_numpy(clean_16k).to(
                 self.rvc_config.device
             )
         elif self.cfg.I_noise_reduce and cur_fn == "vc":
             self._cpu_nr_tail = None
+            self._astra_level = None
             self.input_wav_denoise[: -self.block_frame] = self.input_wav_denoise[
                 self.block_frame :
             ].clone()
@@ -4035,6 +4190,7 @@ class VoiceEngine:
             )[160:]
         else:
             self._cpu_nr_tail = None
+            self._astra_level = None
             resample_input = self.input_wav[-indata.shape[0] - 2 * self.zc :]
             self.input_wav_res[-160 * (indata.shape[0] // self.zc + 1) :] = run_cuda_graph(
                 self.resampler,

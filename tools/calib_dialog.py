@@ -96,6 +96,9 @@ class CalibRunWorker(QThread):
         if cfg is None:
             cfg = Config()
         cur_rvc = getattr(eng, "rvc", None) if eng is not None else None
+        # 1227 的合成器与 Studio 离线转换、校准接口不兼容，不传递实时缓存。
+        if getattr(cur_rvc, "native_1227", False):
+            cur_rvc = None
         pth_norm = os.path.normcase(os.path.abspath(self.pth_path))
         idx_norm = os.path.normcase(os.path.abspath(self.index_path)) if self.index_path else ""
         if cur_rvc is not None and getattr(cur_rvc, "pth_path", ""):
@@ -150,7 +153,7 @@ class CalibRunWorker(QThread):
             if loaded_new and rvc is not None:
                 try:
                     from rvc_engine import VoiceEngine
-                    from tools.cuda_graph import empty_cuda_cache_safely
+                    from tools.studio_runtime.cuda_graph import empty_cuda_cache_safely
 
                     cur_rvc = getattr(self.engine, "rvc", None) if self.engine is not None else None
                     VoiceEngine._release_old_rvc(rvc, cur_rvc)

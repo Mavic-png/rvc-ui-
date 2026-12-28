@@ -226,7 +226,7 @@ def _linked_speech_map(source, speed, pre):
 
 def encode_linked_speech(source, model, version, extract, profile):
     """沿用同一个 HuBERT 和原始时间轴。每次推理只提取一次内容特征。"""
-    from tools.cuda_graph import run_cuda_graph
+    from tools.studio_runtime.cuda_graph import run_cuda_graph
 
     # 不同音色可共享底座，但其采样倍率和预加重不能共用同一张图。
     owner = profile if profile is not None else model

@@ -12,7 +12,7 @@ except Exception:
         from infer.lib.rmvpe import STFT as _RMVPE_STFT
         STFT = _RMVPE_STFT
     except Exception:
-        STFT = None
+        from tools.engine1227.torchgate.stft import STFT
 
 
 class TorchGate(torch.nn.Module):
