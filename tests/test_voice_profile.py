@@ -124,7 +124,7 @@ class LocalVoiceTest(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA unavailable")
     def test_gpu_filter_replays_different_inputs(self):
-        from tools.cuda_graph import run_cuda_graph, clear_cuda_graph_cache, get_cuda_graph_stats
+        from tools.studio_runtime.cuda_graph import run_cuda_graph, clear_cuda_graph_cache, get_cuda_graph_stats
         bands = SpeechBands(adaptive=.9).cuda()
         try:
             for i in range(10):

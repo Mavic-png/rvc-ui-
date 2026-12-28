@@ -34,7 +34,7 @@ else:
     _ENGINE_IMPORT_ERR = "RVC base directory not found"
 
 from audio_diagnostics import AudioDiagnostics
-from tools.cuda_graph import (
+from tools.studio_runtime.cuda_graph import (
     clear_cuda_graph_cache,
     configure_cuda_graph,
     get_cuda_graph_stats,
@@ -2423,7 +2423,7 @@ class TestEngineAndCuda(unittest.TestCase):
         self.assertFalse(eng._running)
 
     def test_capture_error_ends_capture_and_restores_stream(self):
-        from tools import cuda_graph as cg
+        from tools.studio_runtime import cuda_graph as cg
         graph = Mock()
         side = Mock()
         fail = Mock(side_effect=ValueError("test capture error"))
@@ -2440,7 +2440,7 @@ class TestEngineAndCuda(unittest.TestCase):
             cuda.graph.assert_not_called()
 
     def test_staged_warmup_restarts_for_new_shapes(self):
-        from tools import cuda_graph as cg
+        from tools.studio_runtime import cuda_graph as cg
         owner = SimpleNamespace()
         steps = cg.stage_cuda_graph_warmup(None, owner)
         cache = owner._rvc_cuda_graph_cache
@@ -2467,7 +2467,7 @@ class TestEngineAndCuda(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA unavailable")
     def test_hot_cuda_graph_replays_live_values_without_global_cleanup(self):
-        from tools import cuda_graph as cg
+        from tools.studio_runtime import cuda_graph as cg
         self.assertTrue(configure_cuda_graph("cuda:0"))
         owner = SimpleNamespace()
         steps = cg.stage_cuda_graph_warmup(owner)
@@ -2495,7 +2495,7 @@ class TestEngineAndCuda(unittest.TestCase):
             clear_cuda_graph_cache(owner)
 
     def test_replay_only_miss_never_creates_or_evicts_a_graph(self):
-        from tools import cuda_graph as cg
+        from tools.studio_runtime import cuda_graph as cg
         owner, x = SimpleNamespace(), torch.ones(16)
         with patch.object(cg, "cuda_graph_enabled", return_value=True), \
                 patch.object(cg, "_disabled_reason", None), patch.object(cg, "_CapturedCall") as capture:

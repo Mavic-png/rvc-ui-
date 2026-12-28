@@ -195,6 +195,7 @@ if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 from tools.voice_presets import VOICE_PRESET_KEYS, preset_name, read_named_presets
 from tools.config_diagnostics import ConfigDiagnostics
+from tools.engine_modes import CHOICES, STUDIO, NATIVE, available_studio_pitch, preferences
 
 try:
     if os.path.isdir(RVC_DIR) and os.path.abspath(os.getcwd()) != os.path.abspath(RVC_DIR):
@@ -339,6 +340,7 @@ QLineEdit#valueEdit {{
     border: none;
     padding: 0;
 }}
+QLineEdit#valueEdit:disabled, QComboBox:disabled, QCheckBox:disabled {{ color: {t["DIS_FG"]}; }}
 QLabel#statusPill {{
     background: {t["SUBTILE"]};
     border: 1px solid {t["LINE"]};
@@ -935,6 +937,8 @@ class DesignSlider(QSlider):
                 p.end()
 
     def _paint_body(self, p):
+        if not self.isEnabled():
+            p.setOpacity(0.36)
         p.setRenderHint(QPainter.Antialiasing)
         w, h = self.width(), self.height()
         cy = h / 2.0
@@ -2712,10 +2716,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.2.5")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.2.6")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.2.5"
+    APP_VERSION = "v3.2.6"
 
 
 _ORPHAN_STUDIO_WORKERS = []
@@ -2980,6 +2984,7 @@ class Studio(QMainWindow):
         self._save_timer.timeout.connect(self._save_settings)
         self.refresh_devices(scan_models=False)
         self._load_settings()
+        self._sync_engine_picker()
         self._sync_mini_meta()
         self._setup_tray(app_icon)
         self._setup_global_hotkeys()
@@ -4218,8 +4223,58 @@ class Studio(QMainWindow):
             "● 切换模型中…",
         )
 
+    def _on_engine_changed(self, _index):
+        if self.running or self._starting or self.cmb_engine.currentData() is None:
+            blocked = self.cmb_engine.blockSignals(True)
+            self.cmb_engine.setCurrentIndex(self.cmb_engine.findData(self._engine_pref))
+            self.cmb_engine.blockSignals(blocked)
+            return
+        self._engine_pref = self.cmb_engine.currentData()
+        self._sync_engine_picker()
+        self._schedule_save_settings()
+
+    def _sync_engine_picker(self):
+        # 保留各控件的值。仅按当前实时处理链标出可用的参数。
+        studio = self._engine_pref == STUDIO
+        native = self._engine_pref == NATIVE
+        editable = not self.running and not self._starting
+        self.cmb_engine.setEnabled(editable)
+        requested = "pm" if self.rb_pm.isChecked() else ("fcpe" if self.rb_fcpe.isChecked() else "rmvpe")
+        fallback = studio and requested not in self._studio_pitches
+        for pitch, button in (("pm", self.rb_pm), ("rmvpe", self.rb_rmvpe), ("fcpe", self.rb_fcpe)):
+            button.setVisible(pitch in self._studio_pitches)
+        self._pitch_bar.setVisible(studio and bool(self._studio_pitches))
+        self._dialogue_button.setToolTip(
+            "应用音调 +13、声线粗细 +0.85。1227 保留原自然度设置。"
+            if native else "应用音调 +13、声线粗细 +0.85、真人自然度 75%。仅调整这三项，随当前模型保存。"
+        )
+        self._astra_label.setText("AstraF0（底包）" if fallback else "AstraF0")
+        self._astra_label.setToolTip(
+            "底包缺少当前音高算法的依赖，本次使用原生 AstraF0，保留 Studio 处理和之前的音高设置。"
+            if fallback else ""
+        )
+        self._astra_label.setVisible(not studio or fallback)
+        self.chk_linked_speech.setEnabled(editable and not native and not self.chk_singing_c.isChecked())
+        for name in ("chk_auto_gain", "fx_rack_page"):
+            widget = getattr(self, name, None)
+            if widget is not None:
+                widget.setEnabled(not native)
+        for key in ("naturalness", "protect", "deess", "eq_high", "voice_sim", "lookahead_time"):
+            for controls in (self.sliders, self.value_edits):
+                if key in controls:
+                    controls[key].setEnabled(not native)
+        queued = not native or self._is_asio_host()
+        for key in ("chk_game_mode", "chk_manual_cushion", "lbl_auto_cushion"):
+            widget = getattr(self, key, None)
+            if widget is not None:
+                widget.setEnabled(queued)
+        for controls in (self.sliders, self.value_edits):
+            if "output_cushion_ms" in controls:
+                controls["output_cushion_ms"].setEnabled(queued)
+
     def _on_f0_changed(self, method):
-        if not self.running or self.engine is None:
+        self._sync_engine_picker()
+        if self._engine_pref != STUDIO or not self.running or self.engine is None:
             return
         eng = self.engine
         self._enqueue_hot_task(
@@ -4906,6 +4961,8 @@ class Studio(QMainWindow):
         if self._is_asio_host() and not self._asio_available:
             api = {"name": "ASIO", "devices": []}
         asio = self._is_asio_host()
+        if hasattr(self, "cmb_engine"):
+            self._sync_engine_picker()
         self.asio_channels.setVisible(asio)
         self.out_combo.setEnabled(not asio)
         self.out_combo.setToolTip("ASIO 输入和输出共用同一台设备" if asio else "")
@@ -5567,8 +5624,30 @@ class Studio(QMainWindow):
             option.setParent(c1)
             option.hide()
         c1._head_layout.addWidget(dialogue)
-        c1._head_layout.addWidget(QLabel("音高算法"))
+        self.cmb_engine = QComboBox()
+        self.cmb_engine.setAccessibleName("实时引擎")
+        for key, label in CHOICES:
+            self.cmb_engine.addItem(label, key)
+        self.cmb_engine.setMinimumContentsLength(8)
+        self.cmb_engine.setToolTip(
+            "停止变声后切换实时引擎，不改变模型和已有参数。\n"
+            "Studio 原版 · 可选 PM / RMVPE / FCPE。\n"
+            "融合版 · AstraF0 音高 + Studio 处理链。\n"
+            "RVC 1227 · AstraF0 + 1227 推理、降噪和拼接，跳过 Studio 效果机架。\n"
+            "此选项只影响实时变声。"
+        )
+        self._studio_pitches = available_studio_pitch(RVC_DIR)
+        self._engine_pref = STUDIO
+        self._dialogue_button = dialogue
+        self._pitch_bar = f0_bar
+        self._astra_label = QLabel("AstraF0")
+        self._astra_label.setObjectName("fieldLabel")
+        self._astra_label.hide()
+        c1._head_layout.addWidget(QLabel("引擎"))
+        c1._head_layout.addWidget(self.cmb_engine)
         c1._head_layout.addWidget(f0_bar)
+        c1._head_layout.addWidget(self._astra_label)
+        self.cmb_engine.currentIndexChanged.connect(self._on_engine_changed)
         self.lbl_singing_c = QLabel("清唱 C 使用 100% 响度融合，暂不使用咬字 B、自动增益和原机架。")
         self.lbl_singing_c.setObjectName("fieldLabel")
         self.lbl_singing_c.setWordWrap(True)
@@ -6066,7 +6145,7 @@ class Studio(QMainWindow):
     def _on_singing_c_toggled(self, enabled):
         # 这是跨模型的会话开关。覆盖由引擎处理，不改动原有参数和预设。
         self.lbl_singing_c.setVisible(enabled and not self.chk_singing_c.isHidden())
-        self.chk_linked_speech.setEnabled(not enabled and not self.running and not self._starting)
+        self._sync_engine_picker()
         if self.engine is not None:
             self.engine.singing_c_enabled = enabled
 
@@ -6182,7 +6261,8 @@ class Studio(QMainWindow):
     def _apply_dialogue_preset(self):
         # 复用滑块的模型预设保存及共振峰防抖，不覆盖设备、缓冲、增益或效果链。
         for key, value in (("pitch", 13), ("naturalness", 75), ("formant", 85)):
-            self.sliders[key].setValue(value)
+            if key != "naturalness" or self._engine_pref != NATIVE:
+                self.sliders[key].setValue(value)
 
     def _apply_latency_preset(self, block_cs, xfade_cs, extra_cs, lookahead_cs=4):
         for key, val in (
@@ -6192,7 +6272,7 @@ class Studio(QMainWindow):
             ("lookahead_time", lookahead_cs),
         ):
             s = self.sliders.get(key)
-            if s is not None:
+            if s is not None and (key != "lookahead_time" or self._engine_pref != NATIVE):
                 s.setValue(int(val))
         self._sync_latency_preset()
         if self.running:
@@ -6848,7 +6928,7 @@ class Studio(QMainWindow):
 
     def _apply_run_ui(self, running, status_text=None):
         self.chk_singing_c.setEnabled(not running and not self._starting)
-        self.chk_linked_speech.setEnabled(not running and not self._starting and not self.chk_singing_c.isChecked())
+        self._sync_engine_picker()
         self.btn_start.setEnabled(self.engine is not None)
         self.btn_start.setText("■  停止变声" if running else "▶  开始变声")
         self.btn_start.setObjectName("primaryRunning" if running else "primary")
@@ -6930,6 +7010,12 @@ class Studio(QMainWindow):
             if primary_error is not None:
                 self.append_log("设置文件读取失败，将使用默认设置：%s" % primary_error)
             self._fill_models()
+            # 全新 1227 底包仅自带 AstraF0，避免首次开流即请求不存在的 RMVPE。
+            # 有设置文件（包括可恢复的 .bak）时始终尊重原来的选择。
+            if (os.path.isfile(os.path.join(RVC_DIR, "assets", "astraf0.pt"))
+                    and not any(os.path.isfile(os.path.join(RVC_DIR, name)) for name in
+                                ("assets/rmvpe/rmvpe.pt", "rmvpe.pt"))):
+                self.cmb_engine.setCurrentIndex(self.cmb_engine.findData(NATIVE))
             return
 
         self.model_presets = data.get("model_presets") or {}
@@ -7025,7 +7111,10 @@ class Studio(QMainWindow):
         self._update_audition_tooltip()
         self.rb_sr_model.setChecked(data.get("sr_type") == "sr_model")
         self.rb_sr_dev.setChecked(data.get("sr_type") != "sr_model")
-        f0 = data.get("f0method", "rmvpe")
+        self._engine_pref, f0 = preferences(data)
+        blocked = self.cmb_engine.blockSignals(True)
+        self.cmb_engine.setCurrentIndex(self.cmb_engine.findData(self._engine_pref))
+        self.cmb_engine.blockSignals(blocked)
         self.rb_pm.setChecked(f0 == "pm")
         self.rb_rmvpe.setChecked(f0 == "rmvpe")
         self.rb_fcpe.setChecked(f0 == "fcpe")
@@ -7120,6 +7209,7 @@ class Studio(QMainWindow):
             "live_monitor": self.chk_live_monitor.isChecked() if hasattr(self, "chk_live_monitor") else False,
             "monitor_volume": self.sl_mon_vol.value() if hasattr(self, "sl_mon_vol") else 100,
             "sr_type": "sr_model" if self.rb_sr_model.isChecked() else "sr_device",
+            "engine_mode": self._engine_pref,
             "f0method": "pm" if self.rb_pm.isChecked() else ("fcpe" if self.rb_fcpe.isChecked() else "rmvpe"),
             "show_scope": self.chk_scope.isChecked(),
             "input_nr": self.chk_in_nr.isChecked(),
@@ -7214,6 +7304,7 @@ class Studio(QMainWindow):
             "lookahead_time": self.sliders["lookahead_time"].value() / 100.0 if "lookahead_time" in self.sliders else 0.04,
             "game_mode": self.chk_game_mode.isChecked(),
             "output_cushion_ms": self.sliders["output_cushion_ms"].value() if self.chk_manual_cushion.isChecked() else 0,
+            "engine_mode": self._engine_pref,
             "pm": self.rb_pm.isChecked(),
             "rmvpe": self.rb_rmvpe.isChecked(),
             "fcpe": self.rb_fcpe.isChecked(),
@@ -7273,6 +7364,7 @@ class Studio(QMainWindow):
         self.btn_start.setEnabled(False)
         self.btn_start.setText("正在启动…")
         self._starting = True
+        self.cmb_engine.setEnabled(False)
         self.chk_singing_c.setEnabled(False)
         self.chk_linked_speech.setEnabled(False)
         # 工作线程会重建 PortAudio 设备表，期间不能从 UI 并发枚举或打开监听。

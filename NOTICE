@@ -29,4 +29,10 @@ MIT License, Copyright (c) 2023 liujing04, 源文雨, Ftps
 
 不包含的内容
 ------------
-本仓库不包含任何模型权重（.pth）、索引（.index）、音频素材或训练数据。
+本仓库不包含用户音色模型（.pth）、索引（.index）、个人音频或训练数据。
+
+实时引擎组件
+------------
+tools/engine1227 包含经适配的 RVC 1227 代码和 AstraF0 音高网络及参数（MIT）。
+tools/rmvpe_compat.py 来自原版 RVC 的 RMVPE 实现（MIT），用于没有该模块的整合包。
+来源、修改和许可见 tools/engine1227/NOTICE.md、LICENSE.txt 及各子目录许可文件。

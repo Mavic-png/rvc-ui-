@@ -134,7 +134,7 @@ def replay(engine, clip):
 
 def run(engine, case, dest, gold):
     from tools.calibrator import FastBatchConverter, _apply_input_hpf_np
-    from tools.cuda_graph import get_cuda_graph_stats
+    from tools.studio_runtime.cuda_graph import get_cuda_graph_stats
     from tools import fast_rtrvc
 
     clip = read_clip(case)
@@ -212,7 +212,7 @@ def main():
     sys.argv = sys.argv[:1]  # 上游 Config 也解析命令行
     sys.path.insert(0, os.getcwd())
     from rvc_engine import VoiceEngine
-    from tools.cuda_graph import configure_cuda_graph
+    from tools.studio_runtime.cuda_graph import configure_cuda_graph
     torch.manual_seed(SEED)
     torch.set_num_threads(2)
     engine = VoiceEngine()

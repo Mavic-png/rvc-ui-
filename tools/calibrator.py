@@ -833,8 +833,37 @@ def apply_post_dsp(
     return y.astype(np.float32, copy=False)
 
 
+def _needs_offline_astra(rvc, rvc_dir):
+    """Only a complete 1227 base without a loaded or local RMVPE needs this path."""
+    from tools.engine_modes import is_1227_base
+
+    if getattr(rvc, "model_rmvpe", None) is not None:
+        return False
+    roots = {Path.cwd(), Path(rvc_dir or os.getcwd())}
+    return (any(is_1227_base(p) for p in roots)
+            and not any((p / name).is_file() for p in roots
+                        for name in ("assets/rmvpe/rmvpe.pt", "rmvpe.pt")))
+
+
+class _OfflineAstra:
+    """Keep unvoiced frames at zero for voiced ratios, calibration and protection."""
+
+    def __init__(self, device):
+        from tools.astra_pitch import AstraPitch
+
+        self.pitch = AstraPitch(device)
+
+    def infer_from_audio(self, wav_16k, thred=None):
+        # The RMVPE confidence scale does not apply to AstraF0. Use its native threshold.
+        audio = np.ascontiguousarray(wav_16k, dtype=np.float32).reshape(-1)
+        if audio.size < 160:
+            return np.empty(0, dtype=np.float32)
+        hz, _, _ = self.pitch.predict(torch.from_numpy(audio), rms=False)
+        return np.asarray(hz[:-1], dtype=np.float32).copy()
+
+
 class FastBatchConverter:
-    """缓存单次 HuBERT + RMVPE + Index 检索，毫秒级离线合成任意 (pitch, formant, index_rate)。"""
+    """缓存单次 HuBERT、音高和 Index 检索结果，用于离线合成多组参数。"""
 
     def __init__(self, rvc, user_wav_16k, pad_sec=0.25, use_index=True,
                  need_wav_in_tgt=True, resamplers_cache=None, rvc_dir=""):
@@ -881,42 +910,50 @@ class FastBatchConverter:
 
         # 一次性提取用户基频
         if getattr(rvc, "if_f0", 1) == 1:
-            if getattr(rvc, "model_rmvpe", None) is None:
-                from tools.fast_rtrvc import create_rmvpe_model
-                base_dir = rvc_dir or os.getcwd()
-                rmvpe_path = os.path.join(base_dir, "assets", "rmvpe", "rmvpe.pt")
-                if not os.path.isfile(rmvpe_path):
-                    rmvpe_path = os.path.join(os.getcwd(), "assets", "rmvpe", "rmvpe.pt")
-                rvc.model_rmvpe = create_rmvpe_model(rmvpe_path, is_half=rvc.is_half, device=rvc.device)
-            self.rmvpe = rvc.model_rmvpe
-            # 与实时 FastRVC 一致：RMVPE 置信度门控 + 30ms 短清音桥接 + 孤立八度劈叉清理
-            if hasattr(self.rmvpe, "extract_mel"):
-                mel = self.rmvpe.extract_mel(padded, center=True)
+            if _needs_offline_astra(rvc, rvc_dir):
+                # Keep this separate from model_rmvpe and the live stream. Reuse it
+                # for every chunk of a long export on the same voice and device.
+                self.rmvpe = getattr(rvc, "_offline_astra", None)
+                if self.rmvpe is None:
+                    self.rmvpe = rvc._offline_astra = _OfflineAstra(rvc.device)
+                f0_full = self.rmvpe.infer_from_audio(padded)
             else:
-                p_t = torch.from_numpy(padded).float().to(self.rmvpe.device).unsqueeze(0)
-                mel = self.rmvpe.mel_extractor(p_t, center=True)
-            hidden = self.rmvpe.mel2hidden(mel)
-            h_np = hidden.squeeze(0).float().cpu().numpy() if torch.is_tensor(hidden) else np.asarray(hidden[0], dtype=np.float32)
-            f0_full = np.asarray(self.rmvpe.decode(h_np, thred=0.03), dtype=np.float32).reshape(-1)
-            old_conf_ref = getattr(rvc, "_conf_pitch_ref_semi", None)
-            old_conf_stale = getattr(rvc, "_conf_ref_stale_blocks", 0)
-            old_rms_ema = getattr(rvc, "_active_rms_ema", None)
-            try:
-                if hasattr(rvc, "_conf_pitch_ref_semi"):
-                    rvc._conf_pitch_ref_semi = None
-                    rvc._conf_ref_stale_blocks = 0
-                if hasattr(rvc, "_active_rms_ema"):
-                    rvc._active_rms_ema = None
-                if hasattr(rvc, "_gate_rmvpe_f0_by_conf"):
-                    f0_full, _ = rvc._gate_rmvpe_f0_by_conf(f0_full, np.max(h_np, axis=1))
-                if hasattr(rvc, "_release_quiet_tail_f0"):
-                    f0_full = rvc._release_quiet_tail_f0(f0_full, padded)
-            finally:
-                if hasattr(rvc, "_conf_pitch_ref_semi"):
-                    rvc._conf_pitch_ref_semi = old_conf_ref
-                    rvc._conf_ref_stale_blocks = old_conf_stale
-                if hasattr(rvc, "_active_rms_ema"):
-                    rvc._active_rms_ema = old_rms_ema
+                if getattr(rvc, "model_rmvpe", None) is None:
+                    from tools.fast_rtrvc import create_rmvpe_model
+                    base_dir = rvc_dir or os.getcwd()
+                    rmvpe_path = os.path.join(base_dir, "assets", "rmvpe", "rmvpe.pt")
+                    if not os.path.isfile(rmvpe_path):
+                        rmvpe_path = os.path.join(os.getcwd(), "assets", "rmvpe", "rmvpe.pt")
+                    rvc.model_rmvpe = create_rmvpe_model(rmvpe_path, is_half=rvc.is_half, device=rvc.device)
+                self.rmvpe = rvc.model_rmvpe
+                # 与实时 FastRVC 一致：RMVPE 置信度门控 + 30ms 短清音桥接 + 孤立八度劈叉清理
+                if hasattr(self.rmvpe, "extract_mel"):
+                    mel = self.rmvpe.extract_mel(padded, center=True)
+                else:
+                    p_t = torch.from_numpy(padded).float().to(self.rmvpe.device).unsqueeze(0)
+                    mel = self.rmvpe.mel_extractor(p_t, center=True)
+                hidden = self.rmvpe.mel2hidden(mel)
+                h_np = hidden.squeeze(0).float().cpu().numpy() if torch.is_tensor(hidden) else np.asarray(hidden[0], dtype=np.float32)
+                f0_full = np.asarray(self.rmvpe.decode(h_np, thred=0.03), dtype=np.float32).reshape(-1)
+                old_conf_ref = getattr(rvc, "_conf_pitch_ref_semi", None)
+                old_conf_stale = getattr(rvc, "_conf_ref_stale_blocks", 0)
+                old_rms_ema = getattr(rvc, "_active_rms_ema", None)
+                try:
+                    if hasattr(rvc, "_conf_pitch_ref_semi"):
+                        rvc._conf_pitch_ref_semi = None
+                        rvc._conf_ref_stale_blocks = 0
+                    if hasattr(rvc, "_active_rms_ema"):
+                        rvc._active_rms_ema = None
+                    if hasattr(rvc, "_gate_rmvpe_f0_by_conf"):
+                        f0_full, _ = rvc._gate_rmvpe_f0_by_conf(f0_full, np.max(h_np, axis=1))
+                    if hasattr(rvc, "_release_quiet_tail_f0"):
+                        f0_full = rvc._release_quiet_tail_f0(f0_full, padded)
+                finally:
+                    if hasattr(rvc, "_conf_pitch_ref_semi"):
+                        rvc._conf_pitch_ref_semi = old_conf_ref
+                        rvc._conf_ref_stale_blocks = old_conf_stale
+                    if hasattr(rvc, "_active_rms_ema"):
+                        rvc._active_rms_ema = old_rms_ema
             if hasattr(rvc, "_bridge_short_unvoiced"):
                 f0_full = rvc._bridge_short_unvoiced(f0_full, max_gap=3)
             if hasattr(rvc, "_clean_f0_spikes"):
@@ -1145,7 +1182,8 @@ def run_calibration(
     if user_16k.size < int(TARGET_SR * 0.8):
         raise RuntimeError("有效说话时长不足 1 秒，请完整说一句话（3–5 秒）")
 
-    _prog(20, "提取用户声纹特征（HuBERT + RMVPE）…")
+    pitch_name = "AstraF0" if _needs_offline_astra(rvc, "") else "RMVPE"
+    _prog(20, "提取用户声纹特征（HuBERT + %s）…" % pitch_name)
     conv = FastBatchConverter(rvc, user_16k, use_index=bool(has_index))
     if conv.rmvpe is None:
         raise RuntimeError("当前模型不含 F0 音高模块，暂不支持自动基频校准")

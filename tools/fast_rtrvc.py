@@ -13,6 +13,7 @@ import contextlib
 from contextvars import ContextVar
 import importlib
 import inspect
+import logging
 import math
 import os
 import threading
@@ -25,8 +26,10 @@ import torch
 import torch.nn.functional as F
 from torchaudio.transforms import Resample
 
-from tools.cuda_graph import cuda_graph_warmup_room, run_cuda_graph
+from tools.studio_runtime import prepare_upstream_imports
+from tools.studio_runtime.cuda_graph import cuda_graph_warmup_room, run_cuda_graph
 from tools.sustained_vowel import SustainedVowel
+from tools.astra_pitch import AstraPitch, analysis_samples, commit_astra_pitch
 from tools.voice_profile import SharedProfile, encode_linked_speech, load_profile
 
 
@@ -51,6 +54,7 @@ def _load_rvc_for_realtime():
     )
 
 
+prepare_upstream_imports()
 rvc_for_realtime = _load_rvc_for_realtime()
 
 try:
@@ -579,7 +583,7 @@ class IndexBundle:
 def _load_rmvpe_class():
     """加载 RMVPE 类：优先新版 infer.rmvpe，自动兼容老版整合包 infer.lib.rmvpe / rmvpe。"""
     errors = []
-    for mod_name in ("infer.rmvpe", "infer.lib.rmvpe", "rmvpe"):
+    for mod_name in ("infer.rmvpe", "infer.lib.rmvpe", "rmvpe", "tools.rmvpe_compat"):
         try:
             mod = importlib.import_module(mod_name)
             cls = getattr(mod, "RMVPE", None)
@@ -635,7 +639,7 @@ def create_fcpe_model(device):
         errors.append("torchfcpe: %s" % exc)
     raise RuntimeError(
         "当前 RVC 整合包未安装 FCPE 音高模块（infer/fcpe.py 或 torchfcpe）。\n"
-        "请将主控台「音高算法」切换为 RMVPE 或 PM，或升级至包含 torchfcpe 的原版 RVC 整合包。\n（%s）"
+        "请改用可用的 PM、RMVPE，或停止变声后选择「融合版」或「RVC 1227」。\n（%s）"
         % " | ".join(errors)
     )
 
@@ -645,6 +649,11 @@ def create_rmvpe_model(model_path, is_half, device):
     RMVPE = _load_rmvpe_class()
     if model_path and (not os.path.isfile(model_path)) and os.path.isfile("rmvpe.pt"):
         model_path = "rmvpe.pt"
+    if model_path and not os.path.isfile(model_path):
+        raise FileNotFoundError(
+            "Studio 的 RMVPE 需要 assets/rmvpe/rmvpe.pt。请使用已有权重，"
+            "或在停止后选择融合版或 RVC 1227，两者已内置 AstraF0。"
+        )
 
     dev_str = str(device)
     with _torch_load_compat():
@@ -812,7 +821,7 @@ class FastRVC(rvc_for_realtime.RVC):
                 seed_rvc = last_rvc
                 if seed_rvc is None:
                     hubert_model = load_hubert_model(config.device, want_half)
-                    seed_rvc = types.SimpleNamespace(model=hubert_model, pth_path="")
+                    seed_rvc = types.SimpleNamespace(model=hubert_model, pth_path="", device=None)
                 self._call_base_init(key, formant, pth_path, index_path, 0.0, init_cfg, seed_rvc)
                 self.config = config
                 self.is_half = bool(want_half)
@@ -843,10 +852,15 @@ class FastRVC(rvc_for_realtime.RVC):
         if hasattr(self, "cache_pitchf") and not torch.is_tensor(self.cache_pitchf):
             self.cache_pitchf = torch.from_numpy(np.asarray(self.cache_pitchf, dtype=np.float32)).to(self.device)
         try:
-            _gf0_params = list(inspect.signature(super().get_f0).parameters.keys())
-        except Exception:
-            _gf0_params = []
+            _gf0_params = inspect.signature(super().get_f0).parameters
+        except (AttributeError, TypeError, ValueError):
+            _gf0_params = {}
         self._get_f0_needs_ncpu = ("n_cpu" in _gf0_params) or (len(_gf0_params) >= 4)
+        # 只检查绑定方法的显式位置参数。不要把 *args, **kwargs 误判为 1227。
+        self._get_f0_two_args = len(_gf0_params) == 2 and all(
+            p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            for p in _gf0_params.values()
+        )
         self.full_fp32 = (not self.is_half) and bool(want_vocoder_fp32)
         self.index_path = index_path
         self.index_rate = 0.0
@@ -892,6 +906,8 @@ class FastRVC(rvc_for_realtime.RVC):
         self._phase_anchor = torch.zeros((1, 1), device=self.device, dtype=torch.float32)
         self._plen_cache = {}
         self.speech_profile = load_profile(pth_path, self)
+        # last_rvc 已排除了设备切换。重用特征网络，不重用旧音色的音高历史。
+        self.astra_pitch = getattr(last_rvc, "astra_pitch", None)
 
         rate = float(index_rate or 0.0)
         if rate != 0.0 and index_path and os.path.isfile(index_path):
@@ -1219,6 +1235,28 @@ class FastRVC(rvc_for_realtime.RVC):
             return realtime
         return getattr(self, "speech_profile", None)
 
+    def prepare_astra(self, block_samples):
+        """在开流或切换前装载，避免在音频回调里编译 CPU 内核。"""
+        if getattr(self, "astra_pitch", None) is None:
+            pitch = AstraPitch(self.device)
+            pitch.warm(analysis_samples(block_samples, 0, 16000 + block_samples))
+            self.astra_pitch = pitch
+        return self.astra_pitch
+
+    def _decode_astra(self, x, key, hz, confidence, energy, center_rate, vowel_window):
+        # Astra 已按其自身的置信度门限筛选，不能套用 RMVPE 概率值。
+        active = hz > 0.
+        self.last_f0_conf = confidence
+        self.last_f0_conf_mean = float(confidence[active].mean()) if active.any() else 0.
+        if self.preserve_unvoiced:
+            hz = self._release_quiet_tail_f0(hz, x, frm_precomputed=energy)
+        self.last_f0_gated_frames = int(np.count_nonzero(active & (hz == 0.)))
+        if vowel_window is not None:
+            back, length = vowel_window
+            start = hz.size - 1 - back
+            self._vowel.follow_pitch(hz[max(0, start):max(0, start + length)], key)
+        return self._finalize_f0(hz, key, center_rate)
+
     def get_f0_rmvpe(self, x, f0_up_key):
         return self._decode_rmvpe(x, f0_up_key, *self._predict_rmvpe(x))
 
@@ -1333,13 +1371,54 @@ class FastRVC(rvc_for_realtime.RVC):
                     + (1.0 - rate) * feats[0][start:]
                 )
 
+    def _use_native_f0(self, method):
+        """1227 删除了 PM 分支。能用 Praat 时保持原来的 PM 音高和帧时序。"""
+        if not getattr(self, "_get_f0_two_args", False) or method in ("rmvpe", "fcpe"):
+            return False
+        if method != "pm":
+            return True
+        if not hasattr(self, "_pm_sound"):
+            try:
+                from parselmouth import Sound
+            except (ImportError, OSError) as exc:
+                self._pm_sound = None
+                logging.getLogger("rvc_studio").warning(
+                    "当前底包未提供可用的 Praat PM，使用底包原生音高提取器（1227 为 AstraF0）。"
+                    "音高设置未改动。%s", exc,
+                )
+            else:
+                self._pm_sound = Sound
+        return self._pm_sound is None
+
+    def _pm_compat(self, x, semitones):
+        """复现旧底包 PM 的端点、插值与移调，再使用 Studio 的量化流程。"""
+        wave = x.detach().cpu().numpy() if torch.is_tensor(x) else np.asarray(x)
+        frames = wave.size // 160 + 1
+        pad = math.ceil(1.5 * 16000 / 65)
+        pitch = self._pm_sound(np.pad(wave, (pad, pad + 1)), 16000).to_pitch_ac(
+            time_step=0.01, voicing_threshold=0.6, pitch_floor=65, pitch_ceiling=1100,
+        )
+        hz = pitch.selected_array["frequency"][:frames].copy()
+        if hz.size < frames:
+            hz = np.pad(hz, (0, frames - hz.size))
+        voiced = np.flatnonzero(hz)
+        if voiced.size:
+            missing = np.flatnonzero(hz == 0)
+            hz[missing] = np.interp(missing, voiced, hz[voiced])
+        hz *= 2 ** (semitones / 12)
+        return self.get_f0_post(hz)
+
     def _dispatch_get_f0(self, x, f0_up_key, f0method):
-        """兼容新版 3 参 get_f0(x, key, method) 与老版 4 参 get_f0(x, key, n_cpu, method)。"""
+        """兼容上游 get_f0 的两参、三参和带 n_cpu 的四参接口。"""
         if f0method == "rmvpe":
             return self.get_f0_rmvpe(x, f0_up_key)
         if f0method == "fcpe":
             return self.get_f0_fcpe(x, f0_up_key)
-        if getattr(self, "_get_f0_needs_ncpu", False):
+        if self._use_native_f0(f0method):
+            coarse, pitchf = self.get_f0(x, f0_up_key)
+        elif getattr(self, "_get_f0_two_args", False):
+            return self._pm_compat(x, f0_up_key)
+        elif getattr(self, "_get_f0_needs_ncpu", False):
             try:
                 coarse, pitchf = self.get_f0(x, f0_up_key, 1, f0method)
             except (TypeError, AttributeError):
@@ -1444,7 +1523,14 @@ class FastRVC(rvc_for_realtime.RVC):
         prediction = None
         if self.if_f0 == 1:
             f0_extractor_frame = int(block_frame_16k) + int(max(0, lookahead_16k)) + 1600
-            if f0method == "rmvpe":
+            if f0method in getattr(self, "base_pitch_fallback", ()):
+                f0method = "base_astraf0"
+            native_f0 = f0method != "astraf0" and self._use_native_f0(f0method)
+            if native_f0:
+                f0_extractor_frame = int(block_frame_16k) + 16000
+            elif f0method == "astraf0":
+                f0_extractor_frame = analysis_samples(shift * 160, lookahead_16k, int(input_wav.shape[0]))
+            elif f0method == "rmvpe":
                 # 短块低延迟档位也保底给足 >=630ms (10080 点) 历史上下文，杜绝 BiGRU 短窗整八度掉帧
                 f0_extractor_frame = max(10080, 5120 * ((f0_extractor_frame - 1) // 5120 + 1) - 160)
             elif f0method == "fcpe":
@@ -1452,7 +1538,9 @@ class FastRVC(rvc_for_realtime.RVC):
                 f0_extractor_frame = max(6400, f0_extractor_frame)
             f0_extractor_frame = min(int(input_wav.shape[0]), f0_extractor_frame)
             f0_input = input_wav[-f0_extractor_frame:]
-            if f0method == "rmvpe":
+            if f0method == "astraf0":
+                prediction = self.astra_pitch.predict(f0_input, self.preserve_unvoiced)
+            elif f0method == "rmvpe":
                 prediction = self._predict_rmvpe(f0_input)
 
         # 同一 CUDA 流异步提交 HuBERT，随后在 CPU 解码上面已取回的分布。
@@ -1478,10 +1566,11 @@ class FastRVC(rvc_for_realtime.RVC):
         vowel_warp = False
         if self.if_f0 == 1:
             if prediction is not None:
-                # 相邻 RMVPE 窗口大量重叠。约 4 秒的声区中心只控制语调展宽的
+                # 相邻音高窗口大量重叠。约 4 秒的声区中心只控制语调展宽的
                 # 参考点，逐帧音高、轻重音与清浊边界本身不做低通。
                 rate = min(0.12, -math.expm1(-0.01 * shift / 4.0))
-                pitch, pitchf = self._decode_rmvpe(
+                decode = self._decode_astra if f0method == "astraf0" else self._decode_rmvpe
+                pitch, pitchf = decode(
                     f0_input, f0_up_key - formant_shift, *prediction,
                     center_rate=0.12 + speech * (rate - 0.12),
                     vowel_window=vowel_window,
@@ -1491,7 +1580,16 @@ class FastRVC(rvc_for_realtime.RVC):
             self.cache_pitch[:-shift] = self.cache_pitch[shift:].clone()
             self.cache_pitchf[:-shift] = self.cache_pitchf[shift:].clone()
             n_write = pitch.shape[0] - 4
-            if n_write > 0:
+            if f0method == "astraf0":
+                # 只刷新当前解码区、交叠区、SOLA 搜索区和已有前瞻。保留更早的缓存。
+                commit_astra_pitch(self.cache_pitch, self.cache_pitchf, pitch, pitchf, p_len - skip_head)
+            elif native_f0:
+                # 1227 的输出已去掉中心帧，按当前输出区刷新缓存。
+                count = min(p_len - int(skip_head), pitch.numel(), self.cache_pitch.numel())
+                if count > 0:
+                    self.cache_pitch[-count:] = pitch[-count:]
+                    self.cache_pitchf[-count:] = pitchf[-count:]
+            elif n_write > 0:
                 self.cache_pitch[-n_write:] = pitch[3:-1]
                 self.cache_pitchf[-n_write:] = pitchf[3:-1]
             cache_pitch = self.cache_pitch[-p_len:]

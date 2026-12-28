@@ -1,2 +1,3 @@
 *.bat text eol=crlf
 *.cmd text eol=crlf
+/tools/engine1227/pitch_weights.json -text

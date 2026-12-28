@@ -24,7 +24,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 
-APP_VERSION = "v3.2.5"
+APP_VERSION = "v3.2.6"
 GITHUB_OWNER = "Mavic-png"
 GITHUB_REPO = "rvc-ui-"
 RELEASES_API = "https://api.github.com/repos/%s/%s/releases?per_page=30" % (GITHUB_OWNER, GITHUB_REPO)
@@ -40,6 +40,41 @@ MANAGED_FILES = frozenset({
     "run.bat",
     "go-rvc-studio-qt-safe.bat",
     "tools/fast_rtrvc.py",
+    "tools/astra_pitch.py",
+    "tools/engine1227/LICENSE.txt",
+    "tools/engine1227/NOTICE.md",
+    "tools/engine1227/__init__.py",
+    "tools/engine1227/bridge.py",
+    "tools/engine1227/content.py",
+    "tools/engine1227/infer/__init__.py",
+    "tools/engine1227/infer/astraf0/LICENSE.txt",
+    "tools/engine1227/infer/astraf0/__init__.py",
+    "tools/engine1227/infer/astraf0/mel.py",
+    "tools/engine1227/infer/astraf0/model.py",
+    "tools/engine1227/infer/astraf0/network.py",
+    "tools/engine1227/infer/astraf0/period.py",
+    "tools/engine1227/infer/astraf0_cpu/LICENSE.txt",
+    "tools/engine1227/infer/astraf0_cpu/__init__.py",
+    "tools/engine1227/infer/astraf0_cpu/frontend.py",
+    "tools/engine1227/infer/astraf0_cpu/kernels.py",
+    "tools/engine1227/infer/hubert.py",
+    "tools/engine1227/infer/module/__init__.py",
+    "tools/engine1227/infer/module/attentions.py",
+    "tools/engine1227/infer/module/commons.py",
+    "tools/engine1227/infer/module/models.py",
+    "tools/engine1227/infer/module/modules.py",
+    "tools/engine1227/infer/module/transforms.py",
+    "tools/engine1227/infer/pitch.py",
+    "tools/engine1227/infer/rtrvc.py",
+    "tools/engine1227/pitch_weights.json",
+    "tools/engine1227/stream.py",
+    "tools/engine1227/torchgate/__init__.py",
+    "tools/engine1227/torchgate/stft.py",
+    "tools/engine1227/torchgate/torchgate.py",
+    "tools/engine1227/torchgate/utils.py",
+    "tools/engine1227/weights.py",
+    "tools/engine_modes.py",
+    "tools/rmvpe_compat.py",
     "tools/config_diagnostics.py",
     "tools/sustained_vowel.py",
     "tools/voice_profile.py",
@@ -49,17 +84,21 @@ MANAGED_FILES = frozenset({
     "tools/fx_rack.py",
     "tools/fx_rack_widget.py",
     "tools/gtcrn_denoiser.py",
-    "tools/cuda_graph.py",
-    "tools/file_io.py",
     "tools/calibrator.py",
     "tools/calib_dialog.py",
     "tools/offline_dialog.py",
     "tools/launcher.py",
     "tools/updater.py",
+    "tools/studio_runtime/__init__.py",
+    "tools/studio_runtime/cuda_graph.py",
+    "tools/studio_runtime/file_io.py",
+    "tools/studio_runtime/torchgate/__init__.py",
+    "tools/studio_runtime/torchgate/torchgate.py",
+    "tools/studio_runtime/torchgate/utils.py",
     "tools/denoise/gtcrn_simple.onnx",
     "tools/denoise/LICENSE_GTCRN.txt",
 })
-MANAGED_DIR_PREFIXES = ("tools/torchgate/",)
+MANAGED_DIR_PREFIXES = ()
 _FORBIDDEN_PREFIXES = ("infer/", "configs/", "assets/", "runtime/", "logs/", "backups/")
 _FORBIDDEN_EXACT = frozenset({
     "rvc_studio_qt_settings.json",

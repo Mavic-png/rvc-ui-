@@ -15,7 +15,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from tools.file_io import read_text, write_text_atomic
+from tools.studio_runtime.file_io import read_text, write_text_atomic
 from tools import updater
 from tools.voice_presets import VOICE_PRESET_KEYS, preset_name, read_named_presets
 
