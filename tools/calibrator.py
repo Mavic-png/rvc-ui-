@@ -833,16 +833,14 @@ def apply_post_dsp(
     return y.astype(np.float32, copy=False)
 
 
-def _needs_offline_astra(rvc, rvc_dir):
-    """Only a complete 1227 base without a loaded or local RMVPE needs this path."""
-    from tools.engine_modes import is_1227_base
+def _offline_rmvpe_path(rvc_dir):
+    from tools.engine_modes import find_rmvpe_path
 
-    if getattr(rvc, "model_rmvpe", None) is not None:
-        return False
-    roots = {Path.cwd(), Path(rvc_dir or os.getcwd())}
-    return (any(is_1227_base(p) for p in roots)
-            and not any((p / name).is_file() for p in roots
-                        for name in ("assets/rmvpe/rmvpe.pt", "rmvpe.pt")))
+    return (rvc_dir and find_rmvpe_path(rvc_dir)) or find_rmvpe_path(Path.cwd())
+
+
+def _needs_offline_astra(rvc, rvc_dir):
+    return getattr(rvc, "model_rmvpe", None) is None and not _offline_rmvpe_path(rvc_dir)
 
 
 class _OfflineAstra:
@@ -910,7 +908,9 @@ class FastBatchConverter:
 
         # 一次性提取用户基频
         if getattr(rvc, "if_f0", 1) == 1:
-            if _needs_offline_astra(rvc, rvc_dir):
+            loaded = getattr(rvc, "model_rmvpe", None)
+            rmvpe_path = _offline_rmvpe_path(rvc_dir) if loaded is None else None
+            if loaded is None and not rmvpe_path:
                 # Keep this separate from model_rmvpe and the live stream. Reuse it
                 # for every chunk of a long export on the same voice and device.
                 self.rmvpe = getattr(rvc, "_offline_astra", None)
@@ -918,12 +918,8 @@ class FastBatchConverter:
                     self.rmvpe = rvc._offline_astra = _OfflineAstra(rvc.device)
                 f0_full = self.rmvpe.infer_from_audio(padded)
             else:
-                if getattr(rvc, "model_rmvpe", None) is None:
+                if loaded is None:
                     from tools.fast_rtrvc import create_rmvpe_model
-                    base_dir = rvc_dir or os.getcwd()
-                    rmvpe_path = os.path.join(base_dir, "assets", "rmvpe", "rmvpe.pt")
-                    if not os.path.isfile(rmvpe_path):
-                        rmvpe_path = os.path.join(os.getcwd(), "assets", "rmvpe", "rmvpe.pt")
                     rvc.model_rmvpe = create_rmvpe_model(rmvpe_path, is_half=rvc.is_half, device=rvc.device)
                 self.rmvpe = rvc.model_rmvpe
                 # 与实时 FastRVC 一致：RMVPE 置信度门控 + 30ms 短清音桥接 + 孤立八度劈叉清理

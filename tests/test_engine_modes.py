@@ -1,6 +1,7 @@
 """Engine preferences and compatibility checks. No audio endpoints or CUDA are required."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Lock
 import sys
 import unittest
 from types import SimpleNamespace
@@ -11,7 +12,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tools.engine_modes import CHOICES, STUDIO, FUSION, NATIVE, preferences, selected_pitch
-from tools.engine_modes import STUDIO_PITCH, available_studio_pitch
+from tools.engine_modes import STUDIO_PITCH, available_studio_pitch, find_rmvpe_path
 from tools.updater import is_managed_relpath
 
 
@@ -46,6 +47,17 @@ class TestEngineSelection(unittest.TestCase):
             self.assertTrue(is_managed_relpath("tools/studio_runtime/" + helper))
         self.assertTrue(is_managed_relpath("tools/studio_runtime/__init__.py"))
         self.assertFalse(is_managed_relpath("tools/studio_runtime/custom.py"))
+
+    def test_rmvpe_weights_search_order(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nested = root / "assets/rmvpe/rmvpe.pt"
+            nested.parent.mkdir(parents=True)
+            self.assertIsNone(find_rmvpe_path(root))
+            (root / "rmvpe.pt").touch()
+            self.assertEqual(find_rmvpe_path(root), str(root / "rmvpe.pt"))
+            nested.touch()
+            self.assertEqual(find_rmvpe_path(root), str(nested))
 
     def test_clean_1227_studio_pitch_choices(self):
         with TemporaryDirectory() as tmp, patch("importlib.util.find_spec", return_value=None) as spec:
@@ -101,12 +113,66 @@ class TestEngineCompatibility(unittest.TestCase):
         for choice in ("rmvpe", "fcpe"):
             cfg = SimpleNamespace(f0method=choice, linked_speech=False)
             voice = SimpleNamespace(if_f0=1, device="cpu", is_half=False)
-            engine = SimpleNamespace(cfg=cfg, singing_c_enabled=False)
-            with patch.object(rvc_engine, "create_" + choice + "_model") as load:
+            engine = SimpleNamespace(cfg=cfg, singing_c_enabled=False, _log=Mock())
+            with patch.object(rvc_engine, "find_rmvpe_path", return_value="rmvpe.pt"), \
+                    patch.object(rvc_engine, "create_" + choice + "_model") as load:
                 rvc_engine.VoiceEngine._setup_realtime_speech(engine, voice)
                 rvc_engine.VoiceEngine._setup_realtime_speech(engine, voice)
                 load.assert_called_once()
                 self.assertIs(getattr(voice, "model_" + choice), load.return_value)
+
+    def test_legacy_missing_weight_prewarms_and_restores_without_rewriting_preference(self):
+        cfg = SimpleNamespace(engine_mode=STUDIO, f0method="rmvpe", block_time=.06, linked_speech=False)
+        voice = SimpleNamespace(if_f0=1, device="cpu", is_half=False, prepare_astra=Mock())
+        engine = SimpleNamespace(cfg=cfg, singing_c_enabled=False, _log=Mock())
+        with patch.object(rvc_engine, "find_rmvpe_path", side_effect=[None, "rmvpe.pt"]), \
+                patch.object(rvc_engine, "create_rmvpe_model") as load:
+            rvc_engine.VoiceEngine._setup_realtime_speech(engine, voice)
+            voice.prepare_astra.assert_called_once_with(960)
+            load.assert_not_called()
+            self.assertEqual((cfg.engine_mode, cfg.f0method), (STUDIO, "rmvpe"))
+            self.assertIn("内置 AstraF0", engine._log.call_args.args[0])
+            for method in STUDIO_PITCH:
+                actual = rvc_engine._realtime_pitch(voice, method)
+                self.assertEqual(actual, "astraf0" if method == "rmvpe" else method)
+            rvc_engine.VoiceEngine._setup_realtime_speech(engine, voice)
+            load.assert_called_once_with("rmvpe.pt", is_half=False, device="cpu")
+            self.assertIs(voice.model_rmvpe, load.return_value)
+            self.assertEqual(rvc_engine._realtime_pitch(voice, cfg.f0method), "rmvpe")
+
+    def test_hot_switch_publishes_only_ready_pitch(self):
+        cfg = SimpleNamespace(engine_mode=STUDIO, f0method="pm", block_time=.06)
+        voice = SimpleNamespace(if_f0=1, device="cpu", is_half=False, prepare_astra=Mock())
+        engine = SimpleNamespace(cfg=cfg, rvc=voice, _log=Mock(), _cb_lock=Lock(), _hot_lock=Lock())
+        switch = rvc_engine.VoiceEngine.set_f0_method
+        with patch.object(rvc_engine, "find_rmvpe_path", return_value=None):
+            voice.prepare_astra.side_effect = RuntimeError("warmup failed")
+            with self.assertRaisesRegex(RuntimeError, "warmup failed"):
+                switch(engine, "rmvpe")
+            self.assertEqual(cfg.f0method, "pm")
+            self.assertFalse(hasattr(voice, "rmvpe_fallback"))
+            voice.prepare_astra.side_effect = None
+            switch(engine, "rmvpe")
+            self.assertEqual(cfg.f0method, "rmvpe")
+            self.assertEqual(rvc_engine._realtime_pitch(voice, cfg.f0method), "astraf0")
+            self.assertIn("内置 AstraF0", engine._log.call_args.args[0])
+            switch(engine, "pm")
+            self.assertEqual(rvc_engine._realtime_pitch(voice, cfg.f0method), "pm")
+        with patch.object(rvc_engine, "find_rmvpe_path", return_value="rmvpe.pt"), \
+                patch.object(rvc_engine, "create_rmvpe_model") as load:
+            switch(engine, "rmvpe")
+            self.assertIs(voice.model_rmvpe, load.return_value)
+            self.assertEqual(rvc_engine._realtime_pitch(voice, cfg.f0method), "rmvpe")
+
+    def test_existing_but_invalid_weight_reports_load_error(self):
+        cfg = SimpleNamespace(f0method="rmvpe", linked_speech=False)
+        voice = SimpleNamespace(if_f0=1, device="cpu", is_half=False, prepare_astra=Mock())
+        engine = SimpleNamespace(cfg=cfg, singing_c_enabled=False, _log=Mock())
+        with patch.object(rvc_engine, "find_rmvpe_path", return_value="rmvpe.pt"), \
+                patch.object(rvc_engine, "create_rmvpe_model", side_effect=RuntimeError("bad weights")):
+            with self.assertRaisesRegex(RuntimeError, "bad weights"):
+                rvc_engine.VoiceEngine._setup_realtime_speech(engine, voice)
+        voice.prepare_astra.assert_not_called()
 
     def test_studio_fallback_keeps_user_pitch_on_clean_1227(self):
         for method in STUDIO_PITCH:
@@ -160,13 +226,13 @@ class TestEngineCompatibility(unittest.TestCase):
         self.assertEqual(engine._dispatch_get_f0("x", 2, "pm"), (1, 2))
         engine._pm_compat.assert_called_once_with("x", 2)
 
-    def test_offline_uses_astra_only_when_1227_has_no_rmvpe(self):
+    def test_offline_uses_astra_without_rmvpe_on_both_bases(self):
         from tools.calibrator import _needs_offline_astra
 
         with TemporaryDirectory() as tmp, patch.object(Path, "cwd", return_value=Path(tmp)):
             root = Path(tmp)
             rvc = SimpleNamespace()
-            self.assertFalse(_needs_offline_astra(rvc, tmp))
+            self.assertTrue(_needs_offline_astra(rvc, tmp))
             for item in ("assets/astraf0.pt", "infer/pitch.py", "infer/astraf0/model.py"):
                 f = root / item
                 f.parent.mkdir(exist_ok=True, parents=True)
