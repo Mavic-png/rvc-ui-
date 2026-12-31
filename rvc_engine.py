@@ -43,7 +43,8 @@ from tools.fast_rtrvc import (
 from tools.studio_runtime.file_io import read_text
 from tools.astra_pitch import DenoisedVowelGuard
 from tools.engine_modes import (
-    STUDIO, NATIVE, NAMES, STUDIO_PITCH, available_studio_pitch, preferences, selected_pitch,
+    STUDIO, NATIVE, NAMES, STUDIO_PITCH, available_studio_pitch, find_rmvpe_path,
+    preferences, selected_pitch,
 )
 try:
     from tools.fx_rack import FxRack, SpeechClarity, SingingTone
@@ -55,6 +56,31 @@ from tools.studio_runtime.torchgate import TorchGate
 
 def _is_asio(hostapi):
     return str(hostapi or "").strip().upper() == "ASIO"
+
+
+def _prepare_rmvpe(rvc, cfg, log):
+    """Prepare a pitch model outside the audio callback. None means AstraF0 is ready."""
+    path = find_rmvpe_path(os.getcwd())
+    if path is not None:
+        # Existing but broken weights must still report their real load error.
+        return create_rmvpe_model(path, is_half=rvc.is_half, device=rvc.device)
+    analyzer = rvc.prepare_astra(max(160, int(cfg.block_time * 16000)))
+    log("Studio · 未找到 assets/rmvpe/rmvpe.pt 或根目录 rmvpe.pt，本次使用内置 AstraF0（%s）。"
+        "已保留 RMVPE 偏好，补回权重后重新开始变声即可恢复。", analyzer.backend)
+    return None
+
+
+def _apply_rmvpe(rvc, model):
+    # Only publish the new route after loading/warm-up has succeeded.
+    if model is not None:
+        rvc.model_rmvpe = model
+    rvc.rmvpe_fallback = model is None
+
+
+def _realtime_pitch(rvc, requested):
+    if requested == "rmvpe" and getattr(rvc, "rmvpe_fallback", False):
+        return "astraf0"
+    return requested
 
 
 class _WindowsGpuPriority:
@@ -2346,17 +2372,20 @@ class VoiceEngine:
             return
         with self._hot_lock:
             rvc = getattr(self, "rvc", None)
-            if rvc is not None:
+            if rvc is not None and getattr(rvc, "if_f0", 1):
                 if method in getattr(rvc, "base_pitch_fallback", ()):
                     self._log("当前 1227 底包缺少 %s，保留正在使用的音高算法。", method.upper())
                     return
-                if method == "rmvpe" and not hasattr(rvc, "model_rmvpe"):
-                    m = create_rmvpe_model(
-                        "assets/rmvpe/rmvpe.pt", is_half=rvc.is_half, device=rvc.device,
-                    )
+                if method == "rmvpe" and getattr(rvc, "model_rmvpe", None) is None:
+                    m = _prepare_rmvpe(rvc, self.cfg, self._log)
                     with self._cb_lock:
-                        if self.rvc is rvc:
-                            rvc.model_rmvpe = m
+                        if self.rvc is not rvc:
+                            return
+                        _apply_rmvpe(rvc, m)
+                        self.cfg.f0method = method
+                    if m is not None:
+                        self._log("音高算法已切换为 RMVPE")
+                    return
                 elif method == "fcpe" and not hasattr(rvc, "model_fcpe"):
                     m = create_fcpe_model(rvc.device)
                     with self._cb_lock:
@@ -2521,7 +2550,7 @@ class VoiceEngine:
                     return
                 y = job.model.infer(
                     self.input_wav_res, self.block_frame_16k, self.skip_head,
-                    self.return_length, self.cfg.f0method,
+                    self.return_length, _realtime_pitch(job.model, self.cfg.f0method),
                     lookahead_16k=self.lookahead_frame_16k, speech=speech,
                 )
                 if job.resampler is not None:
@@ -2666,9 +2695,9 @@ class VoiceEngine:
         if getattr(rvc, "if_f0", 0) and self.cfg.f0method in getattr(rvc, "base_pitch_fallback", ()):
             self._log("Studio · 当前底包缺少 %s 依赖，本次使用 1227 自带的 AstraF0 提取音高。"
                       "Studio 处理与已保存的音高偏好保持不变。", self.cfg.f0method.upper())
-        elif getattr(rvc, "if_f0", 0) and self.cfg.f0method == "rmvpe" and not hasattr(rvc, "model_rmvpe"):
-            # 1227 底包可能不再提供这些权重。开流前完成检查，避免第一句触发回调异常。
-            rvc.model_rmvpe = create_rmvpe_model("assets/rmvpe/rmvpe.pt", is_half=rvc.is_half, device=rvc.device)
+        elif (getattr(rvc, "if_f0", 0) and self.cfg.f0method == "rmvpe"
+              and getattr(rvc, "model_rmvpe", None) is None):
+            _apply_rmvpe(rvc, _prepare_rmvpe(rvc, self.cfg, self._log))
         elif getattr(rvc, "if_f0", 0) and self.cfg.f0method == "fcpe" and not hasattr(rvc, "model_fcpe"):
             rvc.model_fcpe = create_fcpe_model(rvc.device)
         rvc.linked_speech = self.cfg.linked_speech
@@ -3167,7 +3196,8 @@ class VoiceEngine:
                     self.rvc.realtime_content(self.input_wav_res, alternate)
                 if self.sola_buffer_frame > 0:
                     self._mix_speech_overlap(self.sola_buffer, self.cfg.samplerate, 1.0)
-            if self.cfg.f0method == "astraf0" and getattr(self.rvc, "astra_pitch", None) is not None:
+            pitch_method = _realtime_pitch(self.rvc, self.cfg.f0method)
+            if pitch_method == "astraf0" and getattr(self.rvc, "astra_pitch", None) is not None:
                 from tools.astra_pitch import analysis_samples
                 n = analysis_samples(self.block_frame_16k, self.lookahead_frame_16k, self.input_wav_res.numel())
                 self.rvc.astra_pitch.warm(n, capture=True)
@@ -3176,7 +3206,7 @@ class VoiceEngine:
                 self.block_frame_16k,
                 self.skip_head,
                 self.return_length,
-                self.cfg.f0method,
+                pitch_method,
                 lookahead_16k=self.lookahead_frame_16k,
                 speech=speech,
                 prewarm_vowels=not self.cfg.I_noise_reduce or self._use_ai_input_nr(),
@@ -4099,6 +4129,7 @@ class VoiceEngine:
 
         self._silence_window_zeroed = False
         use_ai_nr = self._use_ai_input_nr(cur_fn)
+        pitch_method = _realtime_pitch(self.rvc, getattr(self.cfg, "f0method", ""))
         sr_in = max(8000, int(getattr(self.cfg, "samplerate", 48000) or 48000))
         g_sr = math.gcd(16000, sr_in)
         up_sr, dn_sr = 16000 // g_sr, sr_in // g_sr
@@ -4149,7 +4180,7 @@ class VoiceEngine:
             else:
                 self._cpu_nr_tail = np.concatenate((prev_tail[indata.shape[0] :], indata)).copy()
             clean_16k = self.ai_denoiser.process(new_16k)
-            if (getattr(self.cfg, "f0method", "") == "astraf0" and getattr(self.rvc, "if_f0", 0) == 1
+            if (pitch_method == "astraf0" and getattr(self.rvc, "if_f0", 0) == 1
                     and self.rvc.index_rate <= 0 and not self.rvc.formant_shift
                     and 320 <= self.block_frame_16k <= 4800):
                 if getattr(self, "_astra_level", None) is None:
@@ -4218,7 +4249,7 @@ class VoiceEngine:
                 self.block_frame_16k,
                 self.skip_head,
                 self.return_length,
-                self.cfg.f0method,
+                pitch_method,
                 lookahead_16k=self.lookahead_frame_16k,
                 speech=speech,
                 vowel_input=vowel_input,

@@ -741,6 +741,22 @@ QPushButton#miniStep {{
     font-weight: 600;
 }}
 QPushButton#miniStep:hover {{ background: {t["HOVER"]}; }}
+QPushButton#miniRoute {{
+    background: {t["SIDEBAR"]};
+    border: 1px solid {t["LINE"]};
+    border-radius: 6px;
+    color: {t["INK"]};
+    padding: 0;
+    font-size: 11px;
+    font-weight: 600;
+}}
+QPushButton#miniRoute:hover {{ border-color: {t["BORDER_HI"]}; }}
+QPushButton#miniRoute[route="raw"] {{
+    background: {t["SUBTILE"]};
+    border-color: {t["AMBER"]};
+    color: {t["AMBER"]};
+}}
+QPushButton#miniRoute[route="raw"]:hover, QPushButton#miniRoute:pressed {{ background: {t["HOVER"]}; }}
 QCheckBox, QRadioButton {{ background: transparent; color: {t["INK"]}; spacing: 7px; }}
 QCheckBox::indicator {{
     width: 14px; height: 14px;
@@ -1022,6 +1038,9 @@ def make_nav_icon(kind, color):
             p.setBrush(col)
             p.drawEllipse(QPointF(kx, y), 1.6, 1.6)
             p.setBrush(Qt.NoBrush)
+    elif kind == "route":
+        p.drawPolyline([QPointF(2, 5), QPointF(14, 5), QPointF(11, 2)])
+        p.drawPolyline([QPointF(14, 11), QPointF(2, 11), QPointF(5, 14)])
     elif kind == "fx":
         # 串联信号块
         p.drawRoundedRect(QRectF(2.2, 4.5, 4.4, 7.0), 1.5, 1.5)
@@ -1709,20 +1728,32 @@ class MiniFloatingBar(QWidget):
         lay.setSpacing(7)
 
         top = QHBoxLayout()
-        top.setSpacing(5)
+        top.setSpacing(3)
         self.lbl_ptt = QLabel("○ 待机")
         self.lbl_ptt.setObjectName("miniPtt")
+        self.lbl_ptt.setFixedWidth(60)
+        self.lbl_ptt.setAlignment(Qt.AlignCenter)
         self.lbl_ptt.setCursor(Qt.PointingHandCursor)
         self.lbl_ptt.setToolTip("单击一键静音 / 解除静音 · 右键更多快捷选项")
         self.lbl_ptt.mousePressEvent = self._on_ptt_clicked
         set_widget_prop(self.lbl_ptt, "state", "standby")
+        self.btn_route = QPushButton()
+        self.btn_route.setObjectName("miniRoute")
+        self.btn_route.setFixedSize(46, 22)
+        self.btn_route.setIconSize(QSize(13, 13))
+        self.btn_route.setCursor(Qt.PointingHandCursor)
+        self.btn_route.setFocusPolicy(Qt.NoFocus)
+        # 和主窗口、热键及右键菜单共用路由，按钮本身不另存状态。
+        self.btn_route.clicked.connect(studio._toggle_raw_voice)
+        studio.rb_monitor.toggled.connect(self._sync_route)
+        self._sync_route(studio.rb_monitor.isChecked())
         b_dec = QPushButton("−")
         b_dec.setObjectName("miniStep")
         b_dec.setFixedSize(22, 22)
         b_dec.clicked.connect(lambda: studio._step_pitch(-1))
         self.lbl_pitch = QLabel("+0")
         self.lbl_pitch.setObjectName("miniPitch")
-        self.lbl_pitch.setFixedWidth(30)
+        self.lbl_pitch.setFixedWidth(26)
         self.lbl_pitch.setAlignment(Qt.AlignCenter)
         b_inc = QPushButton("+")
         b_inc.setObjectName("miniStep")
@@ -1742,6 +1773,7 @@ class MiniFloatingBar(QWidget):
         self.btn_expand.setCursor(Qt.PointingHandCursor)
         self.btn_expand.clicked.connect(studio._exit_mini_mode)
         top.addWidget(self.lbl_ptt)
+        top.addWidget(self.btn_route)
         top.addStretch(1)
         top.addWidget(b_dec)
         top.addWidget(self.lbl_pitch)
@@ -1766,6 +1798,14 @@ class MiniFloatingBar(QWidget):
         lay.addLayout(meters)
         outer.addWidget(box)
 
+    def _sync_route(self, raw):
+        current, target = ("原声", "变声") if raw else ("变声", "原声")
+        self.btn_route.setText(current)
+        self.btn_route.setIcon(make_nav_icon("route", T["AMBER" if raw else "SECOND"]))
+        self.btn_route.setToolTip(f"当前为{current}，点击切换到{target}")
+        self.btn_route.setAccessibleName(f"当前{current}，切换到{target}")
+        set_widget_prop(self.btn_route, "route", "raw" if raw else "vc")
+
     def _on_ptt_clicked(self, event):
         if event.button() == Qt.LeftButton:
             self.studio._toggle_mute()
@@ -1778,15 +1818,13 @@ class MiniFloatingBar(QWidget):
         self.bar_out.set_rms(0.0 if muted else (out_rms if running else 0.0))
         self.wave_pill.feed_rms(0.0 if muted else out_rms, running=running and not muted)
         if muted:
-            txt, st = "⊘ 已静音", "muted"
+            txt, st = "● 已静音", "muted"
         elif not running:
             txt, st = "○ 待机", "standby"
-        elif raw_mode:
-            txt, st = ("● 原声" if self.wave_pill.active else "○ 原声"), "raw"
-        elif self.wave_pill.active:
-            txt, st = "● 输出中", "active"
         else:
-            txt, st = "○ 可松麦", "idle"
+            txt, st = ("● 输出中", "active") if self.wave_pill.active else ("○ 可松麦", "idle")
+            if raw_mode:
+                st = "raw"
         if self.lbl_ptt.text() != txt:
             self.lbl_ptt.setText(txt)
         set_widget_prop(self.lbl_ptt, "state", st)
@@ -2716,10 +2754,10 @@ class EngineWorker(QThread):
 
 try:
     from tools import updater as _UPDATER_MOD
-    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.2.6")
+    APP_VERSION = getattr(_UPDATER_MOD, "APP_VERSION", "v3.2.7")
 except Exception:
     _UPDATER_MOD = None
-    APP_VERSION = "v3.2.6"
+    APP_VERSION = "v3.2.7"
 
 
 _ORPHAN_STUDIO_WORKERS = []
@@ -3331,6 +3369,7 @@ class Studio(QMainWindow):
         for w in self.findChildren(QWidget):
             _safe_update_widget(w)
         if hasattr(self, "mini_bar") and self.mini_bar is not None:
+            self.mini_bar._sync_route(self.rb_monitor.isChecked())
             for w in self.mini_bar.findChildren(QWidget):
                 _safe_update_widget(w)
             _safe_update_widget(self.mini_bar)

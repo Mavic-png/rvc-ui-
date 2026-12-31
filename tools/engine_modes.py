@@ -21,6 +21,17 @@ def selected_pitch(mode, studio_pitch):
     return studio_pitch if studio_pitch in STUDIO_PITCH else "rmvpe"
 
 
+def find_rmvpe_path(root):
+    """Check both supported layouts before loading a model, never per audio block."""
+    from pathlib import Path
+
+    for name in ("assets/rmvpe/rmvpe.pt", "rmvpe.pt"):
+        path = Path(root) / name
+        if path.is_file():
+            return str(path)
+    return None
+
+
 def is_1227_base(root):
     """Match a complete AstraF0 base, not a Studio overlay on a legacy RVC."""
     from pathlib import Path
@@ -42,7 +53,7 @@ def available_studio_pitch(root):
     choices = []
     if importlib.util.find_spec("parselmouth") is not None:
         choices.append("pm")
-    if any((base / name).is_file() for name in ("assets/rmvpe/rmvpe.pt", "rmvpe.pt")):
+    if find_rmvpe_path(base):
         choices.append("rmvpe")
     if (any((base / name).is_file() for name in
             ("infer/fcpe.py", "infer/lib/fcpe.py", "infer/fcpe/__init__.py"))

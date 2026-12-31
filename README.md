@@ -8,11 +8,13 @@
 
 ![主控台界面（暖纸浅色模式）](screenshots/main.png)
 
-![Mini 置顶悬浮条（暗 / 亮）](screenshots/mini_dark.png) ![Mini 置顶悬浮条（暖纸）](screenshots/mini.png)
+![悬浮窗变声模式](screenshots/mini.png) ![悬浮窗原声模式](screenshots/mini_dark.png)
+
+悬浮窗顶栏的「变声 / 原声」按钮显示当前模式。单击可切换，左侧的麦克风状态仍用于静音和解除静音。
 
 ---
 
-## v3.2.6 实时引擎
+## 实时引擎
 
 停止变声后，在主控台「核心声线」的「引擎」中选择，随后点「开始变声」。两套布局共用同一项设置。切换引擎不会修改当前模型、索引、音调、降噪开关、效果参数和 Studio 的音高算法偏好。界面中变灰的设置暂时不参与处理，切回后仍可用。
 
@@ -24,8 +26,9 @@
 
 RVC 1227 不启用 Studio 的自然度、清音保护、连读、自动增益、效果机架或前瞻。使用普通设备时也跳过游戏缓冲和手动输出缓冲。每块处理时间若超过设定的采样长度，可能发生断音。试听时先降低输出音量，使用同一模型和输入，尽量匹配响度。
 
-- 原有 Studio 配置继续用 Studio，旧融合测试配置中的 `astraf0` 对应融合版。仅在没有设置、底包仅含 AstraF0 时默认选 RVC 1227。引擎选择只用于实时变声。离线导出和声线校准仍优先使用 RMVPE，完整 1227 底包缺少该权重时自动使用 AstraF0。训练和 VST 不受影响。
-- 全新 1227 底包可能只附带 AstraF0。Studio 缺少所选算法的依赖时，沿用 Studio 的处理，用底包 AstraF0 提取音高，并在界面和日志标明。已保存的算法不变。要用原来的 RMVPE，请保留自己的 `assets/rmvpe/rmvpe.pt`。PM 需要 Praat 的 parselmouth，FCPE 需要底包 FCPE 模块或 torchfcpe。融合版和 RVC 1227 自带 AstraF0 参数。
+- 原有 Studio 配置继续用 Studio，旧融合测试配置中的 `astraf0` 对应融合版。仅在没有设置、底包仅含 AstraF0 时默认选 RVC 1227。引擎选择只用于实时变声。训练和 VST 不受影响。
+- **缺少 RMVPE 权重时**，Studio 原版在完整 1227 底包上沿用底包的 AstraF0，在旧底包上临时使用 Studio 内置的 AstraF0。日志会说明实际使用的音高算法，原有调音和 RMVPE 偏好保持不变。补回 `assets/rmvpe/rmvpe.pt` 或根目录的 `rmvpe.pt` 后，停止并重新开始变声即可恢复。已有权重的加载错误仍会报告。离线导出和声线校准也会在缺少 RMVPE 时使用内置 AstraF0。
+- PM 需要 Praat 的 parselmouth，FCPE 需要底包 FCPE 模块或 torchfcpe。完整 1227 底包缺少这些依赖时，Studio 暂用底包的 AstraF0，并在界面和日志标明。融合版和 RVC 1227 自带 AstraF0 参数。
 - 修复部分底包启动时报 `RVC.get_f0() takes 3 positional arguments but 4 were given`。Studio 的运行时工具移至 `tools/studio_runtime/`，全新安装 Windows 客户端包时不覆盖 1227 的同名工具文件。
 - 使用完整 Windows 客户端包合并 `tools` 文件夹。无需替换底包的 `infer`、`configs`、`runtime` 或 `assets`，也不需要删除模型和配置。内置组件的来源见 [1227 说明](tools/engine1227/NOTICE.md)。
 
@@ -155,6 +158,11 @@ RVC 1227 不启用 Studio 的自然度、清音保护、连读、自动增益、
 ---
 
 ## 更新日志
+
+### v3.2.7（缺少 RMVPE 时自动使用 AstraF0，悬浮窗一键切换原声）
+
+- 修复部分旧底包缺少 `rmvpe.pt` 时启动变声失败的问题。Studio 会在日志中说明本次使用的音高算法，保留原来的引擎和设置。离线导出和声线校准也支持缺少 RMVPE 的底包。
+- 悬浮窗可以直接切换变声和原声，状态与主窗口、快捷键和右键菜单同步。切换时保持静音状态，无需重启变声。
 
 ### v3.2.6（实时引擎选择和 1227 兼容）
 
