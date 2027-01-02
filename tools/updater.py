@@ -9,12 +9,15 @@
 """
 import ast
 import datetime
+import hashlib
 import html
+import http.client
 import json
 import os
 import posixpath
 import re
 import shutil
+import ssl
 import stat
 import tempfile
 import time
@@ -24,12 +27,14 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 
-APP_VERSION = "v3.2.7"
+APP_VERSION = "v3.2.8"
 GITHUB_OWNER = "Mavic-png"
 GITHUB_REPO = "rvc-ui-"
 RELEASES_API = "https://api.github.com/repos/%s/%s/releases?per_page=30" % (GITHUB_OWNER, GITHUB_REPO)
 RELEASES_ATOM = "https://github.com/%s/%s/releases.atom" % (GITHUB_OWNER, GITHUB_REPO)
 RELEASES_WEB_URL = "https://github.com/%s/%s/releases" % (GITHUB_OWNER, GITHUB_REPO)
+_AUTO_MIRROR = "https://gh-proxy.com/"
+_RETRY_DELAY = 0.75
 
 # 严格受控文件白名单（仅允许更新本仓库文件，禁止触碰 infer/、assets/、runtime/、用户设置等）
 MANAGED_FILES = frozenset({
@@ -298,6 +303,10 @@ def _http_get_bytes(url, timeout=10.0, accept=None, max_bytes=MAX_HTTP_BYTES):
         headers["Accept"] = accept
     req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
+        if url.startswith("https://") and not resp.geturl().startswith("https://"):
+            raise RuntimeError("拒绝通过非 HTTPS 重定向读取版本信息")
+        if url.startswith("https://api.github.com/") and urllib.parse.urlsplit(resp.geturl()).hostname != "api.github.com":
+            raise RuntimeError("GitHub API 响应来源不符")
         data = resp.read(max_bytes + 1)
         if len(data) > max_bytes:
             raise RuntimeError("响应体积超过安全上限（%d MB）" % (max_bytes // (1024 * 1024)))
@@ -397,11 +406,15 @@ def fetch_releases(mirror_prefix="", timeout=10.0, include_prerelease=False):
 def _download_file(url, dest_path, timeout=25.0, on_progress=None, cancel_event=None):
     req = urllib.request.Request(url, headers={"User-Agent": "RVC-Studio/%s" % APP_VERSION})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
+        if url.startswith("https://") and not resp.geturl().startswith("https://"):
+            raise RuntimeError("拒绝通过非 HTTPS 重定向下载更新包")
         cl_hdr = resp.headers.get("Content-Length")
         try:
             total = int(str(cl_hdr).split(",")[0].strip()) if cl_hdr else 0
         except (TypeError, ValueError):
             total = 0
+        if total > MAX_ZIP_BYTES:
+            raise RuntimeError("下载归档超过安全上限（%d MB）" % (MAX_ZIP_BYTES // (1024 * 1024)))
         done = 0
         with open(dest_path, "wb") as f:
             while True:
@@ -416,9 +429,142 @@ def _download_file(url, dest_path, timeout=25.0, on_progress=None, cancel_event=
                 f.write(chunk)
                 if on_progress is not None:
                     on_progress(done, total)
-        if total > 0 and done < total:
-            raise RuntimeError("下载流被截断（仅收到 %d / %d 字节）" % (done, total))
+        if total > 0 and done != total:
+            raise ConnectionError("下载长度不符（收到 %d / %d 字节）" % (done, total))
     return done
+
+
+def _download_routes(tag, raw_url, mirror_prefix):
+    """按需切换。自定义下载地址不发送给内置的第三方镜像。"""
+    if (mirror_prefix or "").strip():
+        try:
+            yield "已设置的镜像", _build_url(raw_url, mirror_prefix), False
+        except ValueError:
+            pass
+    official = raw_url == archive_url_for_tag(tag)
+    yield "GitHub" if official else "指定地址", raw_url, False
+    if not official or not re.fullmatch(r"v?\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?", tag):
+        return
+    yield "GitHub 源码站", (
+        "https://codeload.github.com/%s/%s/zip/refs/tags/%s" % (GITHUB_OWNER, GITHUB_REPO, tag)
+    ), False
+    # Windows 客户端从 3.2.6 起单独发布，可绕过源码归档服务。
+    if parse_version(tag) >= (3, 2, 6):
+        url = "%s/download/%s/RVCStudio-%s-Windows.zip" % (RELEASES_WEB_URL, tag, tag)
+        yield "GitHub 发布包", url, False
+        yield "备用镜像", _build_url(url, _AUTO_MIRROR), True
+
+
+def _windows_digest(tag, timeout):
+    """自动使用第三方线路前，只从 GitHub 官方 API 取得对应发布包的 SHA-256。"""
+    url = "https://api.github.com/repos/%s/%s/releases/tags/%s" % (GITHUB_OWNER, GITHUB_REPO, tag)
+    release = json.loads(_http_get_bytes(
+        url, timeout=min(timeout, 8.0), accept="application/vnd.github+json",
+    ))
+    if isinstance(release, dict) and release.get("tag_name") == tag and not release.get("draft"):
+        for asset in release.get("assets") or ():
+            if not isinstance(asset, dict) or asset.get("state") != "uploaded":
+                continue
+            digest = str(asset.get("digest") or "")
+            if (asset.get("name") == "RVCStudio-%s-Windows.zip" % tag
+                    and re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest)):
+                return digest[7:].lower()
+    raise RuntimeError("缺少 GitHub 官方校验值，已跳过备用镜像")
+
+
+def _retryable(exc):
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in (408, 500, 502, 503, 504) and not (exc.headers or {}).get("Retry-After")
+    if isinstance(getattr(exc, "reason", exc), ssl.SSLCertVerificationError):
+        return False
+    return isinstance(exc, (urllib.error.URLError, ConnectionError, TimeoutError,
+                            http.client.IncompleteRead, http.client.BadStatusLine))
+
+
+def _check_cancelled(cancel_event):
+    if cancel_event is not None and cancel_event.is_set():
+        raise RuntimeError("已取消更新")
+
+
+def _validate_download(dest, stage, digest, tag, cancel_event):
+    if digest:
+        sha = hashlib.sha256()
+        with open(dest, "rb") as src:
+            for chunk in iter(lambda: src.read(262144), b""):
+                _check_cancelled(cancel_event)
+                sha.update(chunk)
+        if sha.hexdigest() != digest:
+            raise RuntimeError("备用镜像文件与 GitHub 发布包 SHA-256 不一致")
+    if not zipfile.is_zipfile(dest):
+        raise RuntimeError("下载内容不是有效的 ZIP 归档")
+    os.makedirs(stage)
+    result = _extract_and_validate_zip(dest, stage)
+    # 部分缓存会返回上一次成功的归档。只读版本常量，不导入下载的代码。
+    if tag and parse_version(tag) >= (3, 2, 6):
+        if "tools/updater.py" not in result[0]:
+            raise RuntimeError("更新包缺少 tools/updater.py")
+        with open(_safe_join(stage, "tools/updater.py"), "rb") as src:
+            tree = ast.parse(src.read())
+        version = next((node.value.value for node in tree.body
+                        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
+                        and any(isinstance(t, ast.Name) and t.id == "APP_VERSION" for t in node.targets)), None)
+        if version != tag:
+            raise RuntimeError("更新包版本与所选版本不符")
+    return result
+
+
+def _download_update(tag, raw_url, mirror_prefix, td, timeout, on_progress, on_stage, cancel_event):
+    """仅在临时目录重试下载与校验。备份、安装和回滚不进入重试循环。"""
+    failures = []
+    routes = _download_routes(tag, raw_url, mirror_prefix)
+    expected = tag if raw_url == archive_url_for_tag(tag) else None
+    stage = os.path.join(td, "stage")
+    for index, (label, url, verify) in enumerate(routes):
+        _check_cancelled(cancel_event)
+        digest = None
+        if verify:
+            try:
+                digest = _windows_digest(tag, timeout)
+            except (OSError, http.client.HTTPException, ValueError, RuntimeError) as exc:
+                _check_cancelled(cancel_event)
+                failures.append("%s校验信息不可用（%s）" % (label, exc))
+                continue
+        # 首选线路遇到瞬时断连时再试一次，其余线路各试一次，避免反复等待。
+        for attempt in range(2 if index == 0 else 1):
+            _check_cancelled(cancel_event)
+            if on_stage:
+                action = "重试" if attempt else ("切换至" if index else "使用")
+                on_stage("正在%s%s下载 %s …" % (action, label, tag))
+            _check_cancelled(cancel_event)
+            try:
+                # 每个失败的尝试立即释放临时文件，只有通过校验的目录进入备份和安装。
+                with tempfile.TemporaryDirectory(dir=td) as scratch:
+                    dest = os.path.join(scratch, "release.zip")
+                    unpacked = os.path.join(scratch, "unpacked")
+                    _download_file(url, dest, timeout=timeout, on_progress=on_progress, cancel_event=cancel_event)
+                    _check_cancelled(cancel_event)
+                    if on_stage:
+                        on_stage("正在校验更新包完整性与语法…")
+                    _check_cancelled(cancel_event)
+                    files, extra, prefixes = _validate_download(dest, unpacked, digest, expected, cancel_event)
+                    os.replace(unpacked, stage)
+                    return stage, files, extra, prefixes
+            except Exception as exc:
+                _check_cancelled(cancel_event)
+                if index == attempt == 0 and _retryable(exc):
+                    if on_stage:
+                        on_stage("%s 下载中断，准备重试…" % label)
+                    if cancel_event is None:
+                        time.sleep(_RETRY_DELAY)
+                    else:
+                        cancel_event.wait(_RETRY_DELAY)
+                    continue
+                if (isinstance(exc, OSError) and not isinstance(exc, (urllib.error.URLError, ssl.SSLError))
+                        and not _retryable(exc)):
+                    raise
+                failures.append("%s（%s）" % (label, exc))
+                break
+    raise RuntimeError("下载或校验更新包失败，未改动当前版本。%s" % "；".join(failures))
 
 
 def _check_py_syntax(fp):
@@ -737,45 +883,14 @@ def install_release(
 ):
     """下载指定版本归档、校验语法、自动备份当前版并原子覆盖安装；出错自动回滚并如实汇报状态。"""
     raw_url = zip_url or archive_url_for_tag(tag)
-    urls = []
-    if (mirror_prefix or "").strip():
-        try:
-            urls.append(_build_url(raw_url, mirror_prefix))
-        except ValueError:
-            pass
-    urls.append(raw_url)
     with tempfile.TemporaryDirectory(prefix="rvc_upd_") as td:
-        zip_path = os.path.join(td, "release.zip")
-        stage_dir = os.path.join(td, "stage")
-        os.makedirs(stage_dir, exist_ok=True)
-        if on_stage:
-            on_stage("正在下载 %s …" % tag)
-        last_err = None
-        rel_files, extra_files, extra_prefixes = [], frozenset(), ()
-        for u in urls:
-            if cancel_event is not None and cancel_event.is_set():
-                raise RuntimeError("已取消更新")
-            try:
-                _download_file(u, zip_path, timeout=timeout, on_progress=on_progress, cancel_event=cancel_event)
-                if not zipfile.is_zipfile(zip_path):
-                    raise RuntimeError("下载内容不是有效的 ZIP 归档（可能镜像返回了错误页）")
-                if on_stage:
-                    on_stage("正在校验更新包完整性与语法…")
-                shutil.rmtree(stage_dir, ignore_errors=True)
-                os.makedirs(stage_dir, exist_ok=True)
-                rel_files, extra_files, extra_prefixes = _extract_and_validate_zip(zip_path, stage_dir)
-                last_err = None
-                break
-            except Exception as exc:
-                last_err = exc
-                if cancel_event is not None and cancel_event.is_set():
-                    raise RuntimeError("已取消更新")
-        if last_err is not None:
-            raise RuntimeError("下载或校验更新包失败：%s" % last_err)
-        if cancel_event is not None and cancel_event.is_set():
-            raise RuntimeError("已取消更新")
+        stage_dir, rel_files, extra_files, extra_prefixes = _download_update(
+            tag, raw_url, mirror_prefix, td, timeout, on_progress, on_stage, cancel_event,
+        )
+        _check_cancelled(cancel_event)
         if on_stage:
             on_stage("正在备份当前版本并应用更新…")
+        _check_cancelled(cancel_event)
         existed_before = {
             rel for rel in rel_files
             if _is_safe_relpath(rel) and os.path.isfile(_safe_join(install_dir, _is_safe_relpath(rel)))
