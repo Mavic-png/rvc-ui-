@@ -36,6 +36,13 @@ def coarse_f0(f0):
     return np.rint(np.clip(bins, 1, 255)).astype(np.int64)
 
 
+def coarse_f0_tensor(f0):
+    """Same bins as coarse_f0 without transferring the rolling window to CPU."""
+    mel = 1127 * torch.log1p(f0 / 700.)
+    bins = (mel - MEL_MIN) * (254 / (MEL_MAX - MEL_MIN)) + 1
+    return bins.round().clamp_(1, 255).long()
+
+
 class PitchExtractor:
     def __init__(self, device):
         # Use RVC's selected CUDA adapter. DirectML lacks complex STFT kernels.

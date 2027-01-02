@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from torchaudio import transforms as tat
 
 from tools.studio_runtime.cuda_graph import run_cuda_graph, cuda_graph_enabled
+from tools.sustained_vowel import SustainedVowel
 from .torchgate import TorchGate
 
 
@@ -25,6 +26,8 @@ class Stream1227:
         )
         self.offset = 0
         self.zc = self.gui_config.samplerate // 100
+        self._gate_ramp = np.linspace(0., 1., self.zc // 2, dtype=np.float32)
+        self.reset_voice_state()
         self.block_frame = (
             int(
                 np.round(
@@ -123,6 +126,33 @@ class Stream1227:
             sr=self.gui_config.samplerate, n_fft=4 * self.zc, prop_decrease=0.9
         ).to(self.config.device)
 
+    def reset_voice_state(self):
+        self._vowel = SustainedVowel()
+        self.rvc._protect_high = False
+        self._gate_age = 12
+        self._gate_gain = 0.
+
+    def _gate(self, audio, levels):
+        # RMS windows overlap by two hops between callbacks. Advance state only
+        # through the committed hops and recompute the shared suffix next time.
+        age, gain = self._gate_age, self._gate_gain
+        hop = self.zc
+        threshold = self.gui_config.threhold
+        for i, db in enumerate(levels):
+            if i * hop == self.block_frame:
+                self._gate_age, self._gate_gain = age, gain
+            age = 0 if db >= threshold else min(12, age + 1)
+            # Keep quiet consonants after speech, never open on a quiet floor.
+            target = min(1., (12 - age) / 3., max(0., (float(db) - threshold + 14.) / 4.))
+            part = audio[i * hop:(i + 1) * hop]
+            n = min(len(part), len(self._gate_ramp))
+            if target != gain:
+                part[:n] *= gain + (target - gain) * self._gate_ramp[:n]
+                part[n:] *= target
+            elif target != 1.:
+                part *= target
+            gain = target
+
     def prewarm_inference(self):
         use_graph = cuda_graph_enabled(self.config.device)
         # Warm CPU pitch JIT before the audio callback, also on DirectML.
@@ -139,6 +169,9 @@ class Stream1227:
             probe = np.repeat(tone[:, None], self.gui_config.channels, axis=1)
             output = np.empty_like(probe)
             self.process_block(probe, output, True, True)
+            if self.rvc.if_f0 and self.rvc.formant_shift == 0:
+                # Prepare the second fixed decoder shape before opening audio.
+                self.process_block(probe, output, False, False, warm_high=True)
             if self.input_wav.device.type == "privateuseone":
                 # Let DirectML finish its first ungated blocks before streaming.
                 for _ in range(2):
@@ -147,6 +180,7 @@ class Stream1227:
                 torch.cuda.synchronize(self.config.device)
         finally:
             self.function = mode
+            self.reset_voice_state()
             self.rms_buffer.fill(0)
             self.input_wav.zero_()
             self.input_wav_denoise.zero_()
@@ -157,8 +191,13 @@ class Stream1227:
             self.rvc.cache_pitch.zero_()
             self.rvc.cache_pitchf.zero_()
 
-    def process_block(self, indata, outdata, input_nr, output_nr):
+    def process_block(self, indata, outdata, input_nr, output_nr, *, warm_high=False):
         indata = librosa.to_mono(indata.T)
+        sustained_i = False
+        if (self.function == "vc" and self.rvc.if_f0 and self.rvc.formant_shift == 0
+                and self.gui_config.samplerate >= 16000):
+            self._vowel.observe(indata, self.gui_config.samplerate)
+            sustained_i = self._vowel.seconds >= max(.06, self.block_frame / self.gui_config.samplerate - 1e-6)
         if self.gui_config.threhold > -60:
             indata = np.append(self.rms_buffer, indata)
             rms = librosa.feature.rms(
@@ -166,13 +205,10 @@ class Stream1227:
             )[:, 2:]
             self.rms_buffer[:] = indata[-4 * self.zc :]
             indata = indata[2 * self.zc - self.zc // 2 :]
-            db_threhold = (
-                librosa.amplitude_to_db(rms, ref=1.0)[0] < self.gui_config.threhold
-            )
-            for i in range(db_threhold.shape[0]):
-                if db_threhold[i]:
-                    indata[i * self.zc : (i + 1) * self.zc] = 0
+            self._gate(indata, librosa.amplitude_to_db(rms, ref=1.0)[0])
             indata = indata[self.zc // 2 :]
+        else:
+            self._gate_age, self._gate_gain = 12, 0.
         self.input_wav[: -self.block_frame] = self.input_wav[
             self.block_frame :
         ].clone()
@@ -223,6 +259,8 @@ class Stream1227:
                 self.block_frame_16k,
                 self.skip_head,
                 self.return_length,
+                sustained_i=sustained_i,
+                warm_high=warm_high,
             )
             if self.resampler2 is not None:
                 infer_wav = run_cuda_graph(

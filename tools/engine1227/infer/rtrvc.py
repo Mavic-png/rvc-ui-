@@ -8,7 +8,7 @@ from torchaudio.transforms import Resample
 
 from tools.engine1227.content import extract_hubert_features, load_hubert_model
 from tools.engine1227.infer.module.commons import has_pitch_embedding
-from tools.engine1227.infer.pitch import HOP, SAMPLE_RATE, PitchExtractor, coarse_f0
+from tools.engine1227.infer.pitch import HOP, SAMPLE_RATE, PitchExtractor, coarse_f0, coarse_f0_tensor
 from tools.studio_runtime.cuda_graph import run_cuda_graph
 
 
@@ -135,6 +135,9 @@ class RVC:
 
     def get_f0(self, x, f0_up_key):
         f0 = self.pitch_extractor(x, f0_up_key, streaming=True)
+        # Check before transferring F0 to the GPU to avoid a callback sync.
+        threshold = 640. if getattr(self, "_protect_high", False) else 670.
+        self._high_note = f0.size >= 4 and bool(np.min(f0[-4:]) > threshold)
         return (
             torch.from_numpy(coarse_f0(f0)).to(self.device),
             torch.from_numpy(f0).to(self.device),
@@ -146,6 +149,9 @@ class RVC:
         block_frame_16k,
         skip_head,
         return_length,
+        *,
+        sustained_i=False,
+        warm_high=False,
     ) :
         report_status = self.infer_count < 3 or self.infer_count % 100 == 0
         self.infer_count += 1
@@ -191,6 +197,7 @@ class RVC:
         p_len = input_wav.shape[0] // HOP
         factor = pow(2, self.formant_shift / 12)
         return_length2 = int(np.ceil(return_length * factor))
+        protect_high = False
         if self.if_f0 == 1:
             # Use up to one second of history without adding look-ahead.
             shift = block_frame_16k // HOP
@@ -207,6 +214,15 @@ class RVC:
             self.cache_pitchf[-count:] = pitchf[-count:]
             cache_pitch = self.cache_pitch[None, -p_len:]
             cache_pitchf = self.cache_pitchf[None, -p_len:] * return_length2 / return_length
+            # Leave continuous F0, both rolling caches and manual formants intact.
+            # Use a lower register for the embedding and stretch the decoder output.
+            protect_high = self.formant_shift == 0 and (
+                warm_high or (sustained_i and self._high_note)
+            )
+            self._protect_high = protect_high and not warm_high
+            if protect_high:
+                return_length2 = return_length + max(1, round(return_length * .375))
+                cache_pitch = coarse_f0_tensor(cache_pitchf * (return_length / return_length2))
         t4 = ttime()
         feats = F.interpolate(feats.permute(0, 2, 1), scale_factor=2).permute(0, 2, 1)
         feats = feats[:, :p_len, :]
@@ -236,6 +252,7 @@ class RVC:
                     cache_pitch,
                     cache_pitchf,
                     sid,
+                    allow_capture=not protect_high or warm_high,
                 )
             else:
                 infered_audio = run_cuda_graph(
@@ -256,7 +273,15 @@ class RVC:
                 )
         infered_audio = infered_audio.squeeze(1).float()
         upp_res = int(np.floor(factor * self.tgt_sr // 100))
-        if upp_res != self.tgt_sr // 100:
+        if protect_high:
+            # Use the exact inverse stretch so pitch and sample count cannot drift.
+            key = (return_length2, return_length)
+            if key not in self.resample_kernel:
+                self.resample_kernel[key] = Resample(
+                    orig_freq=return_length2, new_freq=return_length, dtype=torch.float32,
+                ).to(self.device)
+            infered_audio = self.resample_kernel[key](infered_audio)
+        elif upp_res != self.tgt_sr // 100:
             if upp_res not in self.resample_kernel:
                 self.resample_kernel[upp_res] = Resample(
                     orig_freq=upp_res,

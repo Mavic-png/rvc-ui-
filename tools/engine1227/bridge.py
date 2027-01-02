@@ -82,6 +82,7 @@ def reset(stream):
                  "sola_buffer", "nr_buffer"):
         getattr(stream, name).zero_()
     stream.rms_buffer.fill(0)
+    stream.reset_voice_state()
     stream.rvc.cache_pitch.zero_()
     stream.rvc.cache_pitchf.zero_()
     stream.offset = 0
