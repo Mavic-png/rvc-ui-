@@ -239,6 +239,7 @@ class _AudioRingBuffer:
         self._epoch = 0
         # 主输出和耳返均用 64 点交叉淡化，提前准备跨环边界的工作区。
         self._xf_w = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, 64, dtype=np.float32)))
+        self._handoff_w = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, 192, dtype=np.float32)))
         self._xf_old = np.empty(64, dtype=np.float32)
         self._xf_new = np.empty(64, dtype=np.float32)
         # 上一块已合成的重叠区。只在主输出缺样时借用，不计入正常排队长度。
@@ -438,10 +439,14 @@ class _AudioRingBuffer:
                 arr = arr[used:].copy()
                 n = arr.size
                 if n >= 64:
-                    tail = self._preview[used:used + 64]
-                    arr[:64] -= tail
-                    arr[:64] *= self._xf_w
-                    arr[:64] += tail
+                    # 深入重叠区后两次解码的相位差可能更大。有足够余量时延长交还，
+                    # 仅作用于欠载后的第一块，不能回读已播出的部分。
+                    left = min(n, self._preview.size - used)
+                    fade = self._handoff_w if left >= self._handoff_w.size else self._xf_w
+                    tail = self._preview[used:used + fade.size]
+                    arr[:fade.size] -= tail
+                    arr[:fade.size] *= fade
+                    arr[:fade.size] += tail
             elif self._unfilled:
                 # 门限关闭时没有可借用的语音。欠载仍上报，只有迟到的前缀连同
                 # 淡入区都低于 -100 dBFS 时才去掉这段重复静音，保留下一句起音。
@@ -4353,16 +4358,15 @@ class VoiceEngine:
         ]
         self._sola_has_energy = not silence_bypass
         # 单声道 1D 全链路后处理（相比双声道重复滤波减半 CPU 开销）
-        # 普通模式最多借用重叠区前半段，短块对话可借用至 30 ms，另留 64 点交还。与本块同一次回传，
-        # 不多等输入、不向输出环预写，正常播放仍走原来的拼接和效果链。
+        # 保留本次已经合成的重叠区，交还时需要 64 个真实样本。只有输出环耗尽时
+        # 才使用，正常播放不改拼接、效果或队列长度。短块至少保留 64 点用于接回。
         extra = 0
         if (cur_fn == "vc" and not silence_bypass and singing is None and not self.clarity_enabled
                 and self._running and hasattr(self.fx_rack, "preview_post")):
-            short_block = self._short_dialogue()
-            usable = min(self.sola_buffer_frame - 64 if short_block else self.sola_buffer_frame // 2,
-                         self.block_frame // 2)
-            if usable >= 64:
-                extra = min(usable, (3 if short_block else 2) * self.zc) + 64
+            extra = min(self.sola_buffer_frame + 64, infer_wav.shape[0] - self.block_frame,
+                        self.block_frame)
+            if extra < 128:
+                extra = 0
         audio = infer_wav[: self.block_frame + extra].detach().cpu().numpy().astype(np.float32, copy=False)
         y = audio[:self.block_frame]
         if cur_fn == "vc":
